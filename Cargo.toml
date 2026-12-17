@@ -10,7 +10,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 arboard = "3.7"
 fast_image_resize = "6.2.0"
-image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 pyo3 = "0.30"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
@@ -23,3 +22,4 @@ windows = { version = "0.101", features = [
 ] }
 windows-capture = "2.0.1"
 uiautomation = "0.26"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }

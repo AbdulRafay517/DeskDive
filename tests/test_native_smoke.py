@@ -3,6 +3,7 @@ import ctypes.wintypes
 import io
 import subprocess
 import time
+import tkinter as tk
 
 import numpy as np
 import pytest
@@ -83,13 +84,13 @@ def _window_class_at(x: int, y: int) -> str:
 
 def test_overlay_excluded_from_capture() -> None:
     _native.start()
-    time.sleep(1.0)  # a fresh capture session can lag the screen by ~1.5 s
+    time.sleep(0.3)
     a = _native.capture_frame()
     cx = a.screen_left + a.screen_width // 2
     cy = a.screen_top + a.screen_height // 2
     radius = 200
     _native.overlay_circle(cx, cy, radius, 5000)
-    time.sleep(2.0)
+    time.sleep(0.3)
     b = _native.capture_frame()
     try:
         assert ctypes.windll.user32.FindWindowW("DeskDiveOverlay", None)
@@ -113,3 +114,32 @@ def test_overlay_excluded_from_capture() -> None:
         Image.open(io.BytesIO(b.jpeg)).convert("RGB").crop(box), dtype=np.float32
     )
     assert np.abs(img_a - img_b).mean() < 2.0
+
+
+def test_capture_reflects_change_quickly() -> None:
+    _native.start()
+    time.sleep(0.3)
+    before = _native.capture_frame()
+    root = tk.Tk()
+    try:
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        left, top, size = 200, 200, 300
+        root.geometry(f"{size}x{size}+{left}+{top}")
+        root.configure(bg="#ff0000")
+        start = time.perf_counter()
+        while not root.winfo_ismapped() and time.perf_counter() - start < 3:
+            root.update()
+        shown = time.perf_counter()
+        while time.perf_counter() - shown < 0.3:
+            root.update()
+            time.sleep(0.005)
+        after = _native.capture_frame()
+    finally:
+        root.destroy()
+    assert after.screen_width == before.screen_width
+    scale = after.width / after.screen_width
+    cx = round((left + size // 2) * scale)
+    cy = round((top + size // 2) * scale)
+    r, g, b = Image.open(io.BytesIO(after.jpeg)).convert("RGB").getpixel((cx, cy))
+    assert r > 200 and g < 60 and b < 60
