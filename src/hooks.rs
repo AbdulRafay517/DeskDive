@@ -46,7 +46,6 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[allow(dead_code)] // consumed by the input task
 pub(crate) fn gate_check() -> Result<(), BlockReason> {
     state().gate.check(now_ms())
 }
