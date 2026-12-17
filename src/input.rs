@@ -6,7 +6,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
@@ -19,10 +19,7 @@ use crate::hooks::gate_check;
 use crate::Blocked;
 
 const WHEEL_DELTA: i32 = 120;
-const VK_RETURN: u16 = 0x0D;
-// Up to this many chars are typed as Unicode key events and never touch the clipboard.
-const UNICODE_MAX_CHARS: usize = 200;
-// Clipboard path only: how long the target app gets to read the clipboard before it is restored.
+// How long the target app gets to read the clipboard before the user's text is restored.
 const PASTE_SETTLE: Duration = Duration::from_millis(500);
 
 enum Fail {
@@ -140,46 +137,6 @@ fn key_event(vk: u16, up: bool) -> INPUT {
     }
 }
 
-fn unicode_event(unit: u16, up: bool) -> INPUT {
-    let mut flags = KEYEVENTF_UNICODE;
-    if up {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wScan: unit,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    }
-}
-
-// One group of key events per typed char: line breaks become Enter, everything else UTF-16 units.
-fn char_inputs(text: &str) -> Vec<Vec<INPUT>> {
-    text.replace("\r\n", "\n")
-        .chars()
-        .map(|c| match c {
-            '\n' | '\r' => vec![key_event(VK_RETURN, false), key_event(VK_RETURN, true)],
-            c => c
-                .encode_utf16(&mut [0; 2])
-                .iter()
-                .flat_map(|&u| [unicode_event(u, false), unicode_event(u, true)])
-                .collect(),
-        })
-        .collect()
-}
-
-fn type_unicode(text: &str) -> Result<(), Fail> {
-    for group in char_inputs(text) {
-        gate()?;
-        send(&group)?;
-    }
-    Ok(())
-}
-
 fn mouse_event(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
@@ -266,8 +223,8 @@ pub fn swap_paste(text: &str, paste: impl FnOnce() -> Result<(), String>) -> Res
     let old = cb.get_text().ok();
     cb.set_text(text).map_err(|e| e.to_string())?;
     let pasted = paste();
-    // ponytail: fixed settle time; an app slower than this pastes the restored text. Only text over
-    // UNICODE_MAX_CHARS comes here; poll the target for the paste if that proves too slow.
+    // ponytail: fixed settle time; a target slower than 500 ms may paste the old clipboard.
+    // Upgrade path: poll for the paste before restoring.
     sleep(PASTE_SETTLE);
     let restored = match old {
         Some(t) => cb.set_text(t),
@@ -304,9 +261,6 @@ pub fn press_keys(py: Python<'_>, combo: &str) -> PyResult<()> {
 pub fn paste_text(py: Python<'_>, text: &str) -> PyResult<()> {
     py.detach(|| -> Result<(), Fail> {
         gate()?;
-        if text.chars().count() <= UNICODE_MAX_CHARS {
-            return type_unicode(text);
-        }
         let mut blocked = None;
         let pasted = swap_paste(text, || {
             press_vks(&[0x11, 0x56]).map_err(|f| match f {
@@ -342,40 +296,6 @@ mod tests {
     #[test]
     fn combo_rejects_unknown() {
         assert!(parse_combo("ctrl+banana").is_err());
-    }
-
-    fn decode(groups: &[Vec<INPUT>]) -> Vec<(u16, u16, bool)> {
-        groups
-            .iter()
-            .flatten()
-            // SAFETY: char_inputs only builds keyboard INPUTs.
-            .map(|i| unsafe { i.Anonymous.ki })
-            .map(|k| (k.wVk.0, k.wScan, k.dwFlags.contains(KEYEVENTF_KEYUP)))
-            .collect()
-    }
-
-    #[test]
-    fn unicode_inputs_cover_newlines_and_surrogates() {
-        let groups = char_inputs("é\r\n😀\n");
-        assert_eq!(groups.len(), 4); // é, Enter, 😀, Enter
-        assert_eq!(
-            decode(&groups),
-            [
-                (0, 0xE9, false),
-                (0, 0xE9, true),
-                (VK_RETURN, 0, false),
-                (VK_RETURN, 0, true),
-                (0, 0xD83D, false),
-                (0, 0xD83D, true),
-                (0, 0xDE00, false),
-                (0, 0xDE00, true),
-                (VK_RETURN, 0, false),
-                (VK_RETURN, 0, true),
-            ]
-        );
-        let unicode = &groups[0][0];
-        // SAFETY: keyboard INPUT built above.
-        assert!(unsafe { unicode.Anonymous.ki }.dwFlags.contains(KEYEVENTF_UNICODE));
     }
 
     #[test]
