@@ -1,5 +1,8 @@
 use std::sync::Once;
 
+#[allow(dead_code)] // wired up by the hooks task
+mod gate;
+
 use pyo3::prelude::*;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
