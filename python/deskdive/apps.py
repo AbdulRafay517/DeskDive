@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,9 @@ def match_app(query: str, apps: list[StartApp]) -> AppMatch:
 
 
 def launch_app(app: StartApp) -> None:
-    os.startfile(f"shell:AppsFolder\\{app.app_id}")  # type: ignore[attr-defined]
+    if sys.platform != "win32":
+        raise ToolUnavailable("launch_app needs Windows")
+    os.startfile(f"shell:AppsFolder\\{app.app_id}")
 
 
 def find_files(query: str, limit: int = 20) -> list[str]:
