@@ -1,10 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::codecs::jpeg::JpegEncoder;
-use image::{ExtendedColorType, RgbImage};
+use jpeg_encoder::{ColorType, Encoder};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
@@ -39,15 +40,30 @@ pub struct Frame {
 }
 
 struct Shot {
-    rgb: RgbImage,
+    rgb: Vec<u8>,
+    width: u32,
+    height: u32,
     screen_width: u32,
     screen_height: u32,
 }
 
 #[derive(Default)]
+struct Raw {
+    seq: u64,
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+// The callback only copies the newest BGRA frame (fast, so the frame pool never backs up); a worker
+// thread downscales the newest copy, so the stored shot is never stale once the worker catches up.
+#[derive(Default)]
 struct Slot {
-    latest: Mutex<Option<Arc<Shot>>>,
-    arrived: Condvar,
+    raw: Mutex<Raw>,
+    raw_arrived: Condvar,
+    shot: Mutex<Option<Result<Arc<Shot>, String>>>,
+    shot_ready: Condvar,
+    stop: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -84,7 +100,6 @@ fn resize_pixels(
 
 struct Grabber {
     slot: Arc<Slot>,
-    resizer: Resizer,
 }
 
 impl GraphicsCaptureApiHandler for Grabber {
@@ -92,10 +107,7 @@ impl GraphicsCaptureApiHandler for Grabber {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            slot: ctx.flags,
-            resizer: Resizer::new(),
-        })
+        Ok(Self { slot: ctx.flags })
     }
 
     fn on_frame_arrived(
@@ -103,45 +115,71 @@ impl GraphicsCaptureApiHandler for Grabber {
         frame: &mut WgcFrame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        let (sw, sh) = (frame.width(), frame.height());
+        let (width, height) = (frame.width(), frame.height());
         let mut buf = frame.buffer().map_err(|e| format!("frame buffer: {e}"))?;
         let mut owned = Vec::new();
-        let src: &mut [u8] = if buf.has_padding() {
-            let tight = buf.as_nopadding_buffer(&mut owned).len();
-            &mut owned[..tight]
+        let src: &[u8] = if buf.has_padding() {
+            buf.as_nopadding_buffer(&mut owned)
         } else {
             buf.as_raw_buffer()
         };
-        let dst = resize_pixels(
-            &mut self.resizer,
-            src,
-            (sw, sh),
-            fit(sw, sh, STORED_EDGE),
-            PixelType::U8x4,
-        )?;
-        let (w, h) = (dst.width(), dst.height());
-        let rgb: Vec<u8> = dst
-            .buffer()
-            .chunks_exact(4)
-            .flat_map(|p| [p[2], p[1], p[0]])
-            .collect();
-        let rgb = RgbImage::from_raw(w, h, rgb).ok_or("rgb buffer size mismatch")?;
-        *lock(&self.slot.latest) = Some(Arc::new(Shot {
-            rgb,
-            screen_width: sw,
-            screen_height: sh,
-        }));
-        self.slot.arrived.notify_all();
+        let mut raw = lock(&self.slot.raw);
+        raw.bgra.clear();
+        raw.bgra.extend_from_slice(src);
+        raw.width = width;
+        raw.height = height;
+        raw.seq += 1;
+        drop(raw);
+        self.slot.raw_arrived.notify_all();
         Ok(())
     }
 }
 
-type Session = (CaptureControl<Grabber, String>, Arc<Slot>);
+fn downscale(raw: &mut Raw) -> Result<Shot, String> {
+    let (sw, sh) = (raw.width, raw.height);
+    let (dw, dh) = fit(sw, sh, STORED_EDGE);
+    let dst = resize_pixels(&mut Resizer::new(), &mut raw.bgra, (sw, sh), (dw, dh), PixelType::U8x4)?;
+    let rgb: Vec<u8> = dst
+        .buffer()
+        .chunks_exact(4)
+        .flat_map(|p| [p[2], p[1], p[0]])
+        .collect();
+    Ok(Shot {
+        rgb,
+        width: dw,
+        height: dh,
+        screen_width: sw,
+        screen_height: sh,
+    })
+}
+
+fn run_worker(slot: &Slot) {
+    let mut local = Raw::default();
+    let mut done = 0;
+    loop {
+        {
+            let mut raw = lock(&slot.raw);
+            while raw.seq == done && !slot.stop.load(Ordering::Acquire) {
+                raw = slot.raw_arrived.wait(raw).unwrap_or_else(|p| p.into_inner());
+            }
+            if slot.stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::mem::swap(&mut *raw, &mut local);
+            raw.seq = local.seq;
+            done = local.seq;
+        }
+        *lock(&slot.shot) = Some(downscale(&mut local).map(Arc::new));
+        slot.shot_ready.notify_all();
+    }
+}
+
+type Session = (CaptureControl<Grabber, String>, Arc<Slot>, JoinHandle<()>);
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 fn ensure_session(guard: &mut Option<Session>) -> Result<Arc<Slot>, String> {
-    if let Some((control, slot)) = guard {
+    if let Some((control, slot, _)) = guard {
         if !control.is_finished() {
             return Ok(slot.clone());
         }
@@ -153,14 +191,18 @@ fn ensure_session(guard: &mut Option<Session>) -> Result<Arc<Slot>, String> {
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(Duration::from_millis(200)),
+        MinimumUpdateIntervalSettings::Custom(Duration::from_millis(50)),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         slot.clone(),
     );
     let control =
         Grabber::start_free_threaded(settings).map_err(|e| format!("start capture: {e}"))?;
-    *guard = Some((control, slot.clone()));
+    let worker = thread::spawn({
+        let slot = slot.clone();
+        move || run_worker(&slot)
+    });
+    *guard = Some((control, slot.clone(), worker));
     Ok(slot)
 }
 
@@ -169,40 +211,46 @@ pub fn start_capture() -> Result<(), String> {
 }
 
 pub fn stop_capture() -> Result<(), String> {
-    match lock(&SESSION).take() {
-        Some((control, _)) => control.stop().map_err(|e| format!("stop capture: {e}")),
-        None => Ok(()),
-    }
+    let Some((control, slot, worker)) = lock(&SESSION).take() else {
+        return Ok(());
+    };
+    slot.stop.store(true, Ordering::Release);
+    slot.raw_arrived.notify_all();
+    let stopped = control.stop().map_err(|e| format!("stop capture: {e}"));
+    worker.join().map_err(|_| "capture worker panicked".to_string())?;
+    stopped
 }
 
 fn latest_shot() -> Result<Arc<Shot>, String> {
     let slot = ensure_session(&mut lock(&SESSION))?;
-    let (guard, timeout) = slot
-        .arrived
-        .wait_timeout_while(lock(&slot.latest), FIRST_FRAME_TIMEOUT, |s| s.is_none())
+    let (guard, _) = slot
+        .shot_ready
+        .wait_timeout_while(lock(&slot.shot), FIRST_FRAME_TIMEOUT, |s| s.is_none())
         .unwrap_or_else(|p| p.into_inner());
-    match (&*guard, timeout.timed_out()) {
-        (Some(shot), _) => Ok(shot.clone()),
-        _ => Err("no frame received from capture session".into()),
-    }
+    guard
+        .clone()
+        .unwrap_or_else(|| Err("no frame received from capture session".to_string()))
 }
 
 fn grab(max_edge: u32, quality: u8) -> Result<Frame, String> {
     let shot = latest_shot()?;
-    let (sw, sh) = shot.rgb.dimensions();
+    let (sw, sh) = (shot.width, shot.height);
     let (w, h) = fit(sw, sh, max_edge);
     let mut jpeg = Vec::new();
-    let enc = JpegEncoder::new_with_quality(&mut jpeg, quality);
-    let encode = |mut enc: JpegEncoder<&mut Vec<u8>>, px: &[u8]| {
-        enc.encode(px, w, h, ExtendedColorType::Rgb8)
+    let encoder = Encoder::new(&mut jpeg, quality);
+    let dims = |v: u32| u16::try_from(v).map_err(|e| format!("frame too large for jpeg: {e}"));
+    let (ew, eh) = (dims(w)?, dims(h)?);
+    let encode = |px: &[u8]| {
+        encoder
+            .encode(px, ew, eh, ColorType::Rgb)
             .map_err(|e| format!("jpeg encode: {e}"))
     };
     if (w, h) == (sw, sh) {
-        encode(enc, shot.rgb.as_raw())?;
+        encode(&shot.rgb)?;
     } else {
-        let mut src = shot.rgb.as_raw().clone();
+        let mut src = shot.rgb.clone();
         let small = resize_pixels(&mut Resizer::new(), &mut src, (sw, sh), (w, h), PixelType::U8x3)?;
-        encode(enc, small.buffer())?;
+        encode(small.buffer())?;
     }
     Ok(Frame {
         jpeg,
