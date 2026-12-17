@@ -1,8 +1,13 @@
+import ctypes
+import ctypes.wintypes
+import io
 import subprocess
 import time
 
+import numpy as np
 import pytest
 from deskdive import _native
+from PIL import Image
 
 
 def test_start_stop_idempotent() -> None:
@@ -64,3 +69,47 @@ def test_find_elements_manual() -> None:
     assert any("MenuItem" in kind or "Button" in kind for _, kind, _, _ in hits)
     for _, _, x, y in hits:
         assert 0 <= x < 20000 and 0 <= y < 20000
+
+
+def _window_class_at(x: int, y: int) -> str:
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.restype = ctypes.wintypes.HWND
+    user32.WindowFromPoint.argtypes = [ctypes.wintypes.POINT]
+    hwnd = user32.WindowFromPoint(ctypes.wintypes.POINT(x, y))
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def test_overlay_excluded_from_capture() -> None:
+    _native.start()
+    time.sleep(1.0)  # a fresh capture session can lag the screen by ~1.5 s
+    a = _native.capture_frame()
+    cx = a.screen_left + a.screen_width // 2
+    cy = a.screen_top + a.screen_height // 2
+    radius = 200
+    _native.overlay_circle(cx, cy, radius, 5000)
+    time.sleep(2.0)
+    b = _native.capture_frame()
+    try:
+        assert ctypes.windll.user32.FindWindowW("DeskDiveOverlay", None)
+        assert _window_class_at(cx + radius - 2, cy) != "DeskDiveOverlay"
+    finally:
+        _native.overlay_clear()
+    scale = a.width / a.screen_width
+    box = tuple(
+        round(v * scale)
+        for v in (
+            a.screen_width // 2 - radius,
+            a.screen_height // 2 - radius,
+            a.screen_width // 2 + radius,
+            a.screen_height // 2 + radius,
+        )
+    )
+    img_a = np.asarray(
+        Image.open(io.BytesIO(a.jpeg)).convert("RGB").crop(box), dtype=np.float32
+    )
+    img_b = np.asarray(
+        Image.open(io.BytesIO(b.jpeg)).convert("RGB").crop(box), dtype=np.float32
+    )
+    assert np.abs(img_a - img_b).mean() < 2.0

@@ -4,6 +4,7 @@ mod capture;
 mod gate;
 mod hooks;
 mod input;
+mod overlay;
 mod uia;
 
 use pyo3::exceptions::PyRuntimeError;
@@ -26,14 +27,20 @@ fn start(py: Python<'_>) -> PyResult<()> {
                 SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             };
         });
-        hooks::start_hooks().and_then(|()| capture::start_capture())
+        hooks::start_hooks()
+            .and_then(|()| capture::start_capture())
+            .and_then(|()| overlay::start_overlay())
     })
     .map_err(PyRuntimeError::new_err)
 }
 
 #[pyfunction]
 fn stop(py: Python<'_>) -> PyResult<()> {
-    py.detach(|| capture::stop_capture().and(hooks::stop_hooks()))
+    py.detach(|| {
+        overlay::stop_overlay()
+            .and(capture::stop_capture())
+            .and(hooks::stop_hooks())
+    })
         .map_err(PyRuntimeError::new_err)
 }
 
@@ -45,6 +52,8 @@ mod _native {
     use super::hooks::{await_decision, poll_event, reset_gate};
     #[pymodule_export]
     use super::input::{click, paste_text, press_keys, scroll};
+    #[pymodule_export]
+    use super::overlay::{overlay_circle, overlay_clear, overlay_text};
     #[pymodule_export]
     use super::uia::find_elements;
     #[pymodule_export]
