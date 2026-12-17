@@ -178,20 +178,37 @@ pub fn poll_event(py: Python<'_>) -> Option<&'static str> {
     })
 }
 
+fn wait_decision(timeout_ms: u64) -> bool {
+    let mut s = state();
+    s.deciding = true;
+    s.decision = None;
+    let (mut s, _) = DECIDED
+        .wait_timeout_while(s, Duration::from_millis(timeout_ms), |s| {
+            s.decision.is_none()
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    s.deciding = false;
+    s.decision.take().unwrap_or(false)
+}
+
 #[pyfunction]
 pub fn await_decision(py: Python<'_>, timeout_ms: u64) -> bool {
-    py.detach(|| {
-        let mut s = state();
-        s.deciding = true;
-        s.decision = None;
-        let (mut s, _) = DECIDED
-            .wait_timeout_while(s, Duration::from_millis(timeout_ms), |s| {
-                s.decision.is_none()
-            })
-            .unwrap_or_else(|e| e.into_inner());
+    py.detach(|| wait_decision(timeout_ms))
+}
+
+// Answers a pending await_decision with "no"; a no-op when nothing is waiting.
+fn abort_decision() {
+    let mut s = state();
+    if s.deciding {
         s.deciding = false;
-        s.decision.take().unwrap_or(false)
-    })
+        s.decision = Some(false);
+        DECIDED.notify_all();
+    }
+}
+
+#[pyfunction]
+pub fn cancel_decision(py: Python<'_>) {
+    py.detach(abort_decision);
 }
 
 #[pyfunction]
@@ -201,4 +218,22 @@ pub fn reset_gate(py: Python<'_>) {
         s.gate.reset();
         s.events.clear();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abort_answers_pending_decision_with_no() {
+        abort_decision(); // nothing pending: must not leave a stale answer behind
+        let waiter = std::thread::spawn(|| wait_decision(15_000));
+        while !state().deciding {
+            std::thread::yield_now();
+        }
+        let started = Instant::now();
+        abort_decision();
+        assert!(!waiter.join().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }

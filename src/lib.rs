@@ -17,6 +17,21 @@ pyo3::create_exception!(deskdive._native, Blocked, pyo3::exceptions::PyRuntimeEr
 
 static START: Once = Once::new();
 
+type Step<'a> = (&'a dyn Fn() -> Result<(), String>, &'a dyn Fn() -> Result<(), String>);
+
+// Runs each (start, stop) step in order; on failure, stops the steps already started, newest first.
+fn start_all(steps: &[Step<'_>]) -> Result<(), String> {
+    for (i, (start, _)) in steps.iter().enumerate() {
+        if let Err(e) = start() {
+            for (_, stop) in steps[..i].iter().rev() {
+                let _ = stop();
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 #[pyfunction]
 fn start(py: Python<'_>) -> PyResult<()> {
     py.detach(|| {
@@ -27,9 +42,11 @@ fn start(py: Python<'_>) -> PyResult<()> {
                 SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             };
         });
-        hooks::start_hooks()
-            .and_then(|()| capture::start_capture())
-            .and_then(|()| overlay::start_overlay())
+        start_all(&[
+            (&hooks::start_hooks, &hooks::stop_hooks),
+            (&capture::start_capture, &capture::stop_capture),
+            (&overlay::start_overlay, &overlay::stop_overlay),
+        ])
     })
     .map_err(PyRuntimeError::new_err)
 }
@@ -49,7 +66,7 @@ mod _native {
     #[pymodule_export]
     use super::capture::{capture_frame, Frame};
     #[pymodule_export]
-    use super::hooks::{await_decision, poll_event, reset_gate};
+    use super::hooks::{await_decision, cancel_decision, poll_event, reset_gate};
     #[pymodule_export]
     use super::input::{click, paste_text, press_keys, scroll};
     #[pymodule_export]
@@ -58,4 +75,26 @@ mod _native {
     use super::uia::find_elements;
     #[pymodule_export]
     use super::{start, stop, Blocked};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn start_all_rolls_back_started_steps() {
+        let cell = RefCell::new(Vec::new());
+        let log = &cell;
+        let ok = |name: &'static str| move || -> Result<(), String> {
+            log.borrow_mut().push(name);
+            Ok(())
+        };
+        let fail = || -> Result<(), String> { Err("capture failed".into()) };
+        let (a_start, a_stop, c_stop) = (ok("a+"), ok("a-"), ok("c-"));
+        let (b_start, b_stop) = (ok("b+"), ok("b-"));
+        let err = start_all(&[(&a_start, &a_stop), (&b_start, &b_stop), (&fail, &c_stop)]);
+        assert_eq!(err, Err("capture failed".to_string()));
+        assert_eq!(*cell.borrow(), ["a+", "b+", "b-", "a-"]);
+    }
 }

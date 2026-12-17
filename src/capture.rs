@@ -178,11 +178,23 @@ type Session = (CaptureControl<Grabber, String>, Arc<Slot>, JoinHandle<()>);
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+fn shutdown((control, slot, worker): Session) -> Result<(), String> {
+    slot.stop.store(true, Ordering::Release);
+    slot.raw_arrived.notify_all();
+    let stopped = control.stop().map_err(|e| format!("stop capture: {e}"));
+    worker.join().map_err(|_| "capture worker panicked".to_string())?;
+    stopped
+}
+
 fn ensure_session(guard: &mut Option<Session>) -> Result<Arc<Slot>, String> {
     if let Some((control, slot, _)) = guard {
         if !control.is_finished() {
             return Ok(slot.clone());
         }
+    }
+    if let Some(dead) = guard.take() {
+        // The capture thread already ended (and its error with it); this only reaps the worker.
+        let _ = shutdown(dead);
     }
     let slot = Arc::new(Slot::default());
     let monitor = Monitor::primary().map_err(|e| format!("primary monitor: {e}"))?;
@@ -211,14 +223,8 @@ pub fn start_capture() -> Result<(), String> {
 }
 
 pub fn stop_capture() -> Result<(), String> {
-    let Some((control, slot, worker)) = lock(&SESSION).take() else {
-        return Ok(());
-    };
-    slot.stop.store(true, Ordering::Release);
-    slot.raw_arrived.notify_all();
-    let stopped = control.stop().map_err(|e| format!("stop capture: {e}"));
-    worker.join().map_err(|_| "capture worker panicked".to_string())?;
-    stopped
+    let session = lock(&SESSION).take();
+    session.map_or(Ok(()), shutdown)
 }
 
 fn latest_shot() -> Result<Arc<Shot>, String> {
