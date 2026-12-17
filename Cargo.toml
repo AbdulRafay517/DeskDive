@@ -8,6 +8,7 @@ name = "_native"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+fast_image_resize = "6.2.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 pyo3 = "0.30"
 windows = { version = "0.101", features = [
@@ -16,4 +17,4 @@ windows = { version = "0.101", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
-xcap = "0.10"
+windows-capture = "2.0.1"

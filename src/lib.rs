@@ -24,14 +24,14 @@ fn start(py: Python<'_>) -> PyResult<()> {
                 SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             };
         });
-        hooks::start_hooks()
+        hooks::start_hooks().and_then(|()| capture::start_capture())
     })
     .map_err(PyRuntimeError::new_err)
 }
 
 #[pyfunction]
 fn stop(py: Python<'_>) -> PyResult<()> {
-    py.detach(hooks::stop_hooks)
+    py.detach(|| capture::stop_capture().and(hooks::stop_hooks()))
         .map_err(PyRuntimeError::new_err)
 }
 
