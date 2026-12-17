@@ -20,3 +20,4 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-capture = "2.0.1"
+uiautomation = "0.26"

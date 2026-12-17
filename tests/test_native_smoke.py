@@ -1,3 +1,4 @@
+import subprocess
 import time
 
 import pytest
@@ -50,3 +51,16 @@ def test_capture_frame_fast() -> None:
     for _ in range(10):
         _native.capture_frame()
     assert (time.perf_counter() - t) / 10 < 0.030
+
+
+@pytest.mark.manual
+def test_find_elements_manual() -> None:
+    proc = subprocess.Popen("notepad")
+    try:
+        time.sleep(1)
+        hits = _native.find_elements("File")
+    finally:
+        proc.kill()
+    assert any("MenuItem" in kind or "Button" in kind for _, kind, _, _ in hits)
+    for _, _, x, y in hits:
+        assert 0 <= x < 20000 and 0 <= y < 20000
