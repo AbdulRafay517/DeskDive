@@ -54,6 +54,8 @@ def load_start_apps() -> list[StartApp]:
 
 def match_app(query: str, apps: list[StartApp]) -> AppMatch:
     q = query.strip().lower()
+    if not q:
+        return AppMatch(None, [])
     exact = [a for a in apps if a.name.lower() == q]
     if exact:
         return AppMatch(exact[0], [])

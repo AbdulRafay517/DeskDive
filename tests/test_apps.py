@@ -1,4 +1,4 @@
-from deskdive.apps import StartApp, match_app, parse_start_apps
+from deskdive.apps import AppMatch, StartApp, match_app, parse_start_apps
 
 APPS = [StartApp("Visual Studio Code", "vsc"), StartApp("Code Writer", "cw"), StartApp("Notepad", "np")]
 
@@ -19,3 +19,7 @@ def test_match_app_ambiguous() -> None:
 def test_match_typo_gives_candidates() -> None:
     m = match_app("notpad", APPS)
     assert m.app is None and m.candidates[0].app_id == "np"
+
+
+def test_match_empty_query() -> None:
+    assert match_app("   ", APPS) == AppMatch(None, [])

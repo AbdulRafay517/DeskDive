@@ -145,11 +145,17 @@ async def _type_text(args: Args, ctx: ToolContext) -> Result:
 
 
 async def _find_element(args: Args, ctx: ToolContext) -> Result:
+    frame = _need_frame(ctx)
     found = await asyncio.to_thread(ctx.native.find_elements, str(args["name"]))
     elements = []
     for name, role, sx, sy in found:
-        fx, fy = screen_to_frame(sx, sy, ctx.frame) if ctx.frame is not None else (sx, sy)
-        elements.append({"name": name, "role": role, "x": fx, "y": fy})
+        on_frame = (
+            frame.screen_left <= sx < frame.screen_left + frame.screen_width
+            and frame.screen_top <= sy < frame.screen_top + frame.screen_height
+        )
+        if on_frame:
+            fx, fy = screen_to_frame(sx, sy, frame)
+            elements.append({"name": name, "role": role, "x": fx, "y": fy})
     return {"ok": True, "elements": elements}
 
 
@@ -169,6 +175,7 @@ async def _request_confirmation(args: Args, ctx: ToolContext) -> Result:
     text = f"Allow: {args['action']}?  Enter = yes, Esc = no"
     await asyncio.to_thread(ctx.native.overlay_text, text, _CONFIRM_MS)
     approved = await asyncio.to_thread(ctx.native.await_decision, _CONFIRM_MS)
+    await asyncio.to_thread(ctx.native.overlay_clear)
     return {"approved": bool(approved)}
 
 
