@@ -14,6 +14,7 @@ pub enum BlockReason {
 }
 
 impl BlockReason {
+    #[allow(dead_code)] // consumed by the input task
     pub fn as_str(&self) -> &'static str {
         match self {
             BlockReason::Cancelled => "cancelled",
