@@ -1,5 +1,6 @@
 use std::sync::Once;
 
+mod capture;
 mod gate;
 mod hooks;
 
@@ -36,6 +37,8 @@ fn stop(py: Python<'_>) -> PyResult<()> {
 
 #[pymodule]
 mod _native {
+    #[pymodule_export]
+    use super::capture::{capture_frame, Frame};
     #[pymodule_export]
     use super::hooks::{await_decision, poll_event, reset_gate};
     #[pymodule_export]
