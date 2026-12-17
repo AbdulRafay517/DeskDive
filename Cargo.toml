@@ -1,0 +1,12 @@
+[package]
+name = "deskdive_native"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = "0.30"
+windows = { version = "0.101", features = ["Win32_UI_HiDpi"] }
