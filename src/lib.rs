@@ -3,6 +3,7 @@ use std::sync::Once;
 mod capture;
 mod gate;
 mod hooks;
+mod input;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -41,6 +42,8 @@ mod _native {
     use super::capture::{capture_frame, Frame};
     #[pymodule_export]
     use super::hooks::{await_decision, poll_event, reset_gate};
+    #[pymodule_export]
+    use super::input::{click, paste_text, press_keys, scroll};
     #[pymodule_export]
     use super::{start, stop, Blocked};
 }
