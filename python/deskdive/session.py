@@ -46,6 +46,10 @@ _MAX_WAKES = 3  # per user request
 # next step follows the tool result 3-10 s later. A wake inside that gap interrupts the step and restarts it.
 _QUIET_S = 10.0
 _WAKE_NOTE = "[screen changed. If the task is unfinished, continue it; otherwise say nothing]"
+_CONTINUE_NOTE = (
+    "[The latest tool result included a next step. Check the result and the user's latest request. "
+    "If that step is still needed and authorized, continue from the result. Otherwise say nothing.]"
+)
 _INTERRUPTED_NOTE = "[connection dropped mid-action; unfinished actions were abandoned — check the screen before continuing]"
 
 
@@ -97,6 +101,9 @@ class _Tools:
     observing: _Lane = field(default_factory=_Lane)
     cancelled: set[str] = field(default_factory=set)
     replied_at: float = 0.0  # last tool result sent
+    continuation_call: types.FunctionCall | None = None
+    continuation_ready: bool = False
+    continuation_used: bool = False  # one recovery wake per user request
 
     @property
     def lanes(self) -> tuple[_Lane, _Lane]:
@@ -166,6 +173,8 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         logger.info("user", extra={"text": heard})
         turn.stop_watching()
         turn.wakes_left = _MAX_WAKES
+        tools.continuation_call = None
+        tools.continuation_used = False
         # Measured on gemini-4-live: speech cancels a pending blocking call (tool_call_cancellation), but a non-blocking
         # one keeps running and the model answers beside it. That call's result still belongs to the task, so the
         # task counts as acted on and the screen watch can arm after the spoken reply.
@@ -185,6 +194,7 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         turn.watch_baseline = ctx.frame.jpeg
     if content.interrupted:
         logger.info("model interrupted")
+        tools.continuation_call = None
     if content.interrupted or content.turn_complete:
         turn.caption = ""
         turn.heard = ""
@@ -192,6 +202,11 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
 
 def _cancel_calls(ids: set[str], tools: _Tools, ctx: ToolContext) -> None:
     tools.cancelled |= ids
+    if tools.continuation_call is not None and tools.continuation_call.id in ids:
+        tools.continuation_call = None
+    acting = tools.acting.running
+    if acting is not None and acting.name == "click_named" and acting.id in ids:
+        ctx.named_click_cancelled.set()
     if any(lane.running is not None and lane.running.id in ids for lane in tools.lanes):
         # The running actions that can still be stopped: a pending confirmation and a wait.
         _native.cancel_decision()
@@ -204,9 +219,20 @@ def _enqueue(call: types.FunctionCall, tools: _Tools, ctx: ToolContext) -> None:
         tools.observing.queue.put_nowait(call)
         return
     tools.acting.queue.put_nowait(call)
+    if call.name not in {"show_text", "point_at"}:
+        tools.continuation_call = call if _next_step(call) else None
+        tools.continuation_ready = False
     # A wait still running when the model sends its next action would hold that action back for up to 10 s; the model
     # has moved on, so the wait ends now.
     ctx.superseded.set()
+
+
+def _next_step(call: types.FunctionCall) -> str:
+    if call.name in {"run_powershell", "launch_app"}:
+        step = (call.args or {}).get("next_step")
+        if isinstance(step, str):
+            return step.strip()
+    return ""
 
 
 def _handle_message(msg: types.LiveServerMessage, turn: _Turn, tools: _Tools, resume: _Resume, ctx: ToolContext) -> None:
@@ -244,6 +270,18 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
         baseline = turn.watch_baseline
         now = time.monotonic()
         working = tools.busy or now - max(turn.active_at, tools.replied_at) < _QUIET_S
+        if (
+            not working
+            and tools.continuation_call is not None
+            and tools.continuation_ready
+            and not tools.continuation_used
+        ):
+            # The model can narrate a partial result, or stay silent, and leave the declared next step pending.
+            tools.continuation_used = True
+            turn.stop_watching()
+            logger.info("tool continuation stalled; waking the model")
+            await _say(session, _CONTINUE_NOTE)
+            continue
         if ctx.frame is None or baseline is None or working or now > turn.watch_until:
             previous = None
             continue
@@ -314,12 +352,22 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
         )
         if call.id not in tools.cancelled:
             parts = await _screen_after(ctx)
+            if call.id in tools.cancelled:
+                lane.running = None
+                continue
+            if tools.continuation_call is call:
+                result["next_step"] = _next_step(call)
+            scheduling = _scheduling(name, result, ctx)
             await session.send_tool_response(
                 function_responses=types.FunctionResponse(
-                    id=call.id, name=name, response=result, parts=parts, scheduling=_scheduling(name, result, ctx)
+                    id=call.id, name=name, response=result, parts=parts, scheduling=scheduling
                 )
             )
             tools.replied_at = time.monotonic()
+            if tools.continuation_call is call:
+                tools.continuation_ready = (
+                    scheduling == types.FunctionResponseScheduling.WHEN_IDLE and result.get("error") != "blocked"
+                )
         lane.running = None
 
 
@@ -333,6 +381,7 @@ async def _on_event(event: str | None, session: AsyncSession, tools: _Tools) -> 
         raise _Cancel
     if event != "user_took_over":
         return
+    tools.continuation_call = None
     if not tools.busy:
         logger.debug("user input while idle; ignored")
         return

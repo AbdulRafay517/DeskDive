@@ -20,11 +20,14 @@ when the task is done or you need the user.
 Slow tools (wait, commands, starting an app, browser tools) run in the background. While one runs you still hear the user \
 and can answer them; its result reaches you when it finishes. Until then do not call it again and do not start the next \
 step, unless the user asks for something else. A wait returns "interrupted" when you send another action while it runs.
+For a request with several steps, set next_step on a command or app launch to the next step the user asked for. \
+When the result arrives, check it and carry out the remaining steps before reporting completion. If the user changes \
+the task, follow the new instruction.
 
 ## Aim before you act
 Tools reach their target in one of two ways.
 - By name: a command, starting an app by name and the browser element tools act on the thing you name, whichever window is in front.
-- By focus or position: press_keys and type_text go to whichever window has focus at that moment; click and scroll go to \
+- By focus or position: press_keys, type_text and click_named use the foreground window; click and scroll go to \
 whatever is under the point at that moment.
 Prefer acting by name. Before an action by focus or position, the latest screenshot MUST show the intended window in front; \
 if it does not, bring that window to the front first. NEVER send a key or click that closes, deletes or submits to a window \
@@ -64,8 +67,10 @@ actions, Esc closes Raycast.
 _APP_FLOW = """\
 - App tools: launch_app to start an app by name, and press_keys for keyboard shortcuts.
 - Element tools: in the browser, read_page, then click_element or fill_element by ref; refs go stale after any page change, \
-so read the page again. In other apps, find_element gives the exact coordinates of a named control.
-- Clicking coordinates read from the screenshot: the last resort, when nothing above can reach the target.
+so read the page again. In other apps, use click_named with the control's exact label, and use find_element to resolve \
+its label and role if needed. The intended window must be visible in front.
+- Clicking coordinates read from the screenshot: the last resort, when nothing above can reach the target. If you \
+cannot distinguish the target from its neighbors, inspect with look or ask the user before clicking.
 When a field may already hold text, call type_text with replace true.
 Closing with alt+f4 or a window's close button acts on whichever window is in front, so it is the fallback: see the intended \
 window in front in the latest screenshot, close once, then look at the next screenshot. If the window is already gone, stop: \
