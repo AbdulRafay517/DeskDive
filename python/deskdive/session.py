@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 
 from google import genai
@@ -9,6 +10,7 @@ from google.genai.live import AsyncSession
 from websockets.exceptions import ConnectionClosed
 
 from deskdive import _native
+from deskdive import browser as browser_mod
 from deskdive.apps import load_start_apps
 from deskdive.audio import MIC_MIME, mic_chunks
 from deskdive.prompt import SYSTEM_INSTRUCTION
@@ -62,11 +64,12 @@ def _abort_pending() -> None:
     _native.overlay_clear()
 
 
-def _config(handle: str | None) -> types.LiveConnectConfig:
+def _config(handle: str | None, extra_tools: list[dict] | None = None) -> types.LiveConnectConfig:
+    declarations = TOOL_DECLARATIONS + (extra_tools or [])
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         system_instruction=SYSTEM_INSTRUCTION,
-        tools=[types.Tool(function_declarations=[types.FunctionDeclaration.model_validate(d) for d in TOOL_DECLARATIONS])],
+        tools=[types.Tool(function_declarations=[types.FunctionDeclaration.model_validate(d) for d in declarations])],
         context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
         session_resumption=types.SessionResumptionConfig(handle=handle),
         input_audio_transcription=types.AudioTranscriptionConfig(),
@@ -150,7 +153,7 @@ async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -
             continue
         tools.running = call
         result = await dispatch(name, dict(call.args or {}), ctx)
-        logger.info("tool call", extra={"tool": name, "error": result.get("error")})
+        logger.info("tool call", extra={"tool": name, "error": result.get("error"), "approved": result.get("approved")})
         if call.id not in tools.cancelled:
             await session.send_tool_response(
                 function_responses=types.FunctionResponse(id=call.id, name=name, response=result)
@@ -189,7 +192,8 @@ async def _session(
     tools: _Tools,
     interrupted: bool,
 ) -> None:
-    async with client.aio.live.connect(model=settings.model, config=_config(resume.handle)) as session:
+    extra = ctx.browser.declarations if ctx.browser else None
+    async with client.aio.live.connect(model=settings.model, config=_config(resume.handle, extra)) as session:
         logger.info("connected", extra={"model": settings.model, "resumed": resume.handle is not None})
         # The resume handle is never issued mid-function-call, so abandoned call ids are unknown to the
         # resumed session; a FunctionResponse for them would be rejected. Tell the model in a note instead.
@@ -203,36 +207,42 @@ async def _session(
             tg.create_task(_event_loop(session, tools))
 
 
+async def _run_sessions(settings: Settings, ctx: ToolContext) -> None:
+    # Live is served only on v1beta/v1alpha; the SDK's default v1 answers every Live connect with HTTP 404.
+    client = genai.Client(api_key=settings.api_key, http_options=types.HttpOptions(api_version="v1beta"))
+    resume = _Resume()
+    attempts: list[float] = []
+    interrupted = False
+    while True:
+        cancelled = False
+        tools = _Tools()
+        try:
+            await _session(client, settings, ctx, resume, tools, interrupted)
+        except* _Cancel:
+            cancelled = True
+        except* (_Reconnect, errors.APIError, ConnectionClosed, OSError) as group:
+            logger.warning("session ended, reconnecting", extra={"reason": repr(group.exceptions[0])})
+        interrupted = tools.busy
+        _abort_pending()
+        if cancelled:
+            return
+        now = time.monotonic()
+        attempts = [t for t in attempts if now - t < _RECONNECT_WINDOW_S]
+        if len(attempts) >= _MAX_RECONNECTS:
+            logger.error("giving up: too many reconnects", extra={"attempts": len(attempts)})
+            raise SystemExit(1)
+        attempts.append(now)
+        await asyncio.sleep(len(attempts) - 1)
+
+
 async def run(settings: Settings) -> None:
     try:
         await asyncio.to_thread(_native.start)
         apps = await asyncio.to_thread(load_start_apps)
-        ctx = ToolContext(native=_native, frame=None, apps=apps)
-        # Live is served only on v1beta/v1alpha; the SDK's default v1 answers every Live connect with HTTP 404.
-        client = genai.Client(api_key=settings.api_key, http_options=types.HttpOptions(api_version="v1beta"))
-        resume = _Resume()
-        attempts: list[float] = []
-        interrupted = False
-        while True:
-            cancelled = False
-            tools = _Tools()
-            try:
-                await _session(client, settings, ctx, resume, tools, interrupted)
-            except* _Cancel:
-                cancelled = True
-            except* (_Reconnect, errors.APIError, ConnectionClosed, OSError) as group:
-                logger.warning("session ended, reconnecting", extra={"reason": repr(group.exceptions[0])})
-            interrupted = tools.busy
-            _abort_pending()
-            if cancelled:
-                return
-            now = time.monotonic()
-            attempts = [t for t in attempts if now - t < _RECONNECT_WINDOW_S]
-            if len(attempts) >= _MAX_RECONNECTS:
-                logger.error("giving up: too many reconnects", extra={"attempts": len(attempts)})
-                raise SystemExit(1)
-            attempts.append(now)
-            await asyncio.sleep(len(attempts) - 1)
+        async with AsyncExitStack() as stack:
+            browser = await browser_mod.connect(stack, settings.browser_mcp_url)
+            ctx = ToolContext(native=_native, frame=None, apps=apps, browser=browser)
+            await _run_sessions(settings, ctx)
     finally:
         # sync on purpose: must run even while the task is being cancelled
         _abort_pending()  # an orphaned await_decision thread would otherwise hold asyncio.run open

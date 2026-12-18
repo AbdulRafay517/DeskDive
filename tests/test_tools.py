@@ -3,8 +3,11 @@ from types import ModuleType, SimpleNamespace
 from typing import cast
 
 from deskdive.apps import StartApp
+from deskdive.browser import Browser, to_declarations
 from deskdive.coords import FrameLike
 from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch
+from google.genai import types
+from mcp.types import Tool
 
 APPS = [StartApp("Visual Studio Code", "vsc"), StartApp("Code Writer", "cw"), StartApp("Notepad", "np")]
 FRAME = SimpleNamespace(width=1280, height=720, screen_left=0, screen_top=0, screen_width=2560, screen_height=1440)
@@ -92,3 +95,34 @@ def test_declarations_match_dispatch() -> None:
     ctx.apps = []
     for decl in TOOL_DECLARATIONS:
         assert asyncio.run(dispatch(decl["name"], {}, ctx)) != {"error": "unknown_tool"}
+
+
+class FakeBrowser:
+    def __init__(self) -> None:
+        self.names = {"read_page"}
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    async def call(self, name: str, args: dict[str, object]) -> dict[str, object]:
+        self.calls.append((name, args))
+        return {"ok": True, "result": "1 link \"Sent\""}
+
+
+def test_browser_tool_routed_to_bridge() -> None:
+    ctx, _ = make_ctx()
+    fake = FakeBrowser()
+    ctx.browser = cast(Browser, fake)
+    assert asyncio.run(dispatch("read_page", {}, ctx)) == {"ok": True, "result": "1 link \"Sent\""}
+    assert fake.calls == [("read_page", {})]
+
+
+def test_browser_tool_unknown_without_bridge() -> None:
+    ctx, _ = make_ctx()
+    assert asyncio.run(dispatch("read_page", {}, ctx)) == {"error": "unknown_tool"}
+
+
+def test_mcp_schema_becomes_declaration() -> None:
+    schema = {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {"ref": {"type": "number"}}}
+    tool = Tool(name="click_element", description="Click", input_schema=schema)
+    [decl] = to_declarations([tool])
+    types.FunctionDeclaration.model_validate(decl)
+    assert "$schema" not in decl["parameters_json_schema"]

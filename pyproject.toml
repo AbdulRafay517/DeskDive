@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "deskdive"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["google-genai", "sounddevice", "numpy", "pillow"]
+dependencies = ["google-genai", "sounddevice", "numpy", "pillow", "mcp>=2.3"]
 
 [tool.maturin]
 python-source = "python"
