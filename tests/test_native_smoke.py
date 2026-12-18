@@ -8,6 +8,7 @@ import tkinter as tk
 import numpy as np
 import pytest
 from deskdive import _native
+from deskdive.coords import frame_to_screen
 from PIL import Image
 
 
@@ -143,3 +144,30 @@ def test_capture_reflects_change_quickly() -> None:
     cy = round((top + size // 2) * scale)
     r, g, b = Image.open(io.BytesIO(after.jpeg)).convert("RGB").getpixel((cx, cy))
     assert r > 200 and g < 60 and b < 60
+
+
+def test_click_lands_where_the_model_points() -> None:
+    # Full path on the real display: a 0-1000 point -> screen pixels -> SendInput -> a window of our own.
+    _native.start()
+    _native.reset_gate()
+    frame = _native.capture_frame()
+    sx, sy = frame_to_screen(500, 500, frame)
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.geometry(f"400x300+{sx - 200}+{sy - 150}")
+    hits: list[tuple[int, int]] = []
+    root.bind("<Button-1>", lambda e: hits.append((e.x_root, e.y_root)))
+    try:
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            root.update()
+        _native.click(sx, sy)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not hits:
+            root.update()
+    finally:
+        root.destroy()
+    assert hits, f"click at {(sx, sy)} never reached the window"
+    hx, hy = hits[0]
+    assert abs(hx - sx) <= 2 and abs(hy - sy) <= 2, (hits[0], (sx, sy))
