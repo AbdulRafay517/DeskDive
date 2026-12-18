@@ -28,11 +28,12 @@ def _ctx(jpeg: bytes | None = None) -> ToolContext:
 
 
 def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dict[str, Any]:
-    calls: dict[str, Any] = {"cancel": 0, "clear": 0, "overlay": 0, "captions": []}
+    calls: dict[str, Any] = {"cancel": 0, "clear": 0, "overlay": 0, "captions": [], "overlay_calls": []}
 
-    def overlay_text(text: str, ms: int) -> None:
+    def overlay_text(text: str, ms: int, **kwargs: Any) -> None:
         calls["overlay"] += 1
         calls["captions"].append(text)
+        calls["overlay_calls"].append((text, ms, kwargs))
 
     native = SimpleNamespace(
         capture_frame=lambda: SimpleNamespace(jpeg=jpeg),
@@ -381,3 +382,43 @@ def test_ear_resample_and_session_config() -> None:
     assert cfg["audio"]["input"]["transcription"]["model"] == "gpt-live-transcribe"
     assert cfg["audio"]["input"]["transcription"]["language"] == "en"
     assert "Spotify" in cfg["audio"]["input"]["transcription"]["prompt"]
+
+
+def test_agent_anchors_status_caption_near_click_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    native_calls = _fake_native(monkeypatch)
+    frame = SimpleNamespace(jpeg=b"before", width=1280, height=720, screen_left=0, screen_top=0, screen_width=2560, screen_height=1440)
+    ctx = ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike, frame), [])
+
+    async def fake_dispatch(name: str, args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
+        return {"ok": True}
+
+    monkeypatch.setattr(agent_mod, "dispatch", fake_dispatch)
+
+    async def scenario() -> None:
+        step = 0
+        done = asyncio.Event()
+
+        async def handle(_events: list[tuple[str, Any]], on_text) -> Reply:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return Reply("", [Call("c1", "click", {"x": 500, "y": 250})])
+            on_text("Clicked.")
+            done.set()
+            return Reply("Clicked.", [])
+
+        agent = Agent(FakeBrain(handle), ctx)
+        worker = asyncio.create_task(agent.run())
+        agent.heard(Heard(text="click it"))
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    asyncio.run(scenario())
+    click_calls = [c for c in native_calls["overlay_calls"] if c[0] == "Clicking..."]
+    assert len(click_calls) == 1
+    assert click_calls[0][2] == {"x": 1280, "y": 360, "kind": "status"}
+    reply_calls = [c for c in native_calls["overlay_calls"] if c[0] == "Clicked."]
+    assert len(reply_calls) == 1
+    assert reply_calls[0][2] == {"kind": "reply"}

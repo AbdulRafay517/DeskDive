@@ -133,8 +133,20 @@ TOOL_DECLARATIONS: list[dict] = [
     ),
     _decl(
         "show_text",
-        "Show a short caption on the screen for the user to read.",
-        {"text": {**_STR, "description": "Caption text"}, "seconds": {"type": "NUMBER", "description": "Display time, default 4"}},
+        "Show a short Skydive-style floating caption on the screen for the user to read. Optionally place it near a "
+        "specific screen coordinate (x, y in 0-1000) or screen zone; otherwise it positions itself dynamically to stay "
+        "out of the way.",
+        {
+            "text": {**_STR, "description": "Caption text"},
+            "seconds": {"type": "NUMBER", "description": "Display time, default 4"},
+            "x": {"type": "INTEGER", "description": "Optional x (0-1000) to anchor the caption near a UI target"},
+            "y": {"type": "INTEGER", "description": "Optional y (0-1000) to anchor the caption near a UI target"},
+            "position": {
+                **_STR,
+                "description": "Optional screen zone: auto (default), top, bottom, center, top-left, top-right, bottom-left, bottom-right, near-cursor",
+            },
+            "color": {**_STR, "description": "Optional text color name (white, red, orange, yellow, green, blue, purple, pink) or #RRGGBB"},
+        },
         ["text"],
     ),
     _decl(
@@ -262,7 +274,16 @@ async def _find_element(args: Args, ctx: ToolContext) -> Result:
 
 async def _show_text(args: Args, ctx: ToolContext) -> Result:
     ms = int(_num(args, "seconds", 4) * 1000)
-    await asyncio.to_thread(ctx.native.overlay_text, str(args["text"]), ms)
+    sx: int | None = None
+    sy: int | None = None
+    if args.get("x") is not None and args.get("y") is not None and ctx.frame is not None:
+        sx, sy = frame_to_screen(_num(args, "x"), _num(args, "y"), ctx.frame)
+    pos = str(args["position"]).strip() if args.get("position") else None
+    color = str(args["color"]).strip() if args.get("color") else None
+    if sx is not None or sy is not None or pos or color:
+        await asyncio.to_thread(ctx.native.overlay_text, str(args["text"]), ms, x=sx, y=sy, anchor=pos, color=color)
+    else:
+        await asyncio.to_thread(ctx.native.overlay_text, str(args["text"]), ms)
     return {"ok": True}
 
 
@@ -310,7 +331,7 @@ async def _point_at(args: Args, ctx: ToolContext) -> Result:
 
 async def _request_confirmation(args: Args, ctx: ToolContext) -> Result:
     text = f"Allow: {args['action']}?  Enter = yes, Esc = no"
-    await asyncio.to_thread(ctx.native.overlay_text, text, _CONFIRM_MS)
+    await asyncio.to_thread(ctx.native.overlay_text, text, _CONFIRM_MS, kind="confirm")
     approved = await asyncio.to_thread(ctx.native.await_decision, _CONFIRM_MS)
     await asyncio.to_thread(ctx.native.overlay_clear)
     return {"approved": bool(approved)}

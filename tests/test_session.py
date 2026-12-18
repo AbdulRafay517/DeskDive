@@ -122,7 +122,7 @@ def _reply(text: str, done: bool = False) -> types.LiveServerContent:
 
 def test_reply_shown_as_growing_caption(monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[str] = []
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: shown.append(t)))
     turn, tools = sess._Turn(), sess._Tools()
     sess._handle_content(_reply("Opening"), turn, tools, _ctx())
     sess._handle_content(_reply(" Notepad.", done=True), turn, tools, _ctx())
@@ -132,7 +132,7 @@ def test_reply_shown_as_growing_caption(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_reply_hidden_while_confirming(monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[str] = []
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: shown.append(t)))
     tools = _running(types.FunctionCall(id="1", name="request_confirmation"))
     sess._handle_content(_reply("Waiting for you."), sess._Turn(), tools, _ctx())
     assert shown == []
@@ -221,7 +221,7 @@ def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyP
 
 def test_user_speech_acknowledged_and_leaves_a_running_wait_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[str] = []
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: shown.append(t)))
     turn, ctx = sess._Turn(), _ctx()
     for chunk in ("Open ", "YouTube."):
         sess._handle_content(types.LiveServerContent(input_transcription=types.Transcription(text=chunk)), turn, sess._Tools(), ctx)
@@ -236,7 +236,7 @@ def _said(text: str) -> types.LiveServerContent:
 
 def test_heard_caption_starts_fresh_after_model_acts(monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[str] = []
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: shown.append(t)))
     turn, ctx, tools = sess._Turn(), _ctx(), sess._Tools()
     sess._handle_content(_said("Open YouTube."), turn, tools, ctx)
     sess._handle_message(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[])), turn, tools, sess._Resume(), ctx)
@@ -246,7 +246,7 @@ def test_heard_caption_starts_fresh_after_model_acts(monkeypatch: pytest.MonkeyP
 
 def test_watch_survives_the_models_spoken_reply_after_a_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     # Measured order from gemini-4-live: tool_call, turn_complete, then the spoken reply, then turn_complete again.
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: None))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: None))
     turn, tools, ctx = sess._Turn(), sess._Tools(), _ctx(b"desktop")
     sess._handle_message(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[])), turn, tools, sess._Resume(), ctx)
     sess._handle_content(_done(), turn, tools, ctx)
@@ -256,7 +256,7 @@ def test_watch_survives_the_models_spoken_reply_after_a_tool(monkeypatch: pytest
 
 
 def test_no_watch_after_a_chat_only_reply(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: None))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: None))
     turn, tools, ctx = sess._Turn(), sess._Tools(), _ctx(b"desktop")
     sess._handle_content(_said("What time is it?"), turn, tools, ctx)
     sess._handle_content(_reply("It is noon."), turn, tools, ctx)
@@ -299,7 +299,7 @@ async def _until(done: Callable[[], bool]) -> None:
 
 def _waiting_worker(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeSession, ToolContext, sess._Tools, sess._Turn]:
     _fake_capture(monkeypatch, b"after")
-    monkeypatch.setattr(sess._native, "overlay_text", lambda t, ms: None, raising=False)
+    monkeypatch.setattr(sess._native, "overlay_text", lambda t, ms, **kw: None, raising=False)
     monkeypatch.setattr(sess._native, "cancel_decision", lambda: None, raising=False)
     ctx = ToolContext(cast(ModuleType, SimpleNamespace(Blocked=RuntimeError)), cast(FrameLike, SimpleNamespace(jpeg=b"before")), [])
     return FakeSession(), ctx, sess._Tools(), sess._Turn()
