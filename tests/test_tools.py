@@ -48,6 +48,32 @@ def test_click_converts_to_screen() -> None:
     assert calls == [("click", 1280, 720, "left", False)]
 
 
+def test_click_named_uses_the_exact_accessibility_target() -> None:
+    ctx, calls = make_ctx(
+        find_elements=lambda name, limit: [
+            ("Target settings", "Button", 150, 211),
+            ("Target", "Text", 182, 253),
+            ("Target", "Button", 173, 229),
+        ]
+    )
+    result = asyncio.run(dispatch("click_named", {"name": "target", "role": "Button"}, ctx))
+    assert result == {"ok": True, "clicked": "target"}
+    assert calls == [("click", 173, 229, "left", False)]
+
+
+@pytest.mark.parametrize(
+    ("hits", "error"),
+    [
+        ([("Target settings", "Button", 100, 200), ("Target", "Button", -1, 200)], "element_not_found"),
+        ([("Target", "Button", 100, 200), ("Target", "Button", 100, 250)], "element_ambiguous"),
+    ],
+)
+def test_click_named_refuses_uncertain_targets(hits: list[tuple[str, str, int, int]], error: str) -> None:
+    ctx, calls = make_ctx(find_elements=lambda name, limit: hits)
+    assert asyncio.run(dispatch("click_named", {"name": "Target"}, ctx)) == {"error": error}
+    assert calls == []
+
+
 def test_blocked_reported_not_raised() -> None:
     def boom(*_: object) -> None:
         raise Blocked("user_active")
