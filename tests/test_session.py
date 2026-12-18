@@ -20,9 +20,9 @@ class FakeSession:
     async def send_client_content(self, turns: types.Content, turn_complete: bool) -> None:
         self.notes.extend(p.text or "" for p in turns.parts or [])
 
-    async def send_tool_response(self, function_responses: types.FunctionResponse) -> None:
-        self.responses.append(function_responses.id)
-        self.full.append(function_responses)
+    async def send_tool_response(self, function_responses: list[types.FunctionResponse]) -> None:
+        self.responses.extend(r.id for r in function_responses)
+        self.full.extend(function_responses)
 
 
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
@@ -236,3 +236,28 @@ def test_no_watch_after_a_chat_only_reply(monkeypatch: pytest.MonkeyPatch) -> No
 def test_tool_log_shows_args_but_not_typed_text() -> None:
     assert sess._loggable({"x": 500, "y": 120}) == {"x": 500, "y": 120}
     assert sess._loggable({"text": "hunter2", "ref": 3}) == {"text": "<7 chars>", "ref": 3}
+
+
+def test_calls_sent_before_a_result_are_answered_not_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_capture(monkeypatch, b"after")
+    pressed: list[str] = []
+    native = SimpleNamespace(Blocked=RuntimeError, press_keys=pressed.append)
+    ctx = ToolContext(cast(ModuleType, native), None, [])
+    fake = FakeSession()
+
+    async def scenario() -> None:
+        tools = sess._Tools(cancelled={"c"})
+        for call_id, combo in (("a", "ctrl+a"), ("b", "enter"), ("c", "tab")):
+            tools.queue.put_nowait(types.FunctionCall(id=call_id, name="press_keys", args={"combo": combo}))
+        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools, ctx))
+        while not fake.responses:
+            await asyncio.sleep(0.01)
+        tools.queue.put_nowait(types.FunctionCall(id="d", name="press_keys", args={"combo": "esc"}))
+        while len(fake.responses) < 3:
+            await asyncio.sleep(0.01)
+        worker.cancel()
+
+    asyncio.run(scenario())
+    assert pressed == ["ctrl+a", "esc"] and fake.responses == ["a", "b", "d"]
+    ran, skipped, later = fake.full
+    assert ran.parts and skipped.response == sess._NOT_RUN and not skipped.parts and later.response == {"ok": True}

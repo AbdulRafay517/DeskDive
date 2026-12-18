@@ -44,6 +44,10 @@ _MAX_WAKES = 3  # per user request
 # next step follows the tool result 3-10 s later. A wake inside that gap interrupts the step and restarts it.
 _QUIET_S = 10.0
 _WAKE_NOTE = "[screen changed. If the task is unfinished, continue it; otherwise say nothing]"
+_NOT_RUN: dict[str, object] = {
+    "error": "not_run",
+    "detail": "Sent before the previous action's result arrived, so it was not run. Decide the next action from the screenshot.",
+}
 _INTERRUPTED_NOTE = "[connection dropped mid-action; unfinished actions were abandoned — check the screen before continuing]"
 
 
@@ -184,7 +188,10 @@ def _handle_message(msg: types.LiveServerMessage, turn: _Turn, tools: _Tools, re
         turn.heard = ""
         turn.used_tools = True
         turn.stop_watching()
-        for call in msg.tool_call.function_calls or []:
+        calls = msg.tool_call.function_calls or []
+        if len(calls) > 1:
+            logger.info("model sent several tool calls at once", extra={"tools": [c.name for c in calls]})
+        for call in calls:
             tools.queue.put_nowait(call)
     if msg.tool_call_cancellation:
         _cancel_calls(set(msg.tool_call_cancellation.ids or []), tools)
@@ -238,6 +245,19 @@ async def _screen_after(ctx: ToolContext) -> list[types.FunctionResponsePart] | 
     return [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg"))]
 
 
+def _take_unseen(tools: _Tools) -> list[types.FunctionCall]:
+    # Measured: the model sends click, type, enter in one go, all decided from the screen before the first of them.
+    # Whatever is queued when a result goes out was chosen without seeing that result, so it is answered, not run.
+    # ponytail: a call still in flight at that moment slips through; drop it by arrival time if that shows up in logs.
+    unseen: list[types.FunctionCall] = []
+    while not tools.queue.empty():
+        call = tools.queue.get_nowait()
+        if call.id not in tools.cancelled:
+            logger.info("tool call not run: sent before the previous result", extra={"tool": call.name})
+            unseen.append(call)
+    return unseen
+
+
 async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -> None:
     while True:
         call = await tools.queue.get()
@@ -262,9 +282,9 @@ async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -
         )
         if call.id not in tools.cancelled:
             parts = await _screen_after(ctx)
-            await session.send_tool_response(
-                function_responses=types.FunctionResponse(id=call.id, name=name, response=result, parts=parts)
-            )
+            ran = types.FunctionResponse(id=call.id, name=name, response=result, parts=parts)
+            skipped = [types.FunctionResponse(id=c.id, name=c.name, response=_NOT_RUN) for c in _take_unseen(tools)]
+            await session.send_tool_response(function_responses=[ran, *skipped])
             tools.replied_at = time.monotonic()
         tools.running = None
 
