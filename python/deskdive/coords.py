@@ -2,13 +2,21 @@ from typing import Protocol
 
 
 class FrameLike(Protocol):
-    width: int
-    height: int
-    screen_left: int
-    screen_top: int
-    screen_width: int
-    screen_height: int
-    jpeg: bytes
+    # Read-only, like the native Frame: frames are only ever read.
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def screen_left(self) -> int: ...
+    @property
+    def screen_top(self) -> int: ...
+    @property
+    def screen_width(self) -> int: ...
+    @property
+    def screen_height(self) -> int: ...
+    @property
+    def jpeg(self) -> bytes: ...
 
 
 # Gemini points at images on a 0-1000 grid per axis, whatever the image size (measured: it never answers in pixels).
