@@ -8,6 +8,7 @@ from types import ModuleType
 
 from deskdive import apps as apps_mod
 from deskdive.apps import StartApp, ToolUnavailable, match_app
+from deskdive.browser import Browser
 from deskdive.coords import FrameLike, frame_to_screen, screen_to_frame
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,7 @@ class ToolContext:
     native: ModuleType
     frame: FrameLike | None
     apps: list[StartApp]
+    browser: Browser | None = None
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
@@ -196,9 +198,14 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
 
 async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
     handler = _HANDLERS.get(name)
-    if handler is None:
+    browser = ctx.browser
+    is_browser_tool = handler is None and browser is not None and name in browser.names
+    if handler is None and not is_browser_tool:
         return {"error": "unknown_tool"}
     try:
+        if handler is None and browser is not None:
+            return await browser.call(name, args)
+        assert handler is not None
         return await handler(args, ctx)
     except _NoFrame:
         return {"error": "no_frame"}

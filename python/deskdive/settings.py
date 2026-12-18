@@ -8,6 +8,7 @@ DEFAULT_MODEL = "gemini-4-live"
 class Settings:
     api_key: str = field(repr=False)
     model: str
+    browser_mcp_url: str | None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -17,4 +18,5 @@ class Settings:
         return cls(
             api_key=api_key,
             model=os.environ.get("DESKDIVE_MODEL", "").strip() or DEFAULT_MODEL,
+            browser_mcp_url=os.environ.get("DESKDIVE_BROWSER_MCP_URL", "").strip() or None,
         )
