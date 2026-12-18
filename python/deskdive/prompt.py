@@ -20,7 +20,7 @@ Use the first method below that can do the job. Move down the list only when a m
 
 _POWERSHELL = """\
 - PowerShell (run_powershell). First choice for anything a command can do: start apps and open files, folders and URLs \
-(Start-Process), find files by name (es.exe, the Everything command line, when installed; otherwise Get-ChildItem), \
+(Start-Process), find files by name ({find}), \
 read, create, copy and move files, read system state (processes, disk, network, battery, settings), change settings a normal user may change, and get or set the clipboard. Commands run hidden, without admin rights; the \
 returned output, errors and exit code are the result. A command that needs admin rights is refused: do not try to get around it.
 """
@@ -60,10 +60,15 @@ question.
 """
 
 
-def build_instruction(*, raycast: bool, powershell: bool) -> str:
+_FIND_FAST = "es.exe, the Everything command line, answers instantly"
+_FIND_SLOW = "Get-ChildItem -Recurse; keep the search to the likely folder, it is slow"
+
+
+def build_instruction(*, raycast: bool, powershell: bool, everything: bool = False) -> str:
+    find = _FIND_FAST if everything else _FIND_SLOW
     return (
         _INTRO
-        + (_POWERSHELL if powershell else "")
+        + (_POWERSHELL.format(find=find) if powershell else "")
         + (_RAYCAST if raycast else "")
         + _APP_FLOW
         + _OUTRO
