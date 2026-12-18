@@ -16,7 +16,7 @@
 - Every PowerShell session first runs: `conda activate DeskDive; $env:CARGO_TARGET_DIR = "$env:USERPROFILE\.deskdive-target"` (keeps build output off the 9P share).
 - Conda env `DeskDive`, Python 3.12.
 - PyO3 0.30 names: `Python::detach` (not `allow_threads`), `Python::attach` (not `with_gil`). Every `#[pyfunction]` that touches the OS wraps its work in `py.detach`.
-- Model: env `DESKDIVE_MODEL`, default `gemini-3.8-live`. API key: env `GEMINI_API_KEY`, required, never logged.
+- Model: env `DESKDIVE_MODEL`, default `gemini-4-live`. API key: env `GEMINI_API_KEY`, required, never logged.
 - Video: primary monitor only, max 1 frame per second, JPEG, long edge 1280 px, quality 70, target < 200 KB.
 - Audio: mic 16 kHz mono int16, mime `audio/pcm;rate=16000`; speaker 24 kHz mono int16.
 - Gate timings: Esc double-press window `400` ms; user-activity block `1500` ms; confirmation timeout `15000` ms.
