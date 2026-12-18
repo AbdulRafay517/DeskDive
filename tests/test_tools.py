@@ -31,7 +31,7 @@ def make_ctx(frame: object = FRAME, **overrides: object) -> tuple[ToolContext, l
     calls: list[tuple] = []
 
     def rec(name: str):
-        return lambda *a: calls.append((name, *a))
+        return lambda *a, **kw: calls.append((name, *a, kw) if kw else (name, *a))
 
     names = ("click", "scroll", "press_keys", "paste_text", "overlay_text", "overlay_circle", "overlay_clear")
     fields = {n: rec(n) for n in names}
@@ -97,7 +97,26 @@ def test_ambiguous_app() -> None:
 def test_confirmation_denied() -> None:
     ctx, calls = make_ctx(await_decision=lambda ms: False)
     assert asyncio.run(dispatch("request_confirmation", {"action": "send"}, ctx)) == {"approved": False}
-    assert calls == [("overlay_text", "Allow: send?  Enter = yes, Esc = no", 15000), ("overlay_clear",)]
+    assert calls == [
+        ("overlay_text", "Allow: send?  Enter = yes, Esc = no", 15000, {"kind": "confirm"}),
+        ("overlay_clear",),
+    ]
+
+
+def test_show_text_dynamic_position_and_color() -> None:
+    ctx, calls = make_ctx()
+    assert asyncio.run(
+        dispatch("show_text", {"text": "Click here", "seconds": 3, "x": 500, "y": 250, "color": "red"}, ctx)
+    ) == {"ok": True}
+    assert calls == [
+        ("overlay_text", "Click here", 3000, {"x": 1280, "y": 360, "anchor": None, "color": "red"}),
+    ]
+
+    ctx2, calls2 = make_ctx()
+    assert asyncio.run(dispatch("show_text", {"text": "Top notice", "position": "top-right"}, ctx2)) == {"ok": True}
+    assert calls2 == [
+        ("overlay_text", "Top notice", 4000, {"x": None, "y": None, "anchor": "top-right", "color": None}),
+    ]
 
 
 def test_find_element_maps_to_frame() -> None:

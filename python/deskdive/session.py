@@ -200,14 +200,14 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         turn.used_tools = tools.busy
         turn.heard += heard
         if not confirming:
-            _native.overlay_text(f"You: {turn.heard.strip()}", _HEARD_MS)
+            _native.overlay_text(f"You: {turn.heard.strip()}", _HEARD_MS, kind="user")
     chunk = content.output_transcription.text if content.output_transcription else None
     if chunk:  # speaking does not stop the watch: a model that says "opening Spotify" and stops still needs waking
         turn.heard = ""
         turn.caption += chunk
         logger.info("model", extra={"text": chunk})
         if not confirming:  # the confirmation prompt owns the caption until the user decides
-            _native.overlay_text(turn.caption.strip(), _caption_ms(turn.caption))
+            _native.overlay_text(turn.caption.strip(), _caption_ms(turn.caption), kind="reply")
     if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
         turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
         turn.watch_baseline = ctx.frame.jpeg
