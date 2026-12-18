@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import shutil
 import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -90,7 +91,11 @@ def _abort_pending() -> None:
 def _config(handle: str | None, ctx: ToolContext | None = None) -> types.LiveConnectConfig:
     browser = ctx.browser.declarations if ctx and ctx.browser else []
     declarations = TOOL_DECLARATIONS + (optional_declarations(ctx) if ctx else []) + browser
-    instruction = build_instruction(raycast=bool(ctx and ctx.raycast_hotkey), powershell=ctx is not None and ctx.powershell)
+    instruction = build_instruction(
+        raycast=bool(ctx and ctx.raycast_hotkey),
+        powershell=ctx is not None and ctx.powershell,
+        everything=ctx is not None and ctx.everything,
+    )
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         system_instruction=instruction,
@@ -326,10 +331,15 @@ async def run(settings: Settings) -> None:
         async with AsyncExitStack() as stack:
             browser = await browser_mod.connect(stack, settings.browser_mcp_url)
             raycast = find_raycast(apps)
-            powershell = not is_elevated()
-            logger.info("startup checks", extra={"raycast": raycast is not None, "powershell": powershell})
-            if not powershell:
+            elevated = is_elevated()
+            powershell = shutil.which("powershell") is not None and not elevated
+            everything = shutil.which("es") is not None
+            checks = {"raycast": raycast is not None, "powershell": powershell, "everything": everything, "browser": browser is not None}
+            logger.info("startup checks", extra=checks)
+            if elevated:
                 logger.warning("PowerShell tool off: DeskDive is running as administrator")
+            elif not powershell:
+                logger.warning("PowerShell tool off: powershell.exe not found")
             ctx = ToolContext(
                 native=_native,
                 frame=None,
@@ -337,6 +347,7 @@ async def run(settings: Settings) -> None:
                 browser=browser,
                 powershell=powershell,
                 raycast_hotkey=settings.raycast_hotkey if raycast else None,
+                everything=everything,
             )
             await _run_sessions(settings, ctx)
     finally:

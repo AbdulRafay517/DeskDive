@@ -10,3 +10,10 @@ def test_powershell_comes_first_when_available() -> None:
     text = build_instruction(raycast=True, powershell=True)
     assert text.index("run_powershell") < text.index("raycast") < text.index("launch_app")
     assert "run_powershell" not in build_instruction(raycast=False, powershell=False)
+
+
+def test_file_search_uses_everything_only_when_installed() -> None:
+    assert "es.exe" in build_instruction(raycast=False, powershell=True, everything=True)
+    without = build_instruction(raycast=False, powershell=True, everything=False)
+    assert "es.exe" not in without
+    assert "Get-ChildItem" in without

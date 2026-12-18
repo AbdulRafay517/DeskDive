@@ -37,6 +37,7 @@ class ToolContext:
     user_spoke: asyncio.Event = field(default_factory=asyncio.Event)  # ends a running wait at once
     powershell: bool = True  # off when DeskDive itself runs elevated
     raycast_hotkey: str | None = None  # set only when Raycast is installed
+    everything: bool = False  # es.exe on PATH
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
