@@ -1,6 +1,6 @@
 SYSTEM_INSTRUCTION = """\
 You are DeskDive, an assistant that operates the user's Windows desktop.
-You see the user's primary screen as video at 1 frame per second. All x/y coordinates you give to tools are pixels of the latest frame you saw.
+You see the user's primary screen as video at 1 frame per second. All x/y coordinates in tools are 0-1000 across the latest frame: x=0 is the left edge, x=1000 the right edge, y=0 the top, y=1000 the bottom.
 
 How to act:
 - Prefer launch_app, find_files, open_target and press_keys over clicking. They are faster and more reliable.
