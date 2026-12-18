@@ -195,6 +195,11 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
             await _say(session, _WAKE_NOTE)
 
 
+def _loggable(args: dict[str, object]) -> dict[str, object]:
+    # Typed text can be a password; log only its length.
+    return {k: f"<{len(str(v))} chars>" if k == "text" else v for k, v in args.items()}
+
+
 async def _screen_after(ctx: ToolContext) -> list[types.FunctionResponsePart] | None:
     # Measured: frames streamed while a call is pending never reach the model; without this it judges every step
     # from the screen as it was before its own action.
@@ -216,8 +221,12 @@ async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -
             logger.info("tool call skipped: cancelled", extra={"tool": name})
             continue
         tools.running = call
-        result = await dispatch(name, dict(call.args or {}), ctx)
-        logger.info("tool call", extra={"tool": name, "error": result.get("error"), "approved": result.get("approved")})
+        args = dict(call.args or {})
+        result = await dispatch(name, args, ctx)
+        logger.info(
+            "tool call",
+            extra={"tool": name, "tool_args": _loggable(args), "error": result.get("error"), "approved": result.get("approved")},
+        )
         if call.id not in tools.cancelled:
             parts = await _screen_after(ctx)
             await session.send_tool_response(

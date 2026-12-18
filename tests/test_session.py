@@ -208,3 +208,7 @@ def test_no_watch_after_a_chat_only_reply(monkeypatch: pytest.MonkeyPatch) -> No
     sess._handle_content(_done(), turn, tools, ctx)
     assert turn.watch_until == 0.0
 
+
+def test_tool_log_shows_args_but_not_typed_text() -> None:
+    assert sess._loggable({"x": 500, "y": 120}) == {"x": 500, "y": 120}
+    assert sess._loggable({"text": "hunter2", "ref": 3}) == {"text": "<7 chars>", "ref": 3}
