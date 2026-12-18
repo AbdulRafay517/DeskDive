@@ -1,13 +1,17 @@
 import asyncio
+import io
 from types import ModuleType, SimpleNamespace
 from typing import cast
 
+import pytest
+from deskdive import tools as tools_mod
 from deskdive.apps import StartApp
 from deskdive.browser import Browser, to_declarations
 from deskdive.coords import FrameLike
-from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch
+from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch, screen_changed
 from google.genai import types
 from mcp.types import Tool
+from PIL import Image, ImageDraw
 
 APPS = [StartApp("Visual Studio Code", "vsc"), StartApp("Code Writer", "cw"), StartApp("Notepad", "np")]
 FRAME = SimpleNamespace(width=1280, height=720, screen_left=0, screen_top=0, screen_width=2560, screen_height=1440)
@@ -126,3 +130,64 @@ def test_mcp_schema_becomes_declaration() -> None:
     [decl] = to_declarations([tool])
     types.FunctionDeclaration.model_validate(decl)
     assert "$schema" not in decl["parameters_json_schema"]
+
+
+def _encode(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=70)
+    return buf.getvalue()
+
+
+def _jpeg(color: tuple[int, int, int], box: tuple[int, int, int, int] | None = None) -> bytes:
+    img = Image.new("RGB", (1280, 720), (20, 20, 20))
+    if box:
+        ImageDraw.Draw(img).rectangle(box, fill=color)
+    return _encode(img)
+
+
+def test_screen_changed_ignores_small_spinner() -> None:
+    assert not screen_changed(_jpeg((200, 200, 200), (630, 350, 650, 370)), _jpeg((20, 20, 20)))
+
+
+def test_screen_changed_sees_app_window() -> None:
+    assert screen_changed(_jpeg((20, 20, 20)), _jpeg((30, 215, 96), (200, 100, 1100, 650)))
+
+
+def test_wait_returns_when_screen_changes() -> None:
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+
+    async def scenario() -> dict:
+        async def load() -> None:
+            await asyncio.sleep(0.6)
+            ctx.frame = cast(FrameLike, SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((30, 215, 96), (200, 100, 1100, 650))}))
+
+        loader = asyncio.create_task(load())
+        result = await dispatch("wait", {}, ctx)
+        await loader
+        return result
+
+    assert asyncio.run(scenario()) == {"screen_changed": True}
+
+
+def test_wait_times_out_on_still_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools_mod, "_WAIT_MAX_S", 0.5)
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+    result = asyncio.run(dispatch("wait", {}, ctx))
+    assert result["screen_changed"] is False and "wait again" in str(result["next"])
+
+
+def test_wait_sees_change_that_happened_between_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools_mod, "_WAIT_MAX_S", 0.5)
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+    assert asyncio.run(dispatch("wait", {}, ctx))["screen_changed"] is False
+    ctx.frame = cast(FrameLike, SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((30, 215, 96), (200, 100, 1100, 650))}))
+    assert asyncio.run(dispatch("wait", {}, ctx)) == {"screen_changed": True}
+
+
+def test_screen_changed_sees_small_button_appear() -> None:
+    loading = Image.new("RGB", (1280, 720), (24, 24, 24))
+    ImageDraw.Draw(loading).text((600, 350), "Loading...", fill=(200, 200, 200))
+    loaded = Image.new("RGB", (1280, 720), (24, 24, 24))
+    ImageDraw.Draw(loaded).rectangle([560, 320, 720, 400], fill=(30, 215, 96))
+    assert screen_changed(_encode(loading), _encode(loaded))
+
