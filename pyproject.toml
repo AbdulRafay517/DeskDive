@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "deskdive"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["google-genai", "sounddevice", "numpy", "pillow", "mcp>=2.3"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "deskdive._native"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not manual'"
+markers = ["manual: needs a real desktop, mic or API key; run with -m manual"]

@@ -1,0 +1,255 @@
+import asyncio
+import io
+from types import ModuleType, SimpleNamespace
+from typing import cast
+
+import pytest
+from deskdive import tools as tools_mod
+from deskdive.apps import StartApp
+from deskdive.browser import Browser, to_declarations
+from deskdive.coords import FrameLike
+from deskdive.tools import (
+    TOOL_DECLARATIONS,
+    ToolContext,
+    dispatch,
+    optional_declarations,
+    screen_changed,
+)
+from google.genai import types
+from mcp.types import Tool
+from PIL import Image, ImageDraw
+
+APPS = [StartApp("Visual Studio Code", "vsc"), StartApp("Code Writer", "cw"), StartApp("Notepad", "np")]
+FRAME = SimpleNamespace(width=1280, height=720, screen_left=0, screen_top=0, screen_width=2560, screen_height=1440)
+
+
+class Blocked(RuntimeError):
+    pass
+
+
+def make_ctx(frame: object = FRAME, **overrides: object) -> tuple[ToolContext, list[tuple]]:
+    calls: list[tuple] = []
+
+    def rec(name: str):
+        return lambda *a: calls.append((name, *a))
+
+    names = ("click", "scroll", "press_keys", "paste_text", "overlay_text", "overlay_circle", "overlay_clear")
+    fields = {n: rec(n) for n in names}
+    fields["await_decision"] = lambda ms: True
+    fields["find_elements"] = lambda name, limit=10: [("Send", "Button", 1280, 720)]
+    fields.update(overrides)
+    native = SimpleNamespace(Blocked=Blocked, **fields)
+    return ToolContext(cast(ModuleType, native), cast(FrameLike | None, frame), APPS), calls
+
+
+def test_click_converts_to_screen() -> None:
+    ctx, calls = make_ctx()
+    assert asyncio.run(dispatch("click", {"x": 500, "y": 500}, ctx)) == {"ok": True}
+    assert calls == [("click", 1280, 720, "left", False)]
+
+
+def test_blocked_reported_not_raised() -> None:
+    def boom(*_: object) -> None:
+        raise Blocked("user_active")
+
+    ctx, _ = make_ctx(click=boom)
+    assert asyncio.run(dispatch("click", {"x": 1, "y": 1}, ctx)) == {"error": "blocked", "reason": "user_active"}
+
+
+def test_click_without_frame() -> None:
+    ctx, _ = make_ctx(frame=None)
+    assert asyncio.run(dispatch("click", {"x": 1, "y": 1}, ctx)) == {"error": "no_frame"}
+
+
+def test_ambiguous_app() -> None:
+    ctx, _ = make_ctx()
+    r = asyncio.run(dispatch("launch_app", {"name": "code"}, ctx))
+    candidates = r["candidates"]
+    assert r["error"] == "ambiguous" and isinstance(candidates, list) and len(candidates) == 2
+
+
+def test_confirmation_denied() -> None:
+    ctx, calls = make_ctx(await_decision=lambda ms: False)
+    assert asyncio.run(dispatch("request_confirmation", {"action": "send"}, ctx)) == {"approved": False}
+    assert calls == [("overlay_text", "Allow: send?  Enter = yes, Esc = no", 15000), ("overlay_clear",)]
+
+
+def test_find_element_maps_to_frame() -> None:
+    ctx, _ = make_ctx()
+    r = asyncio.run(dispatch("find_element", {"name": "Send"}, ctx))
+    assert r["elements"] == [{"name": "Send", "role": "Button", "x": 500, "y": 500}]
+
+
+def test_find_element_drops_offscreen() -> None:
+    ctx, _ = make_ctx(find_elements=lambda name, limit=10: [("Send", "Button", -5, 10), ("Send", "Button", 2560, 10)])
+    assert asyncio.run(dispatch("find_element", {"name": "Send"}, ctx)) == {"ok": True, "elements": []}
+
+
+def test_find_element_without_frame() -> None:
+    ctx, _ = make_ctx(frame=None)
+    assert asyncio.run(dispatch("find_element", {"name": "Send"}, ctx)) == {"error": "no_frame"}
+
+
+def test_empty_app_name_not_found() -> None:
+    ctx, _ = make_ctx()
+    assert asyncio.run(dispatch("launch_app", {"name": "  "}, ctx)) == {"error": "not_found"}
+
+
+def test_unexpected_error_is_contained() -> None:
+    ctx, _ = make_ctx()
+    assert asyncio.run(dispatch("click", {"y": 1}, ctx))["error"] == "failed"
+
+
+def test_declarations_match_dispatch() -> None:
+    ctx, _ = make_ctx(frame=None)
+    ctx.apps = []
+    for decl in TOOL_DECLARATIONS:
+        assert asyncio.run(dispatch(decl["name"], {}, ctx)) != {"error": "unknown_tool"}
+
+
+class FakeBrowser:
+    def __init__(self) -> None:
+        self.names = {"read_page"}
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    async def call(self, name: str, args: dict[str, object]) -> dict[str, object]:
+        self.calls.append((name, args))
+        return {"ok": True, "result": "1 link \"Sent\""}
+
+
+def test_browser_tool_routed_to_bridge() -> None:
+    ctx, _ = make_ctx()
+    fake = FakeBrowser()
+    ctx.browser = cast(Browser, fake)
+    assert asyncio.run(dispatch("read_page", {}, ctx)) == {"ok": True, "result": "1 link \"Sent\""}
+    assert fake.calls == [("read_page", {})]
+
+
+def test_browser_tool_unknown_without_bridge() -> None:
+    ctx, _ = make_ctx()
+    assert asyncio.run(dispatch("read_page", {}, ctx)) == {"error": "unknown_tool"}
+
+
+def test_mcp_schema_becomes_declaration() -> None:
+    schema = {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {"ref": {"type": "number"}}}
+    tool = Tool(name="click_element", description="Click", input_schema=schema)
+    [decl] = to_declarations([tool])
+    types.FunctionDeclaration.model_validate(decl)
+    assert "$schema" not in decl["parameters_json_schema"]
+
+
+def _encode(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=70)
+    return buf.getvalue()
+
+
+def _jpeg(color: tuple[int, int, int], box: tuple[int, int, int, int] | None = None) -> bytes:
+    img = Image.new("RGB", (1280, 720), (20, 20, 20))
+    if box:
+        ImageDraw.Draw(img).rectangle(box, fill=color)
+    return _encode(img)
+
+
+def test_screen_changed_ignores_small_spinner() -> None:
+    assert not screen_changed(_jpeg((200, 200, 200), (630, 350, 650, 370)), _jpeg((20, 20, 20)))
+
+
+def test_screen_changed_sees_app_window() -> None:
+    assert screen_changed(_jpeg((20, 20, 20)), _jpeg((30, 215, 96), (200, 100, 1100, 650)))
+
+
+def test_wait_returns_when_screen_changes() -> None:
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+
+    async def scenario() -> dict:
+        async def load() -> None:
+            await asyncio.sleep(0.6)
+            ctx.frame = cast(FrameLike, SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((30, 215, 96), (200, 100, 1100, 650))}))
+
+        loader = asyncio.create_task(load())
+        result = await dispatch("wait", {}, ctx)
+        await loader
+        return result
+
+    assert asyncio.run(scenario()) == {"screen_changed": True}
+
+
+def test_wait_times_out_on_still_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools_mod, "_WAIT_MAX_S", 0.5)
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+    result = asyncio.run(dispatch("wait", {}, ctx))
+    assert result["screen_changed"] is False and "wait again" in str(result["next"])
+
+
+def test_wait_sees_change_that_happened_between_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools_mod, "_WAIT_MAX_S", 0.5)
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+    assert asyncio.run(dispatch("wait", {}, ctx))["screen_changed"] is False
+    ctx.frame = cast(FrameLike, SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((30, 215, 96), (200, 100, 1100, 650))}))
+    assert asyncio.run(dispatch("wait", {}, ctx)) == {"screen_changed": True}
+
+
+def test_screen_changed_sees_small_button_appear() -> None:
+    loading = Image.new("RGB", (1280, 720), (24, 24, 24))
+    ImageDraw.Draw(loading).text((600, 350), "Loading...", fill=(200, 200, 200))
+    loaded = Image.new("RGB", (1280, 720), (24, 24, 24))
+    ImageDraw.Draw(loaded).rectangle([560, 320, 720, 400], fill=(30, 215, 96))
+    assert screen_changed(_encode(loading), _encode(loaded))
+
+
+def test_wait_ends_when_user_speaks() -> None:
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+
+    async def scenario() -> dict:
+        async def speak() -> None:
+            await asyncio.sleep(0.3)
+            ctx.user_spoke.set()
+
+        speaker = asyncio.create_task(speak())
+        result = await asyncio.wait_for(dispatch("wait", {}, ctx), 2)
+        await speaker
+        return result
+
+    assert asyncio.run(scenario())["interrupted"] == "user spoke"
+
+
+def test_type_text_replace_selects_existing_text_first() -> None:
+    ctx, calls = make_ctx()
+    assert asyncio.run(dispatch("type_text", {"text": "Jat Abrar-ul-Haq", "replace": True}, ctx)) == {"ok": True}
+    assert calls == [("press_keys", "ctrl+a"), ("paste_text", "Jat Abrar-ul-Haq")]
+
+
+def test_type_text_inserts_by_default() -> None:
+    ctx, calls = make_ctx()
+    asyncio.run(dispatch("type_text", {"text": "hello"}, ctx))
+    assert calls == [("paste_text", "hello")]
+
+
+def test_raycast_opens_types_and_runs() -> None:
+    ctx, calls = make_ctx()
+    ctx.raycast_hotkey = "win+alt+space"
+    assert asyncio.run(dispatch("raycast", {"query": "calculator", "run": True}, ctx)) == {"ok": True}
+    assert calls == [("press_keys", "win+alt+space"), ("press_keys", "ctrl+a"), ("paste_text", "calculator"), ("press_keys", "enter")]
+
+
+def test_raycast_unavailable_when_not_installed() -> None:
+    ctx, _ = make_ctx()
+    assert asyncio.run(dispatch("raycast", {"query": "x"}, ctx))["error"] == "unavailable"
+
+
+def test_optional_tools_follow_what_is_available() -> None:
+    ctx, _ = make_ctx()
+    assert [d["name"] for d in optional_declarations(ctx)] == ["run_powershell"]
+    ctx.raycast_hotkey = "win+alt+space"
+    ctx.powershell = False
+    names = [d["name"] for d in optional_declarations(ctx)]
+    assert names == ["raycast"]
+    for d in optional_declarations(ctx):
+        types.FunctionDeclaration.model_validate(d)
+
+
+def test_powershell_unavailable_when_disabled() -> None:
+    ctx, _ = make_ctx()
+    ctx.powershell = False
+    assert asyncio.run(dispatch("run_powershell", {"command": "Get-Date"}, ctx))["error"] == "unavailable"

@@ -1,0 +1,6 @@
+target/
+__pycache__/
+*.pyd
+.venv/
+.env
+*.pdb
