@@ -34,8 +34,8 @@ def make_ctx(frame: object = FRAME, **overrides: object) -> tuple[ToolContext, l
 
 def test_click_converts_to_screen() -> None:
     ctx, calls = make_ctx()
-    assert asyncio.run(dispatch("click", {"x": 640, "y": 400}, ctx)) == {"ok": True}
-    assert calls == [("click", 1280, 800, "left", False)]
+    assert asyncio.run(dispatch("click", {"x": 500, "y": 500}, ctx)) == {"ok": True}
+    assert calls == [("click", 1280, 720, "left", False)]
 
 
 def test_blocked_reported_not_raised() -> None:
@@ -67,7 +67,7 @@ def test_confirmation_denied() -> None:
 def test_find_element_maps_to_frame() -> None:
     ctx, _ = make_ctx()
     r = asyncio.run(dispatch("find_element", {"name": "Send"}, ctx))
-    assert r["elements"] == [{"name": "Send", "role": "Button", "x": 640, "y": 360}]
+    assert r["elements"] == [{"name": "Send", "role": "Button", "x": 500, "y": 500}]
 
 
 def test_find_element_drops_offscreen() -> None:

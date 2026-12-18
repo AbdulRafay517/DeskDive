@@ -43,10 +43,10 @@ TOOL_DECLARATIONS: list[dict] = [
     _decl("open_target", "Open a file, folder or URL with its default app.", {"target": {**_STR, "description": "Path or URL"}}, ["target"]),
     _decl(
         "click",
-        "Click at frame pixel coordinates.",
+        "Click at a screen point; x and y are 0-1000 across the frame.",
         {
-            "x": {**_INT, "description": "Frame pixel x"},
-            "y": {**_INT, "description": "Frame pixel y"},
+            "x": {**_INT, "description": "0 (left edge) to 1000 (right edge)"},
+            "y": {**_INT, "description": "0 (top edge) to 1000 (bottom edge)"},
             "button": {**_STR, "description": "left, right or middle"},
             "double": {"type": "BOOLEAN", "description": "Double click"},
         },
@@ -54,7 +54,7 @@ TOOL_DECLARATIONS: list[dict] = [
     ),
     _decl(
         "scroll",
-        "Scroll at frame pixel coordinates; positive notches scroll up.",
+        "Scroll at a screen point (x, y 0-1000); positive notches scroll up.",
         {"x": _INT, "y": _INT, "notches": {**_INT, "description": "Wheel notches, + is up"}},
         ["x", "y", "notches"],
     ),
@@ -62,7 +62,7 @@ TOOL_DECLARATIONS: list[dict] = [
     _decl("type_text", "Type text into the focused control.", {"text": {**_STR, "description": "Text to type"}}, ["text"]),
     _decl(
         "find_element",
-        "Find UI elements by name in the foreground window; returns frame pixel centers.",
+        "Find UI elements by name in the foreground window; returns their centers as x, y 0-1000.",
         {"name": {**_STR, "description": "Element name"}},
         ["name"],
     ),
@@ -72,7 +72,7 @@ TOOL_DECLARATIONS: list[dict] = [
         {"text": _STR, "seconds": {"type": "NUMBER", "description": "Display time, default 4"}},
         ["text"],
     ),
-    _decl("point_at", "Draw a circle at frame pixel coordinates.", {"x": _INT, "y": _INT}, ["x", "y"]),
+    _decl("point_at", "Draw a circle at a screen point (x, y 0-1000).", {"x": _INT, "y": _INT}, ["x", "y"]),
     _decl(
         "request_confirmation",
         "Ask the user to approve a risky action; returns approved true/false.",
