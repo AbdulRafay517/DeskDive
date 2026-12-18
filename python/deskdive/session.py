@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import os
 import shutil
 import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from google import genai
 from google.genai import errors, types
@@ -12,11 +14,20 @@ from websockets.exceptions import ConnectionClosed
 
 from deskdive import _native
 from deskdive import browser as browser_mod
-from deskdive.apps import find_raycast, load_start_apps
+from deskdive.agent import Agent
+from deskdive.apps import (
+    find_everything_cli,
+    find_raycast,
+    has_everything_app,
+    load_start_apps,
+)
 from deskdive.audio import MIC_MIME, mic_chunks
+from deskdive.brains import make_brain
+from deskdive.ear import hear_audio, hear_with_openai
 from deskdive.prompt import build_instruction
 from deskdive.settings import Settings
-from deskdive.shell import is_elevated
+from deskdive.shell import close_shell, is_elevated
+from deskdive.shell import warm as warm_shell
 from deskdive.tools import (
     TOOL_DECLARATIONS,
     ToolContext,
@@ -125,18 +136,25 @@ def _declaration(decl: dict, ctx: ToolContext | None) -> types.FunctionDeclarati
     return types.FunctionDeclaration.model_validate({**decl, "behavior": behavior})
 
 
-def _config(handle: str | None, ctx: ToolContext | None = None) -> types.LiveConnectConfig:
+def _declarations(ctx: ToolContext | None) -> list[dict]:
     browser = ctx.browser.declarations if ctx and ctx.browser else []
-    declarations = TOOL_DECLARATIONS + (optional_declarations(ctx) if ctx else []) + browser
-    instruction = build_instruction(
+    return TOOL_DECLARATIONS + (optional_declarations(ctx) if ctx else []) + browser
+
+
+def _instruction(ctx: ToolContext | None, *, standard: bool = False) -> str:
+    return build_instruction(
         raycast=bool(ctx and ctx.raycast_hotkey),
         powershell=ctx is not None and ctx.powershell,
         everything=ctx is not None and ctx.everything,
+        standard=standard,
     )
+
+
+def _config(handle: str | None, ctx: ToolContext | None = None) -> types.LiveConnectConfig:
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
-        system_instruction=instruction,
-        tools=[types.Tool(function_declarations=[_declaration(d, ctx) for d in declarations])],
+        system_instruction=_instruction(ctx),
+        tools=[types.Tool(function_declarations=[_declaration(d, ctx) for d in _declarations(ctx)])],
         context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
         session_resumption=types.SessionResumptionConfig(handle=handle),
         input_audio_transcription=types.AudioTranscriptionConfig(),
@@ -149,7 +167,7 @@ async def _mic_loop(session: AsyncSession) -> None:
         await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type=MIC_MIME))
 
 
-async def _frame_loop(session: AsyncSession, ctx: ToolContext) -> None:
+async def _frame_loop(session: AsyncSession | None, ctx: ToolContext) -> None:
     while True:
         try:
             frame = await asyncio.to_thread(_native.capture_frame)
@@ -157,7 +175,8 @@ async def _frame_loop(session: AsyncSession, ctx: ToolContext) -> None:
             logger.warning("frame capture failed", exc_info=True)
         else:
             ctx.frame = frame
-            await session.send_realtime_input(video=types.Blob(data=frame.jpeg, mime_type="image/jpeg"))
+            if session is not None:
+                await session.send_realtime_input(video=types.Blob(data=frame.jpeg, mime_type="image/jpeg"))
         await asyncio.sleep(_FRAME_PERIOD_S)
 
 
@@ -302,11 +321,12 @@ def _loggable(args: dict[str, object]) -> dict[str, object]:
     return {k: f"<{len(str(v))} chars>" if k == "text" else v for k, v in args.items()}
 
 
-async def _screen_after(ctx: ToolContext) -> list[types.FunctionResponsePart] | None:
+async def _screen_after(ctx: ToolContext, *, settle: bool = True) -> list[types.FunctionResponsePart] | None:
     # Measured on gemini-4-live: frames streamed while a call is pending do reach the model, but at one frame a second
     # the newest can predate the action. This one is taken after the action has settled, so the model judges the step
     # from its result and not from the screen as it was before.
-    await asyncio.sleep(_SETTLE_S)
+    if settle:
+        await asyncio.sleep(_SETTLE_S)
     try:
         frame = await asyncio.to_thread(_native.capture_frame)
     except RuntimeError:
@@ -448,7 +468,48 @@ async def _run_sessions(settings: Settings, ctx: ToolContext) -> None:
         await asyncio.sleep(len(attempts) - 1)
 
 
+async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
+    brain = make_brain(settings, _instruction(ctx, standard=True), _declarations(ctx))
+    agent = Agent(brain, ctx)
+
+    async def listen() -> None:
+        if settings.openai_api_key:
+            await hear_with_openai(settings.openai_api_key, settings.transcribe_model, agent.heard, agent.partial)
+        else:
+            await hear_audio(agent.heard)
+
+    async def events() -> None:
+        while True:
+            event = _native.poll_event()
+            if event == "cancel":
+                raise _Cancel
+            if event == "user_took_over":
+                agent.user_took_over()
+            await asyncio.sleep(_POLL_PERIOD_S)
+
+    try:
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(_frame_loop(None, ctx))
+                tg.create_task(listen())
+                tg.create_task(events())
+                tg.create_task(agent.run())
+        except* _Cancel:
+            logger.info("cancelled by user (Esc Esc)")
+    finally:
+        await brain.close()
+
+
 async def run(settings: Settings) -> None:
+    logger.info("model selected", extra={
+        "backend": settings.backend,
+        "provider": settings.provider,
+        "model": settings.model,
+        **({
+            "reasoning": settings.reasoning,
+            "transcription": settings.transcribe_model if settings.openai_api_key else "native",
+        } if settings.backend == "standard" else {}),
+    })
     try:
         await asyncio.to_thread(_native.start)
         apps = await asyncio.to_thread(load_start_apps)
@@ -457,13 +518,21 @@ async def run(settings: Settings) -> None:
             raycast = find_raycast(apps)
             elevated = is_elevated()
             powershell = shutil.which("powershell") is not None and not elevated
-            everything = shutil.which("es") is not None
+            es_path = find_everything_cli()
+            if es_path and shutil.which("es") is None:
+                es_dir = str(Path(es_path).parent)
+                os.environ["PATH"] = es_dir + os.pathsep + os.environ.get("PATH", "")
+            everything = es_path is not None
             checks = {"raycast": raycast is not None, "powershell": powershell, "everything": everything, "browser": browser is not None}
             logger.info("startup checks", extra=checks)
+            if not everything and has_everything_app(apps):
+                logger.info("Everything app is installed, but es.exe (CLI) was not found; install with: winget install voidtools.Everything.Cli")
             if elevated:
                 logger.warning("PowerShell tool off: DeskDive is running as administrator")
             elif not powershell:
                 logger.warning("PowerShell tool off: powershell.exe not found")
+            else:
+                asyncio.create_task(asyncio.to_thread(warm_shell))
             ctx = ToolContext(
                 native=_native,
                 frame=None,
@@ -473,8 +542,12 @@ async def run(settings: Settings) -> None:
                 raycast_hotkey=settings.raycast_hotkey if raycast else None,
                 everything=everything,
             )
-            await _run_sessions(settings, ctx)
+            if settings.backend == "standard":
+                await _run_standard(settings, ctx)
+            else:
+                await _run_sessions(settings, ctx)
     finally:
         # sync on purpose: must run even while the task is being cancelled
+        close_shell()
         _abort_pending()  # an orphaned await_decision thread would otherwise hold asyncio.run open
         _native.stop()
