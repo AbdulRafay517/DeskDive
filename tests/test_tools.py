@@ -198,20 +198,20 @@ def test_screen_changed_sees_small_button_appear() -> None:
     assert screen_changed(_encode(loading), _encode(loaded))
 
 
-def test_wait_ends_when_user_speaks() -> None:
+def test_wait_ends_when_a_newer_call_replaces_it() -> None:
     ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
 
     async def scenario() -> dict:
-        async def speak() -> None:
+        async def replace() -> None:
             await asyncio.sleep(0.3)
-            ctx.user_spoke.set()
+            ctx.superseded.set()
 
-        speaker = asyncio.create_task(speak())
+        replacer = asyncio.create_task(replace())
         result = await asyncio.wait_for(dispatch("wait", {}, ctx), 2)
-        await speaker
+        await replacer
         return result
 
-    assert asyncio.run(scenario())["interrupted"] == "user spoke"
+    assert "interrupted" in asyncio.run(scenario())
 
 
 def test_type_text_replace_selects_existing_text_first() -> None:

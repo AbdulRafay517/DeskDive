@@ -34,7 +34,8 @@ class ToolContext:
     apps: list[StartApp]
     browser: Browser | None = None
     wait_baseline: bytes | None = None  # screen before a run of wait calls
-    user_spoke: asyncio.Event = field(default_factory=asyncio.Event)  # ends a running wait at once
+    # Ends a running wait at once: the model sent another action, or the server cancelled this one.
+    superseded: asyncio.Event = field(default_factory=asyncio.Event)
     powershell: bool = True  # off when DeskDive itself runs elevated
     raycast_hotkey: str | None = None  # set only when Raycast is installed
     everything: bool = False  # es.exe on PATH
@@ -121,7 +122,7 @@ TOOL_DECLARATIONS: list[dict] = [
     _decl(
         "wait",
         "Wait up to 10 s while an app or page loads. Returns screen_changed true as soon as the screen changes, false after 10 s "
-        "without a change, or interrupted when the user speaks. Look at the returned screenshot before acting.",
+        "without a change, or interrupted when you send another action. Look at the returned screenshot before acting.",
         {},
         [],
     ),
@@ -234,12 +235,12 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
     # Compare with the screen before the first of consecutive waits, so a change in the gap between two waits still counts.
     start = ctx.wait_baseline or _need_frame(ctx).jpeg
     ctx.wait_baseline = start
-    ctx.user_spoke.clear()
+    ctx.superseded.clear()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _WAIT_MAX_S
     while True:
-        if ctx.user_spoke.is_set():
-            return {"screen_changed": False, "interrupted": "user spoke"}
+        if ctx.superseded.is_set():
+            return {"screen_changed": False, "interrupted": "replaced by a newer action"}
         current = _need_frame(ctx).jpeg
         if current is not start and await asyncio.to_thread(screen_changed, start, current):
             ctx.wait_baseline = None
@@ -285,6 +286,26 @@ RAYCAST_DECLARATION = _decl(
     },
     ["query"],
 )
+
+
+# Tools that can take seconds. They are declared non-blocking, so the model keeps hearing and answering the user while
+# one runs. The rest stay blocking: input tools finish at once, raycast is a short burst of keys into whatever has focus,
+# and request_confirmation is a gate the model must not talk or act past. Browser calls are all slow by this measure:
+# their names are only known at run time and each may take up to the bridge's 20 s timeout.
+_BACKGROUND = frozenset({"wait", "run_powershell", "launch_app"})
+
+
+# Tools that read the desktop and change nothing, so they need no place in the order of actions.
+_OBSERVES = frozenset({"look", "find_element"})
+
+
+def only_observes(name: str) -> bool:
+    return name in _OBSERVES
+
+
+def runs_in_background(name: str, ctx: ToolContext | None) -> bool:
+    browser = ctx.browser if ctx else None
+    return name in _BACKGROUND or (browser is not None and name in browser.names)
 
 
 def optional_declarations(ctx: ToolContext) -> list[dict]:

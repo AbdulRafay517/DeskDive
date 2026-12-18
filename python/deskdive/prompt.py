@@ -15,7 +15,11 @@ new screenshot.
 ## When you act
 You get a turn only when the user speaks or a tool returns. A change on the screen does not wake you. While something is \
 loading or changing, call wait instead of ending your turn, and call it again until what you need appears. End your turn only \
-when the task is done or you need the user. If wait returns "interrupted", the user is speaking: follow their new request.
+when the task is done or you need the user.
+
+Slow tools (wait, commands, starting an app, browser tools) run in the background. While one runs you still hear the user \
+and can answer them; its result reaches you when it finishes. Until then do not call it again and do not start the next \
+step, unless the user asks for something else. A wait returns "interrupted" when you send another action while it runs.
 
 ## Aim before you act
 Tools reach their target in one of two ways.
