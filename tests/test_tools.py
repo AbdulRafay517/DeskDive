@@ -253,3 +253,9 @@ def test_powershell_unavailable_when_disabled() -> None:
     ctx, _ = make_ctx()
     ctx.powershell = False
     assert asyncio.run(dispatch("run_powershell", {"command": "Get-Date"}, ctx))["error"] == "unavailable"
+
+
+def test_look_touches_nothing() -> None:
+    ctx, calls = make_ctx()
+    assert asyncio.run(dispatch("look", {}, ctx)) == {"ok": True}
+    assert calls == []
