@@ -8,7 +8,13 @@ from deskdive import tools as tools_mod
 from deskdive.apps import StartApp
 from deskdive.browser import Browser, to_declarations
 from deskdive.coords import FrameLike
-from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch, screen_changed
+from deskdive.tools import (
+    TOOL_DECLARATIONS,
+    ToolContext,
+    dispatch,
+    optional_declarations,
+    screen_changed,
+)
 from google.genai import types
 from mcp.types import Tool
 from PIL import Image, ImageDraw
@@ -218,3 +224,32 @@ def test_type_text_inserts_by_default() -> None:
     ctx, calls = make_ctx()
     asyncio.run(dispatch("type_text", {"text": "hello"}, ctx))
     assert calls == [("paste_text", "hello")]
+
+
+def test_raycast_opens_types_and_runs() -> None:
+    ctx, calls = make_ctx()
+    ctx.raycast_hotkey = "win+alt+space"
+    assert asyncio.run(dispatch("raycast", {"query": "calculator", "run": True}, ctx)) == {"ok": True}
+    assert calls == [("press_keys", "win+alt+space"), ("press_keys", "ctrl+a"), ("paste_text", "calculator"), ("press_keys", "enter")]
+
+
+def test_raycast_unavailable_when_not_installed() -> None:
+    ctx, _ = make_ctx()
+    assert asyncio.run(dispatch("raycast", {"query": "x"}, ctx))["error"] == "unavailable"
+
+
+def test_optional_tools_follow_what_is_available() -> None:
+    ctx, _ = make_ctx()
+    assert [d["name"] for d in optional_declarations(ctx)] == ["run_powershell"]
+    ctx.raycast_hotkey = "win+alt+space"
+    ctx.powershell = False
+    names = [d["name"] for d in optional_declarations(ctx)]
+    assert names == ["raycast"]
+    for d in optional_declarations(ctx):
+        types.FunctionDeclaration.model_validate(d)
+
+
+def test_powershell_unavailable_when_disabled() -> None:
+    ctx, _ = make_ctx()
+    ctx.powershell = False
+    assert asyncio.run(dispatch("run_powershell", {"command": "Get-Date"}, ctx))["error"] == "unavailable"
