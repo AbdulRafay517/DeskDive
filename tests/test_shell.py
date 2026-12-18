@@ -33,25 +33,56 @@ def test_refuses_to_stop_the_windows_shell(command: str) -> None:
 
 
 def test_other_uses_of_explorer_and_stop_process_still_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    ran: list[object] = []
-    monkeypatch.setattr(shell.subprocess, "run", lambda *a, **k: ran.append(a) or subprocess.CompletedProcess[bytes](["powershell"], 0, stdout=b"", stderr=b""))
+    ran: list[str] = []
+
+    class FakeWorker:
+        def alive(self) -> bool:
+            return True
+
+        def run(self, command: str, timeout: float) -> dict[str, object]:
+            ran.append(command)
+            return {"exit_code": 0, "output": "", "errors": ""}
+
+        def close(self) -> None:
+            pass
+
+    shell.close_shell()
+    monkeypatch.setattr(shell, "_get_worker", lambda: FakeWorker())
     for command in ('Start-Process explorer "$HOME\\Downloads"', "Stop-Process -Name notepad; Start-Process explorer"):
         assert "error" not in shell.run_powershell(command)
     assert len(ran) == 2
 
 
 def test_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(shell, "_TIMEOUT_S", 1)
+    monkeypatch.setattr(shell, "_TIMEOUT_S", 1.0)
     assert shell.run_powershell("Start-Sleep -Seconds 5")["error"] == "timeout"
+    # Worker is replaced after a timeout so the next call still works (allow time for cold worker respawn).
+    monkeypatch.setattr(shell, "_TIMEOUT_S", 10.0)
+    assert shell.run_powershell("Write-Output 'ok'")["output"] == "ok"
 
 
 def test_runs_hidden_without_a_window(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, object] = {}
 
-    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        seen.update(kwargs)
-        return subprocess.CompletedProcess[bytes](["powershell"], 0, stdout=b"", stderr=b"")
+    class FakeProc:
+        stdin = None
+        stdout = iter([])
 
-    monkeypatch.setattr(shell.subprocess, "run", fake_run)
-    shell.run_powershell("Get-Date")
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def fake_popen(*args: object, **kwargs: object) -> FakeProc:
+        seen.update(kwargs)
+        return FakeProc()
+
+    shell.close_shell()
+    monkeypatch.setattr(shell.subprocess, "Popen", fake_popen)
+    worker = shell._PowerShellWorker()
+    worker.close()
     assert isinstance(seen["creationflags"], int) and seen["creationflags"] & subprocess.CREATE_NO_WINDOW

@@ -2,9 +2,11 @@ import difflib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,36 @@ def match_app(query: str, apps: list[StartApp]) -> AppMatch:
 
 def find_raycast(apps: list[StartApp]) -> StartApp | None:
     return next((a for a in apps if a.name.lower() == "raycast"), None)
+
+
+def find_everything_cli() -> str | None:
+    """Locate es.exe (Everything's CLI), checking PATH and common Windows install directories."""
+    on_path = shutil.which("es") or shutil.which("es.exe")
+    if on_path:
+        return on_path
+    if sys.platform != "win32":
+        return None
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Everything" / "es.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Everything 1.5a" / "es.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Everything" / "es.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "es.exe",
+        Path(os.environ.get("USERPROFILE", "")) / "scoop" / "shims" / "es.exe",
+        Path(r"C:\ProgramData\chocolatey\bin\es.exe"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def has_everything_app(apps: list[StartApp]) -> bool:
+    if any(a.name.lower().startswith("everything") for a in apps):
+        return True
+    if sys.platform != "win32":
+        return False
+    pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    return (pf / "Everything" / "Everything.exe").is_file() or (pf / "Everything 1.5a" / "Everything64.exe").is_file()
 
 
 def launch_app(app: StartApp) -> None:

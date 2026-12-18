@@ -9,6 +9,7 @@ import pytest
 from deskdive import session as sess
 from deskdive.browser import Browser
 from deskdive.coords import FrameLike
+from deskdive.settings import Settings
 from deskdive.tools import ToolContext
 from google.genai import types
 from google.genai.live import AsyncSession
@@ -31,6 +32,28 @@ class FakeSession:
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
     frame = None if jpeg is None else SimpleNamespace(jpeg=jpeg)
     return ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike | None, frame), [])
+
+
+@pytest.mark.parametrize(("model", "backend", "expected"), [
+    ("gemini-4-hydrogen", "", "standard"),
+    ("models/gemini-4-hydrogen", "", "standard"),
+    ("", "standard", "standard"),
+    ("", "", "live"),
+])
+def test_backend_selection(monkeypatch: pytest.MonkeyPatch, model: str, backend: str, expected: str) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("DESKDIVE_MODEL", model)
+    monkeypatch.setenv("DESKDIVE_BACKEND", backend)
+    assert Settings.from_env().backend == expected
+
+
+def test_hydrogen_rejects_explicit_live_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setenv("DESKDIVE_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("DESKDIVE_BACKEND", "live")
+    with pytest.raises(SystemExit, match="requires DESKDIVE_BACKEND=standard"):
+        Settings.from_env()
 
 
 def _running(call: types.FunctionCall) -> sess._Tools:

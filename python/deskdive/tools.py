@@ -18,9 +18,10 @@ logger = logging.getLogger(__name__)
 _CONFIRM_MS = 15000
 _POINT_RADIUS = 40
 _POINT_MS = 2000
-_WAIT_MAX_S = 10.0
-_RAYCAST_OPEN_S = 0.6  # Raycast's window needs a moment before it takes typing
-_RAYCAST_RUN_S = 0.4
+_WAIT_MAX_S = 4.0
+_WAIT_HARD_MAX_S = 10.0
+_RAYCAST_OPEN_S = 0.35  # Raycast's window needs a moment before it takes typing
+_RAYCAST_RUN_S = 0.25
 _WAIT_POLL_S = 0.25
 _THUMB = (64, 36)  # 20x20 px cells on a 1280x720 frame
 _CELL_DELTA = 24
@@ -138,9 +139,9 @@ TOOL_DECLARATIONS: list[dict] = [
     ),
     _decl(
         "wait",
-        "Wait up to 10 s while an app or page loads. Returns screen_changed true as soon as the screen changes, false after 10 s "
-        "without a change, or interrupted when you send another action. Look at the returned screenshot before acting.",
-        {},
+        "Wait briefly while an app or page loads (default 4 s, max 10 s). Returns screen_changed true as soon as the screen "
+        "changes, false on timeout, or interrupted when another action arrives. Only call wait when something is visibly loading.",
+        {"seconds": {"type": "NUMBER", "description": "Optional max seconds to wait (0.5 to 10, default 4)"}},
         [],
     ),
     _decl(
@@ -280,8 +281,11 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
     start = ctx.wait_baseline or _need_frame(ctx).jpeg
     ctx.wait_baseline = start
     ctx.superseded.clear()
+    limit = _WAIT_MAX_S
+    if "seconds" in args and args["seconds"] is not None:
+        limit = max(0.5, min(float(_num(args, "seconds", _WAIT_MAX_S)), _WAIT_HARD_MAX_S))
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _WAIT_MAX_S
+    deadline = loop.time() + limit
     while True:
         if ctx.superseded.is_set():
             return {"screen_changed": False, "interrupted": "replaced by a newer action"}
