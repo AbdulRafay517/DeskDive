@@ -69,7 +69,15 @@ TOOL_DECLARATIONS: list[dict] = [
         ["x", "y", "notches"],
     ),
     _decl("press_keys", "Press a key combination, e.g. ctrl+c or alt+tab.", {"combo": {**_STR, "description": "Key combo"}}, ["combo"]),
-    _decl("type_text", "Type text into the focused control.", {"text": {**_STR, "description": "Text to type"}}, ["text"]),
+    _decl(
+        "type_text",
+        "Type text into the focused control.",
+        {
+            "text": {**_STR, "description": "Text to type"},
+            "replace": {"type": "BOOLEAN", "description": "Select the field's existing text first so the new text replaces it"},
+        },
+        ["text"],
+    ),
     _decl(
         "find_element",
         "Find UI elements by name in the foreground window; returns their centers as x, y 0-1000.",
@@ -158,6 +166,8 @@ async def _press_keys(args: Args, ctx: ToolContext) -> Result:
 
 
 async def _type_text(args: Args, ctx: ToolContext) -> Result:
+    if args.get("replace"):
+        await asyncio.to_thread(ctx.native.press_keys, "ctrl+a")
     await asyncio.to_thread(ctx.native.paste_text, str(args["text"]))
     return {"ok": True}
 
