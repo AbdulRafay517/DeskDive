@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import ModuleType
 
 from PIL import Image, ImageChops
@@ -33,6 +33,7 @@ class ToolContext:
     apps: list[StartApp]
     browser: Browser | None = None
     wait_baseline: bytes | None = None  # screen before a run of wait calls
+    user_spoke: asyncio.Event = field(default_factory=asyncio.Event)  # ends a running wait at once
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
@@ -196,9 +197,12 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
     # Compare with the screen before the first of consecutive waits, so a change in the gap between two waits still counts.
     start = ctx.wait_baseline or _need_frame(ctx).jpeg
     ctx.wait_baseline = start
+    ctx.user_spoke.clear()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _WAIT_MAX_S
     while True:
+        if ctx.user_spoke.is_set():
+            return {"screen_changed": False, "interrupted": "user spoke"}
         current = _need_frame(ctx).jpeg
         if current is not start and await asyncio.to_thread(screen_changed, start, current):
             ctx.wait_baseline = None

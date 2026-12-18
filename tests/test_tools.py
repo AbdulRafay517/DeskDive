@@ -191,3 +191,18 @@ def test_screen_changed_sees_small_button_appear() -> None:
     ImageDraw.Draw(loaded).rectangle([560, 320, 720, 400], fill=(30, 215, 96))
     assert screen_changed(_encode(loading), _encode(loaded))
 
+
+def test_wait_ends_when_user_speaks() -> None:
+    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+
+    async def scenario() -> dict:
+        async def speak() -> None:
+            await asyncio.sleep(0.3)
+            ctx.user_spoke.set()
+
+        speaker = asyncio.create_task(speak())
+        result = await asyncio.wait_for(dispatch("wait", {}, ctx), 2)
+        await speaker
+        return result
+
+    assert asyncio.run(scenario())["interrupted"] == "user spoke"

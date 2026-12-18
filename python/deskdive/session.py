@@ -27,6 +27,7 @@ _TOOK_OVER_NOTE = "[user took over the mouse/keyboard — stop and wait]"
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
+_HEARD_MS = 4000
 _SETTLE_S = 0.4  # let a click or key press render before showing the model the result
 _WATCH_WINDOW_S = 30.0  # cold app launches can take 20 s+
 _WATCH_POLL_S = 1.0
@@ -51,6 +52,7 @@ class _Resume:
 @dataclass
 class _Turn:
     caption: str = ""
+    heard: str = ""  # the user's words so far, shown at once so they know they were heard
     used_tools: bool = False
     # Screen watch: a model turn that acted and then ended is woken once the screen settles into something new,
     # because new video frames alone never give the model a turn.
@@ -114,16 +116,22 @@ def _caption_ms(text: str) -> int:
 
 # Live models only answer in audio; the audio is dropped and its transcript is shown as a caption instead.
 def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools, ctx: ToolContext) -> None:
-    if content.input_transcription and content.input_transcription.text:
-        logger.info("user", extra={"text": content.input_transcription.text})
+    confirming = tools.running is not None and tools.running.name == "request_confirmation"
+    heard = content.input_transcription.text if content.input_transcription else None
+    if heard:
+        logger.info("user", extra={"text": heard})
         turn.stop_watching()
         turn.wakes_left = _MAX_WAKES
+        ctx.user_spoke.set()
+        turn.heard += heard
+        if not confirming:
+            _native.overlay_text(f"You: {turn.heard.strip()}", _HEARD_MS)
     chunk = content.output_transcription.text if content.output_transcription else None
     if chunk:
+        turn.heard = ""
         turn.stop_watching()
         turn.caption += chunk
         logger.info("model", extra={"text": chunk})
-        confirming = tools.running is not None and tools.running.name == "request_confirmation"
         if not confirming:  # the confirmation prompt owns the caption until the user decides
             _native.overlay_text(turn.caption.strip(), _caption_ms(turn.caption))
     if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
@@ -131,6 +139,7 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         turn.watch_baseline = ctx.frame.jpeg
     if content.interrupted or content.turn_complete:
         turn.caption = ""
+        turn.heard = ""
         turn.used_tools = False
 
 
@@ -150,6 +159,7 @@ def _handle_message(msg: types.LiveServerMessage, turn: _Turn, tools: _Tools, re
         logger.info("go_away received", extra={"time_left": msg.go_away.time_left})
         raise _Reconnect
     if msg.tool_call:
+        turn.heard = ""
         turn.used_tools = True
         turn.stop_watching()
         for call in msg.tool_call.function_calls or []:
