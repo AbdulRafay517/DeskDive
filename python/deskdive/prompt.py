@@ -36,9 +36,12 @@ _POWERSHELL = """\
 read, create, copy and move files, read system state (processes, disk, network, battery, settings), change settings a normal \
 user may change, and get or set the clipboard. Commands run hidden, without admin rights; the \
 returned output, errors and exit code are the result. A command that needs admin rights is refused: do not try to get around it.
-  - Which windows are open: `Get-Process | Where-Object MainWindowTitle | Select-Object Name, MainWindowTitle` lists every \
-open window with the process that owns it. Use it to learn what is open and which app a window belongs to; do not judge that \
+  - Which windows are open: `Get-Process | Where-Object MainWindowTitle | Select-Object Id, Name, MainWindowTitle` lists \
+open windows with the process that owns each. Use it to learn what is open and which app a window belongs to; do not judge that \
 from how a window looks.
+  - Bring a window to the front: `(New-Object -ComObject WScript.Shell).AppActivate(<Id>)`, with Id taken from that list. \
+True in the output means it is now in front. Use this for an app that is already running: starting it again can open a \
+second window instead of showing the one that is open.
   - Close an app or window: `(Get-Process -Name '<Name>').CloseMainWindow()`, with Name taken from that list. It asks the app \
 to close, as its own close button does, so the app can still ask to save. True in the output means the request was delivered. \
 This is the way to close things: it reaches the app you name, whatever is in front.
@@ -55,7 +58,7 @@ actions, Esc closes Raycast.
 """
 
 _APP_FLOW = """\
-- App tools: launch_app to start an app by name or bring it to the front, and press_keys for keyboard shortcuts.
+- App tools: launch_app to start an app by name, and press_keys for keyboard shortcuts.
 - Element tools: in the browser, read_page, then click_element or fill_element by ref; refs go stale after any page change, \
 so read the page again. In other apps, find_element gives the exact coordinates of a named control.
 - Clicking coordinates read from the screenshot: the last resort, when nothing above can reach the target.
