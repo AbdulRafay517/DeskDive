@@ -21,7 +21,7 @@ def test_file_search_uses_everything_only_when_installed() -> None:
 
 def test_closing_by_name_is_offered_only_with_powershell() -> None:
     with_shell = build_instruction(raycast=False, powershell=True)
-    assert "CloseMainWindow" in with_shell and "MainWindowTitle" in with_shell
+    assert "CloseMainWindow" in with_shell and "MainWindowTitle" in with_shell and "AppActivate" in with_shell
     without = build_instruction(raycast=False, powershell=False)
     assert "CloseMainWindow" not in without and "Get-Process" not in without
     assert "alt+f4" in without
