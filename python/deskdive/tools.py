@@ -34,10 +34,12 @@ class ToolContext:
     apps: list[StartApp]
     browser: Browser | None = None
     wait_baseline: bytes | None = None  # screen before a run of wait calls
-    user_spoke: asyncio.Event = field(default_factory=asyncio.Event)  # ends a running wait at once
+    # Ends a running wait at once: the model sent another action, or the server cancelled this one.
+    superseded: asyncio.Event = field(default_factory=asyncio.Event)
     powershell: bool = True  # off when DeskDive itself runs elevated
     raycast_hotkey: str | None = None  # set only when Raycast is installed
     everything: bool = False  # es.exe on PATH
+    named_click_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
@@ -51,6 +53,7 @@ def _decl(name: str, description: str, properties: dict[str, dict[str, str]], re
 _STR = {"type": "STRING"}
 _INT = {"type": "INTEGER"}
 _BOOL = {"type": "BOOLEAN"}
+_NEXT_STEP = {**_STR, "description": "For an unfinished request, the next user-requested step after checking this result"}
 _X = {**_INT, "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"}
 _Y = {**_INT, "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"}
 
@@ -61,7 +64,10 @@ TOOL_DECLARATIONS: list[dict] = [
         "to show a window that is already open, bring that window to the front instead. "
         "Returns launched with the matched name, or error not_found, or error ambiguous with candidates to ask the user about. "
         "A window appearing afterwards does not show the app was running before.",
-        {"name": {**_STR, "description": "App name as the Start menu shows it; part of the name works when only one app matches"}},
+        {
+            "name": {**_STR, "description": "App name as the Start menu shows it; part of the name works when only one app matches"},
+            "next_step": _NEXT_STEP,
+        },
         ["name"],
     ),
     _decl(
@@ -75,6 +81,18 @@ TOOL_DECLARATIONS: list[dict] = [
             "double": {**_BOOL, "description": "true for a double click; default false"},
         },
         ["x", "y"],
+    ),
+    _decl(
+        "click_named",
+        "Click a Windows accessibility control in the foreground window by its exact visible label. Prefer this to "
+        "estimating coordinates. Returns an error without clicking if there is no exact on-screen match or several "
+        "different targets. Use find_element to check their names and roles.",
+        {
+            "name": {**_STR, "description": "Exact accessibility name, case-insensitive"},
+            "role": {**_STR, "description": "Optional accessibility role from find_element, such as Button or ListItem"},
+            "double": {**_BOOL, "description": "true for a double click; default false"},
+        },
+        ["name"],
     ),
     _decl(
         "scroll",
@@ -121,7 +139,7 @@ TOOL_DECLARATIONS: list[dict] = [
     _decl(
         "wait",
         "Wait up to 10 s while an app or page loads. Returns screen_changed true as soon as the screen changes, false after 10 s "
-        "without a change, or interrupted when the user speaks. Look at the returned screenshot before acting.",
+        "without a change, or interrupted when you send another action. Look at the returned screenshot before acting.",
         {},
         [],
     ),
@@ -181,6 +199,37 @@ async def _click(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True}
 
 
+def _on_frame(x: int, y: int, frame: FrameLike) -> bool:
+    return (
+        frame.screen_left <= x < frame.screen_left + frame.screen_width
+        and frame.screen_top <= y < frame.screen_top + frame.screen_height
+    )
+
+
+async def _click_named(args: Args, ctx: ToolContext) -> Result:
+    frame = _need_frame(ctx)
+    name = str(args["name"]).strip()
+    if not name:
+        return {"error": "element_not_found"}
+    role = str(args.get("role", "")).strip().casefold()
+    ctx.named_click_cancelled.clear()
+    found = await asyncio.to_thread(ctx.native.find_elements, name, 100)
+    if ctx.named_click_cancelled.is_set():
+        return {"error": "blocked", "reason": "cancelled"}
+    targets = {
+        (x, y)
+        for label, kind, x, y in found
+        if label.strip().casefold() == name.casefold()
+        and (not role or kind.casefold() == role)
+        and _on_frame(x, y, frame)
+    }
+    if len(targets) != 1:
+        return {"error": "element_ambiguous" if targets else "element_not_found"}
+    ((x, y),) = targets
+    await asyncio.to_thread(ctx.native.click, x, y, "left", bool(args.get("double", False)))
+    return {"ok": True, "clicked": name}
+
+
 async def _scroll(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
     await asyncio.to_thread(ctx.native.scroll, x, y, int(_num(args, "notches")))
@@ -204,11 +253,7 @@ async def _find_element(args: Args, ctx: ToolContext) -> Result:
     found = await asyncio.to_thread(ctx.native.find_elements, str(args["name"]))
     elements = []
     for name, role, sx, sy in found:
-        on_frame = (
-            frame.screen_left <= sx < frame.screen_left + frame.screen_width
-            and frame.screen_top <= sy < frame.screen_top + frame.screen_height
-        )
-        if on_frame:
+        if _on_frame(sx, sy, frame):
             fx, fy = screen_to_frame(sx, sy, frame)
             elements.append({"name": name, "role": role, "x": fx, "y": fy})
     return {"ok": True, "elements": elements}
@@ -234,12 +279,12 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
     # Compare with the screen before the first of consecutive waits, so a change in the gap between two waits still counts.
     start = ctx.wait_baseline or _need_frame(ctx).jpeg
     ctx.wait_baseline = start
-    ctx.user_spoke.clear()
+    ctx.superseded.clear()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _WAIT_MAX_S
     while True:
-        if ctx.user_spoke.is_set():
-            return {"screen_changed": False, "interrupted": "user spoke"}
+        if ctx.superseded.is_set():
+            return {"screen_changed": False, "interrupted": "replaced by a newer action"}
         current = _need_frame(ctx).jpeg
         if current is not start and await asyncio.to_thread(screen_changed, start, current):
             ctx.wait_baseline = None
@@ -272,7 +317,10 @@ POWERSHELL_DECLARATION = _decl(
     "Run a PowerShell command or script hidden in the background, without admin rights. It acts on what the command names, "
     "whichever window is in front. Returns exit_code, output and errors (each cut at 4000 characters), or error refused for a "
     "command that asks for admin rights or stops explorer.exe, or error timeout after 30 s.",
-    {"command": {**_STR, "description": "PowerShell command or script; it runs non-interactively and cannot answer prompts"}},
+    {
+        "command": {**_STR, "description": "PowerShell command or script; it runs non-interactively and cannot answer prompts"},
+        "next_step": _NEXT_STEP,
+    },
     ["command"],
 )
 RAYCAST_DECLARATION = _decl(
@@ -285,6 +333,26 @@ RAYCAST_DECLARATION = _decl(
     },
     ["query"],
 )
+
+
+# Tools that can take seconds. They are declared non-blocking, so the model keeps hearing and answering the user while
+# one runs. The rest stay blocking: input tools finish at once, raycast is a short burst of keys into whatever has focus,
+# and request_confirmation is a gate the model must not talk or act past. Browser calls are all slow by this measure:
+# their names are only known at run time and each may take up to the bridge's 20 s timeout.
+_BACKGROUND = frozenset({"wait", "run_powershell", "launch_app"})
+
+
+# Tools that read the desktop and change nothing, so they need no place in the order of actions.
+_OBSERVES = frozenset({"look", "find_element"})
+
+
+def only_observes(name: str) -> bool:
+    return name in _OBSERVES
+
+
+def runs_in_background(name: str, ctx: ToolContext | None) -> bool:
+    browser = ctx.browser if ctx else None
+    return name in _BACKGROUND or (browser is not None and name in browser.names)
 
 
 def optional_declarations(ctx: ToolContext) -> list[dict]:
@@ -313,6 +381,7 @@ async def _raycast(args: Args, ctx: ToolContext) -> Result:
 _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
     "click": _click,
+    "click_named": _click_named,
     "scroll": _scroll,
     "press_keys": _press_keys,
     "type_text": _type_text,

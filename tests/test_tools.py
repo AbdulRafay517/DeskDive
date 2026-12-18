@@ -48,6 +48,32 @@ def test_click_converts_to_screen() -> None:
     assert calls == [("click", 1280, 720, "left", False)]
 
 
+def test_click_named_uses_the_exact_accessibility_target() -> None:
+    ctx, calls = make_ctx(
+        find_elements=lambda name, limit: [
+            ("Target settings", "Button", 150, 211),
+            ("Target", "Text", 182, 253),
+            ("Target", "Button", 173, 229),
+        ]
+    )
+    result = asyncio.run(dispatch("click_named", {"name": "target", "role": "Button"}, ctx))
+    assert result == {"ok": True, "clicked": "target"}
+    assert calls == [("click", 173, 229, "left", False)]
+
+
+@pytest.mark.parametrize(
+    ("hits", "error"),
+    [
+        ([("Target settings", "Button", 100, 200), ("Target", "Button", -1, 200)], "element_not_found"),
+        ([("Target", "Button", 100, 200), ("Target", "Button", 100, 250)], "element_ambiguous"),
+    ],
+)
+def test_click_named_refuses_uncertain_targets(hits: list[tuple[str, str, int, int]], error: str) -> None:
+    ctx, calls = make_ctx(find_elements=lambda name, limit: hits)
+    assert asyncio.run(dispatch("click_named", {"name": "Target"}, ctx)) == {"error": error}
+    assert calls == []
+
+
 def test_blocked_reported_not_raised() -> None:
     def boom(*_: object) -> None:
         raise Blocked("user_active")
@@ -198,20 +224,20 @@ def test_screen_changed_sees_small_button_appear() -> None:
     assert screen_changed(_encode(loading), _encode(loaded))
 
 
-def test_wait_ends_when_user_speaks() -> None:
+def test_wait_ends_when_a_newer_call_replaces_it() -> None:
     ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
 
     async def scenario() -> dict:
-        async def speak() -> None:
+        async def replace() -> None:
             await asyncio.sleep(0.3)
-            ctx.user_spoke.set()
+            ctx.superseded.set()
 
-        speaker = asyncio.create_task(speak())
+        replacer = asyncio.create_task(replace())
         result = await asyncio.wait_for(dispatch("wait", {}, ctx), 2)
-        await speaker
+        await replacer
         return result
 
-    assert asyncio.run(scenario())["interrupted"] == "user spoke"
+    assert "interrupted" in asyncio.run(scenario())
 
 
 def test_type_text_replace_selects_existing_text_first() -> None:
