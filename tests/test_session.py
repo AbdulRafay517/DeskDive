@@ -143,6 +143,30 @@ def test_watch_wakes_once_when_screen_settles(monkeypatch: pytest.MonkeyPatch) -
     assert fake.notes == [sess._WAKE_NOTE] and turn.wakes_left == sess._MAX_WAKES - 1
 
 
+def test_watch_does_not_wake_a_model_that_is_still_working(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Measured: turn_complete comes with every tool call and the next step 3-10 s after the tool result.
+    monkeypatch.setattr(sess, "_WATCH_POLL_S", 0.01)
+    monkeypatch.setattr(sess, "screen_changed", lambda a, b: a != b)
+
+    def wakes(turn: sess._Turn, tools: sess._Tools) -> list[str]:
+        fake = FakeSession()
+        turn.watch_until, turn.watch_baseline = time.monotonic() + 60, b"loading"
+
+        async def scenario() -> None:
+            watcher = asyncio.create_task(sess._watch_loop(cast(AsyncSession, fake), tools, _ctx(b"loaded"), turn))
+            await asyncio.sleep(0.2)
+            watcher.cancel()
+
+        asyncio.run(scenario())
+        return fake.notes
+
+    assert wakes(sess._Turn(), sess._Tools(replied_at=time.monotonic())) == []
+    turn, tools = sess._Turn(), sess._Tools()
+    sess._handle_message(types.LiveServerMessage(server_content=_done()), turn, tools, sess._Resume(), _ctx())
+    assert wakes(turn, tools) == []
+    assert wakes(sess._Turn(), sess._Tools(replied_at=time.monotonic() - sess._QUIET_S)) == [sess._WAKE_NOTE]
+
+
 def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyPatch) -> None:
     # Measured: frames streamed while a call is pending never reach the model, so the result must carry the screen.
     _fake_capture(monkeypatch, b"after-click")
