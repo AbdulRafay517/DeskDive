@@ -3,6 +3,8 @@ import logging
 import sys
 
 _STD_ATTRS = set(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
+# These log every request URL at INFO, and the browser bridge URL carries a secret.
+_URL_LOGGERS = ("httpx", "httpx2", "httpcore", "mcp")
 
 
 class _JsonFormatter(logging.Formatter):
@@ -23,3 +25,5 @@ def setup_logging(level: int = logging.INFO) -> None:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(_JsonFormatter())
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    for name in _URL_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
