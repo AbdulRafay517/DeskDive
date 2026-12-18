@@ -206,3 +206,15 @@ def test_wait_ends_when_user_speaks() -> None:
         return result
 
     assert asyncio.run(scenario())["interrupted"] == "user spoke"
+
+
+def test_type_text_replace_selects_existing_text_first() -> None:
+    ctx, calls = make_ctx()
+    assert asyncio.run(dispatch("type_text", {"text": "Jat Abrar-ul-Haq", "replace": True}, ctx)) == {"ok": True}
+    assert calls == [("press_keys", "ctrl+a"), ("paste_text", "Jat Abrar-ul-Haq")]
+
+
+def test_type_text_inserts_by_default() -> None:
+    ctx, calls = make_ctx()
+    asyncio.run(dispatch("type_text", {"text": "hello"}, ctx))
+    assert calls == [("paste_text", "hello")]
