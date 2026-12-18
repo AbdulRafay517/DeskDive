@@ -1,7 +1,7 @@
 import os
 from dataclasses import dataclass, field
 
-DEFAULT_MODEL = "gemini-3.8-live"
+DEFAULT_MODEL = "gemini-4-live"
 
 
 @dataclass(frozen=True)

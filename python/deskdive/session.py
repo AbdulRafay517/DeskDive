@@ -208,7 +208,8 @@ async def run(settings: Settings) -> None:
         await asyncio.to_thread(_native.start)
         apps = await asyncio.to_thread(load_start_apps)
         ctx = ToolContext(native=_native, frame=None, apps=apps)
-        client = genai.Client(api_key=settings.api_key)
+        # Live is served only on v1beta/v1alpha; the SDK's default v1 answers every Live connect with HTTP 404.
+        client = genai.Client(api_key=settings.api_key, http_options=types.HttpOptions(api_version="v1beta"))
         resume = _Resume()
         attempts: list[float] = []
         interrupted = False
