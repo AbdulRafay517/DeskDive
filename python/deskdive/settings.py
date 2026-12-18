@@ -8,7 +8,6 @@ DEFAULT_MODEL = "gemini-3.8-live"
 class Settings:
     api_key: str = field(repr=False)
     model: str
-    full_duplex: bool
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -18,5 +17,4 @@ class Settings:
         return cls(
             api_key=api_key,
             model=os.environ.get("DESKDIVE_MODEL", "").strip() or DEFAULT_MODEL,
-            full_duplex=os.environ.get("DESKDIVE_FULL_DUPLEX") == "1",
         )
