@@ -256,7 +256,11 @@ class GeminiBrain:
                 if delay is None or attempt == _RATE_LIMIT_RETRIES:
                     raise
                 logger.warning("model rate limited", extra={"model": self.model, "retry_in_s": round(delay)})
-                _native.overlay_text(f"Gemini rate limit reached. Continuing in {round(delay)} s.", round(delay * 1000))
+                _native.overlay_text(
+                    f"Gemini rate limit reached. Continuing in {round(delay)} s.",
+                    round(delay * 1000),
+                    kind="notice",
+                )
                 await asyncio.sleep(delay)
         else:
             raise AssertionError("unreachable")

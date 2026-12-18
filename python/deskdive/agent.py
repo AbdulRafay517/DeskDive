@@ -14,7 +14,7 @@ import time
 
 from deskdive import _native
 from deskdive.brains import Brain, Call, Heard, Outcome, Reply
-from deskdive.coords import FrameLike
+from deskdive.coords import FrameLike, frame_to_screen
 from deskdive.tools import ToolContext, dispatch, only_observes
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,18 @@ def tool_status(call: Call) -> str:
     return f"Running {name.replace('_', ' ')}..."
 
 
+def _call_screen_point(call: Call, frame: FrameLike | None) -> tuple[int, int] | None:
+    if frame is None or call.name not in {"click", "scroll", "point_at"}:
+        return None
+    x, y = call.args.get("x"), call.args.get("y")
+    if x is None or y is None:
+        return None
+    try:
+        return frame_to_screen(float(str(x)), float(str(y)), frame)
+    except (TypeError, ValueError):
+        return None
+
+
 def _is_rate_limit(error: Exception) -> bool:
     return getattr(error, "code", None) == 429 or getattr(error, "status_code", None) == 429
 
@@ -116,7 +128,7 @@ class Agent:
             logger.info("stopped by the user")
             self._interrupt()
             self._halt = True
-            _native.overlay_text("Stopped.", _NOTICE_MS)
+            _native.overlay_text("Stopped.", _NOTICE_MS, kind="notice")
         elif self.busy and _CORRECTION.match(text):
             self._interrupt()
         elif self._acting == "wait":
@@ -127,7 +139,7 @@ class Agent:
     def partial(self, text: str) -> None:
         """Live transcript while the user is still talking; shown only when it covers nothing else."""
         if text and not self.busy:
-            _native.overlay_text(f"\u201c{text}\u201d", _PARTIAL_MS)
+            _native.overlay_text(f"\u201c{text}\u201d", _PARTIAL_MS, kind="user")
 
     def user_took_over(self) -> None:
         if not self.busy:
@@ -177,7 +189,7 @@ class Agent:
                 continue
             if steps >= self.max_steps:
                 self._working = False
-                _native.overlay_text(f"Paused after {steps} steps. Speak to continue.", _NOTICE_MS)
+                _native.overlay_text(f"Paused after {steps} steps. Speak to continue.", _NOTICE_MS, kind="notice")
                 continue
             reply = await self._think()
             if reply is None:
@@ -188,7 +200,7 @@ class Agent:
                 pending = await self._act(reply.calls, narrated=bool(reply.text.strip()))
 
     async def _think(self) -> Reply | None:
-        _native.overlay_text("Working..." if self._working else "Thinking...", _STATUS_MS)
+        _native.overlay_text("Working..." if self._working else "Thinking...", _STATUS_MS, kind="status")
         self._thinking = asyncio.create_task(self.brain.think(self._caption))
         try:
             return await self._thinking
@@ -204,7 +216,7 @@ class Agent:
             notice = "Model quota exhausted. Check your plan's rate limits." if _is_rate_limit(error) else (
                 "Model request failed. Speak again to continue."
             )
-            _native.overlay_text(notice, _NOTICE_MS)
+            _native.overlay_text(notice, _NOTICE_MS, kind="notice")
             return None
         finally:
             self._thinking = None
@@ -212,7 +224,7 @@ class Agent:
     def _caption(self, text: str) -> None:
         text = text.strip()
         if text:
-            _native.overlay_text(text, caption_ms(text))
+            _native.overlay_text(text, caption_ms(text), kind="reply")
 
     def _interrupted_batch(self) -> str | None:
         if self._halt:
@@ -244,7 +256,11 @@ class Agent:
             status = tool_status(call)
             if status and (not narrated or i > 0 or call.name == "wait"):
                 label = f"Step {i + 1}/{total}: {status}" if total > 1 else status
-                _native.overlay_text(label, _STATUS_MS)
+                pt = _call_screen_point(call, self.ctx.frame)
+                if pt is not None:
+                    _native.overlay_text(label, _STATUS_MS, x=pt[0], y=pt[1], kind="status")
+                else:
+                    _native.overlay_text(label, _STATUS_MS, kind="status")
             self._acting = call.name
             started = time.monotonic()
             try:
