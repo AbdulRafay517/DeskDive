@@ -187,3 +187,24 @@ def test_heard_caption_starts_fresh_after_model_acts(monkeypatch: pytest.MonkeyP
     sess._handle_message(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[])), turn, tools, sess._Resume(), ctx)
     sess._handle_content(_said("Play a trailer."), turn, tools, ctx)
     assert shown[-1] == "You: Play a trailer."
+
+
+def test_watch_survives_the_models_spoken_reply_after_a_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Measured order from gemini-4-live: tool_call, turn_complete, then the spoken reply, then turn_complete again.
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: None))
+    turn, tools, ctx = sess._Turn(), sess._Tools(), _ctx(b"desktop")
+    sess._handle_message(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[])), turn, tools, sess._Resume(), ctx)
+    sess._handle_content(_done(), turn, tools, ctx)
+    sess._handle_content(_reply("Sure, opening Spotify."), turn, tools, ctx)
+    sess._handle_content(_done(), turn, tools, ctx)
+    assert turn.watch_until > time.monotonic()
+
+
+def test_no_watch_after_a_chat_only_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: None))
+    turn, tools, ctx = sess._Turn(), sess._Tools(), _ctx(b"desktop")
+    sess._handle_content(_said("What time is it?"), turn, tools, ctx)
+    sess._handle_content(_reply("It is noon."), turn, tools, ctx)
+    sess._handle_content(_done(), turn, tools, ctx)
+    assert turn.watch_until == 0.0
+

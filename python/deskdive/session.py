@@ -53,7 +53,7 @@ class _Resume:
 class _Turn:
     caption: str = ""
     heard: str = ""  # the user's words so far, shown at once so they know they were heard
-    used_tools: bool = False
+    used_tools: bool = False  # acted since the user last spoke
     # Screen watch: a model turn that acted and then ended is woken once the screen settles into something new,
     # because new video frames alone never give the model a turn.
     watch_until: float = 0.0
@@ -122,14 +122,14 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         logger.info("user", extra={"text": heard})
         turn.stop_watching()
         turn.wakes_left = _MAX_WAKES
+        turn.used_tools = False
         ctx.user_spoke.set()
         turn.heard += heard
         if not confirming:
             _native.overlay_text(f"You: {turn.heard.strip()}", _HEARD_MS)
     chunk = content.output_transcription.text if content.output_transcription else None
-    if chunk:
+    if chunk:  # speaking does not stop the watch: a model that says "opening Spotify" and stops still needs waking
         turn.heard = ""
-        turn.stop_watching()
         turn.caption += chunk
         logger.info("model", extra={"text": chunk})
         if not confirming:  # the confirmation prompt owns the caption until the user decides
@@ -140,7 +140,6 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
     if content.interrupted or content.turn_complete:
         turn.caption = ""
         turn.heard = ""
-        turn.used_tools = False
 
 
 def _cancel_calls(ids: set[str], tools: _Tools) -> None:
