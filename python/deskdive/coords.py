@@ -8,6 +8,7 @@ class FrameLike(Protocol):
     screen_top: int
     screen_width: int
     screen_height: int
+    jpeg: bytes
 
 
 # Gemini points at images on a 0-1000 grid per axis, whatever the image size (measured: it never answers in pixels).

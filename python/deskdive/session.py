@@ -15,7 +15,7 @@ from deskdive.apps import load_start_apps
 from deskdive.audio import MIC_MIME, mic_chunks
 from deskdive.prompt import SYSTEM_INSTRUCTION
 from deskdive.settings import Settings
-from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch
+from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch, screen_changed
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,11 @@ _TOOK_OVER_NOTE = "[user took over the mouse/keyboard — stop and wait]"
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
+_SETTLE_S = 0.4  # let a click or key press render before showing the model the result
+_WATCH_WINDOW_S = 30.0  # cold app launches can take 20 s+
+_WATCH_POLL_S = 1.0
+_MAX_WAKES = 3  # per user request
+_WAKE_NOTE = "[screen changed. If the task is unfinished, continue it; otherwise say nothing]"
 _INTERRUPTED_NOTE = "[connection dropped mid-action; unfinished actions were abandoned — check the screen before continuing]"
 
 
@@ -44,8 +49,17 @@ class _Resume:
 
 
 @dataclass
-class _Caption:
-    text: str = ""
+class _Turn:
+    caption: str = ""
+    used_tools: bool = False
+    # Screen watch: a model turn that acted and then ended is woken once the screen settles into something new,
+    # because new video frames alone never give the model a turn.
+    watch_until: float = 0.0
+    watch_baseline: bytes | None = None
+    wakes_left: int = _MAX_WAKES
+
+    def stop_watching(self) -> None:
+        self.watch_until = 0.0
 
 
 @dataclass
@@ -99,18 +113,25 @@ def _caption_ms(text: str) -> int:
 
 
 # Live models only answer in audio; the audio is dropped and its transcript is shown as a caption instead.
-def _handle_content(content: types.LiveServerContent, caption: _Caption, tools: _Tools) -> None:
+def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools, ctx: ToolContext) -> None:
     if content.input_transcription and content.input_transcription.text:
         logger.info("user", extra={"text": content.input_transcription.text})
+        turn.stop_watching()
+        turn.wakes_left = _MAX_WAKES
     chunk = content.output_transcription.text if content.output_transcription else None
     if chunk:
-        caption.text += chunk
+        turn.stop_watching()
+        turn.caption += chunk
         logger.info("model", extra={"text": chunk})
         confirming = tools.running is not None and tools.running.name == "request_confirmation"
         if not confirming:  # the confirmation prompt owns the caption until the user decides
-            _native.overlay_text(caption.text.strip(), _caption_ms(caption.text))
+            _native.overlay_text(turn.caption.strip(), _caption_ms(turn.caption))
+    if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
+        turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
+        turn.watch_baseline = ctx.frame.jpeg
     if content.interrupted or content.turn_complete:
-        caption.text = ""
+        turn.caption = ""
+        turn.used_tools = False
 
 
 def _cancel_calls(ids: set[str], tools: _Tools) -> None:
@@ -120,7 +141,7 @@ def _cancel_calls(ids: set[str], tools: _Tools) -> None:
     logger.info("tool calls cancelled", extra={"ids": sorted(ids)})
 
 
-def _handle_message(msg: types.LiveServerMessage, caption: _Caption, tools: _Tools, resume: _Resume) -> None:
+def _handle_message(msg: types.LiveServerMessage, turn: _Turn, tools: _Tools, resume: _Resume, ctx: ToolContext) -> None:
     update = msg.session_resumption_update
     if update and update.resumable and update.new_handle:
         resume.handle = update.new_handle
@@ -129,19 +150,53 @@ def _handle_message(msg: types.LiveServerMessage, caption: _Caption, tools: _Too
         logger.info("go_away received", extra={"time_left": msg.go_away.time_left})
         raise _Reconnect
     if msg.tool_call:
+        turn.used_tools = True
+        turn.stop_watching()
         for call in msg.tool_call.function_calls or []:
             tools.queue.put_nowait(call)
     if msg.tool_call_cancellation:
         _cancel_calls(set(msg.tool_call_cancellation.ids or []), tools)
     if msg.server_content:
-        _handle_content(msg.server_content, caption, tools)
+        _handle_content(msg.server_content, turn, tools, ctx)
 
 
-async def _receive_loop(session: AsyncSession, tools: _Tools, resume: _Resume) -> None:
-    caption = _Caption()
+async def _receive_loop(session: AsyncSession, tools: _Tools, resume: _Resume, ctx: ToolContext, turn: _Turn) -> None:
     while True:  # receive() ends after each model turn
         async for msg in session.receive():
-            _handle_message(msg, caption, tools, resume)
+            _handle_message(msg, turn, tools, resume, ctx)
+
+
+async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, turn: _Turn) -> None:
+    previous: bytes | None = None
+    while True:
+        await asyncio.sleep(_WATCH_POLL_S)
+        baseline = turn.watch_baseline
+        if ctx.frame is None or baseline is None or tools.busy or time.monotonic() > turn.watch_until:
+            previous = None
+            continue
+        current = ctx.frame.jpeg
+        changed = await asyncio.to_thread(screen_changed, baseline, current)
+        # Wake only once the change has settled, not mid splash screen; steady motion (video) never settles.
+        settled = previous is not None and not await asyncio.to_thread(screen_changed, previous, current)
+        previous = current
+        if changed and settled:
+            turn.stop_watching()
+            turn.wakes_left -= 1
+            logger.info("screen settled after the model stopped; waking it", extra={"wakes_left": turn.wakes_left})
+            await _say(session, _WAKE_NOTE)
+
+
+async def _screen_after(ctx: ToolContext) -> list[types.FunctionResponsePart] | None:
+    # Measured: frames streamed while a call is pending never reach the model; without this it judges every step
+    # from the screen as it was before its own action.
+    await asyncio.sleep(_SETTLE_S)
+    try:
+        frame = await asyncio.to_thread(_native.capture_frame)
+    except RuntimeError:
+        logger.warning("frame capture after tool failed", exc_info=True)
+        return None
+    ctx.frame = frame
+    return [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg"))]
 
 
 async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -> None:
@@ -155,8 +210,9 @@ async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -
         result = await dispatch(name, dict(call.args or {}), ctx)
         logger.info("tool call", extra={"tool": name, "error": result.get("error"), "approved": result.get("approved")})
         if call.id not in tools.cancelled:
+            parts = await _screen_after(ctx)
             await session.send_tool_response(
-                function_responses=types.FunctionResponse(id=call.id, name=name, response=result)
+                function_responses=types.FunctionResponse(id=call.id, name=name, response=result, parts=parts)
             )
         tools.running = None
 
@@ -202,7 +258,9 @@ async def _session(
         async with asyncio.TaskGroup() as tg:
             tg.create_task(_mic_loop(session))
             tg.create_task(_frame_loop(session, ctx))
-            tg.create_task(_receive_loop(session, tools, resume))
+            turn = _Turn()
+            tg.create_task(_receive_loop(session, tools, resume, ctx, turn))
+            tg.create_task(_watch_loop(session, tools, ctx, turn))
             tg.create_task(_tool_worker(session, tools, ctx))
             tg.create_task(_event_loop(session, tools))
 

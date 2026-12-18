@@ -1,10 +1,13 @@
 import asyncio
+import io
 import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import ModuleType
+
+from PIL import Image, ImageChops
 
 from deskdive import apps as apps_mod
 from deskdive.apps import StartApp, ToolUnavailable, match_app
@@ -16,6 +19,11 @@ logger = logging.getLogger(__name__)
 _CONFIRM_MS = 15000
 _POINT_RADIUS = 40
 _POINT_MS = 2000
+_WAIT_MAX_S = 10.0
+_WAIT_POLL_S = 0.25
+_THUMB = (64, 36)  # 20x20 px cells on a 1280x720 frame
+_CELL_DELTA = 24
+_CHANGED_CELLS = 6  # a spinner, caret or the cursor stays at or below this; a new button or dialog does not
 
 
 @dataclass
@@ -24,6 +32,7 @@ class ToolContext:
     frame: FrameLike | None
     apps: list[StartApp]
     browser: Browser | None = None
+    wait_baseline: bytes | None = None  # screen before a run of wait calls
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
@@ -71,6 +80,12 @@ TOOL_DECLARATIONS: list[dict] = [
         "Show a short caption on screen.",
         {"text": _STR, "seconds": {"type": "NUMBER", "description": "Display time, default 4"}},
         ["text"],
+    ),
+    _decl(
+        "wait",
+        "Wait up to 10 s while an app or page loads. Returns early when the screen changes; look at the screen again before acting.",
+        {},
+        [],
     ),
     _decl("point_at", "Draw a circle at a screen point (x, y 0-1000).", {"x": _INT, "y": _INT}, ["x", "y"]),
     _decl(
@@ -167,6 +182,32 @@ async def _show_text(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True}
 
 
+def _thumb(jpeg: bytes) -> Image.Image:
+    return Image.open(io.BytesIO(jpeg)).convert("L").resize(_THUMB)
+
+
+def screen_changed(before: bytes, after: bytes) -> bool:
+    diff = ImageChops.difference(_thumb(before), _thumb(after)).tobytes()
+    moved = sum(1 for d in diff if d > _CELL_DELTA)
+    return moved > _CHANGED_CELLS
+
+
+async def _wait(args: Args, ctx: ToolContext) -> Result:
+    # Compare with the screen before the first of consecutive waits, so a change in the gap between two waits still counts.
+    start = ctx.wait_baseline or _need_frame(ctx).jpeg
+    ctx.wait_baseline = start
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _WAIT_MAX_S
+    while True:
+        current = _need_frame(ctx).jpeg
+        if current is not start and await asyncio.to_thread(screen_changed, start, current):
+            ctx.wait_baseline = None
+            return {"screen_changed": True}
+        if loop.time() >= deadline:
+            return {"screen_changed": False, "next": "Nothing changed yet. Call wait again to keep waiting."}
+        await asyncio.sleep(_WAIT_POLL_S)
+
+
 async def _point_at(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
     await asyncio.to_thread(ctx.native.overlay_circle, x, y, _POINT_RADIUS, _POINT_MS)
@@ -192,11 +233,14 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "find_element": _find_element,
     "show_text": _show_text,
     "point_at": _point_at,
+    "wait": _wait,
     "request_confirmation": _request_confirmation,
 }
 
 
 async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
+    if name != "wait":
+        ctx.wait_baseline = None
     handler = _HANDLERS.get(name)
     browser = ctx.browser
     is_browser_tool = handler is None and browser is not None and name in browser.names
