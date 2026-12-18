@@ -9,7 +9,6 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 _POWERSHELL_TIMEOUT_S = 10
-_ES_TIMEOUT_S = 5
 _MAX_CANDIDATES = 5
 
 
@@ -78,19 +77,3 @@ def launch_app(app: StartApp) -> None:
         raise ToolUnavailable("launch_app needs Windows")
     os.startfile(f"shell:AppsFolder\\{app.app_id}")
 
-
-def find_files(query: str, limit: int = 20) -> list[str]:
-    try:
-        result = subprocess.run(
-            ["es.exe", "-n", str(limit), query],
-            capture_output=True,
-            text=True,
-            timeout=_ES_TIMEOUT_S,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise ToolUnavailable("Everything (es.exe) is not installed or not on PATH") from exc
-    except subprocess.TimeoutExpired:
-        logger.warning("es.exe timed out", extra={"query": query})
-        return []
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]

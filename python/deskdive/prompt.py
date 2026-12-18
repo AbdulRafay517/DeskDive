@@ -20,8 +20,8 @@ Use the first method below that can do the job. Move down the list only when a m
 
 _POWERSHELL = """\
 - PowerShell (run_powershell). First choice for anything a command can do: start apps and open files, folders and URLs \
-(Start-Process), find, read, create, copy and move files, read system state (processes, disk, network, battery, settings), \
-change settings a normal user may change, and get or set the clipboard. Commands run hidden, without admin rights; the \
+(Start-Process), find files by name (es.exe, the Everything command line, when installed; otherwise Get-ChildItem), \
+read, create, copy and move files, read system state (processes, disk, network, battery, settings), change settings a normal user may change, and get or set the clipboard. Commands run hidden, without admin rights; the \
 returned output, errors and exit code are the result. A command that needs admin rights is refused: do not try to get around it.
 """
 
@@ -34,7 +34,7 @@ actions, Esc closes Raycast.
 """
 
 _APP_FLOW = """\
-- App tools: launch_app, open_target for files, folders and URLs, find_files, and press_keys for keyboard shortcuts.
+- App tools: launch_app to start an app by name, and press_keys for keyboard shortcuts.
 - Element tools: in the browser, read_page, then click_element or fill_element by ref; refs go stale after any page change, \
 so read the page again. In other apps, find_element gives the exact coordinates of a named control.
 - Clicking coordinates read from the screenshot: the last resort, when nothing above can reach the target.

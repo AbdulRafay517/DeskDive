@@ -1,8 +1,6 @@
 import asyncio
 import io
 import logging
-import os
-import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from types import ModuleType
@@ -54,8 +52,6 @@ _INT = {"type": "INTEGER"}
 
 TOOL_DECLARATIONS: list[dict] = [
     _decl("launch_app", "Launch an installed app by name.", {"name": {**_STR, "description": "App name"}}, ["name"]),
-    _decl("find_files", "Search files by name with Everything.", {"query": {**_STR, "description": "Search text"}}, ["query"]),
-    _decl("open_target", "Open a file, folder or URL with its default app.", {"target": {**_STR, "description": "Path or URL"}}, ["target"]),
     _decl(
         "click",
         "Click at a screen point; x and y are 0-1000 across the frame.",
@@ -114,12 +110,6 @@ Args = dict[str, object]
 Result = dict[str, object]
 
 
-def open_target(target: str) -> None:
-    if sys.platform != "win32":
-        raise ToolUnavailable("open_target needs Windows")
-    os.startfile(target)
-
-
 def _num(args: Args, key: str, default: float | None = None) -> float:
     return float(str(args.get(key, default)))
 
@@ -142,15 +132,6 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
         return {"error": "not_found"}
     await asyncio.to_thread(apps_mod.launch_app, match.app)
     return {"ok": True, "launched": match.app.name}
-
-
-async def _find_files(args: Args, ctx: ToolContext) -> Result:
-    return {"ok": True, "files": await asyncio.to_thread(apps_mod.find_files, str(args["query"]))}
-
-
-async def _open_target(args: Args, ctx: ToolContext) -> Result:
-    await asyncio.to_thread(open_target, str(args["target"]))
-    return {"ok": True}
 
 
 async def _click(args: Args, ctx: ToolContext) -> Result:
@@ -283,8 +264,6 @@ async def _raycast(args: Args, ctx: ToolContext) -> Result:
 
 _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
-    "find_files": _find_files,
-    "open_target": _open_target,
     "click": _click,
     "scroll": _scroll,
     "press_keys": _press_keys,
