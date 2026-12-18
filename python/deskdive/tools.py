@@ -10,6 +10,7 @@ from types import ModuleType
 from PIL import Image, ImageChops
 
 from deskdive import apps as apps_mod
+from deskdive import shell
 from deskdive.apps import StartApp, ToolUnavailable, match_app
 from deskdive.browser import Browser
 from deskdive.coords import FrameLike, frame_to_screen, screen_to_frame
@@ -20,6 +21,8 @@ _CONFIRM_MS = 15000
 _POINT_RADIUS = 40
 _POINT_MS = 2000
 _WAIT_MAX_S = 10.0
+_RAYCAST_OPEN_S = 0.6  # Raycast's window needs a moment before it takes typing
+_RAYCAST_RUN_S = 0.4
 _WAIT_POLL_S = 0.25
 _THUMB = (64, 36)  # 20x20 px cells on a 1280x720 frame
 _CELL_DELTA = 24
@@ -34,6 +37,8 @@ class ToolContext:
     browser: Browser | None = None
     wait_baseline: bytes | None = None  # screen before a run of wait calls
     user_spoke: asyncio.Event = field(default_factory=asyncio.Event)  # ends a running wait at once
+    powershell: bool = True  # off when DeskDive itself runs elevated
+    raycast_hotkey: str | None = None  # set only when Raycast is installed
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
@@ -236,6 +241,46 @@ async def _request_confirmation(args: Args, ctx: ToolContext) -> Result:
     return {"approved": bool(approved)}
 
 
+POWERSHELL_DECLARATION = _decl(
+    "run_powershell",
+    "Run a PowerShell command hidden in the background, without admin rights, and return its output, errors and exit code.",
+    {"command": {**_STR, "description": "PowerShell command or script"}},
+    ["command"],
+)
+RAYCAST_DECLARATION = _decl(
+    "raycast",
+    "Open Raycast, the Spotlight-style launcher, and type a query into it.",
+    {
+        "query": {**_STR, "description": "What to search for or which command to run"},
+        "run": {"type": "BOOLEAN", "description": "Press Enter to run the top result; false leaves the results open to look at"},
+    },
+    ["query"],
+)
+
+
+def optional_declarations(ctx: ToolContext) -> list[dict]:
+    return ([POWERSHELL_DECLARATION] if ctx.powershell else []) + ([RAYCAST_DECLARATION] if ctx.raycast_hotkey else [])
+
+
+async def _run_powershell(args: Args, ctx: ToolContext) -> Result:
+    if not ctx.powershell:
+        raise ToolUnavailable("PowerShell is off because DeskDive is running as administrator")
+    return await asyncio.to_thread(shell.run_powershell, str(args["command"]))
+
+
+async def _raycast(args: Args, ctx: ToolContext) -> Result:
+    if ctx.raycast_hotkey is None:
+        raise ToolUnavailable("Raycast is not installed")
+    await asyncio.to_thread(ctx.native.press_keys, ctx.raycast_hotkey)
+    await asyncio.sleep(_RAYCAST_OPEN_S)
+    await asyncio.to_thread(ctx.native.press_keys, "ctrl+a")
+    await asyncio.to_thread(ctx.native.paste_text, str(args["query"]))
+    if args.get("run"):
+        await asyncio.sleep(_RAYCAST_RUN_S)
+        await asyncio.to_thread(ctx.native.press_keys, "enter")
+    return {"ok": True}
+
+
 _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
     "find_files": _find_files,
@@ -248,6 +293,8 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "show_text": _show_text,
     "point_at": _point_at,
     "wait": _wait,
+    "run_powershell": _run_powershell,
+    "raycast": _raycast,
     "request_confirmation": _request_confirmation,
 }
 

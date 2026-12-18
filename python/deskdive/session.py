@@ -11,11 +11,18 @@ from websockets.exceptions import ConnectionClosed
 
 from deskdive import _native
 from deskdive import browser as browser_mod
-from deskdive.apps import load_start_apps
+from deskdive.apps import find_raycast, load_start_apps
 from deskdive.audio import MIC_MIME, mic_chunks
-from deskdive.prompt import SYSTEM_INSTRUCTION
+from deskdive.prompt import build_instruction
 from deskdive.settings import Settings
-from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch, screen_changed
+from deskdive.shell import is_elevated
+from deskdive.tools import (
+    TOOL_DECLARATIONS,
+    ToolContext,
+    dispatch,
+    optional_declarations,
+    screen_changed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,11 +87,13 @@ def _abort_pending() -> None:
     _native.overlay_clear()
 
 
-def _config(handle: str | None, extra_tools: list[dict] | None = None) -> types.LiveConnectConfig:
-    declarations = TOOL_DECLARATIONS + (extra_tools or [])
+def _config(handle: str | None, ctx: ToolContext | None = None) -> types.LiveConnectConfig:
+    browser = ctx.browser.declarations if ctx and ctx.browser else []
+    declarations = TOOL_DECLARATIONS + (optional_declarations(ctx) if ctx else []) + browser
+    instruction = build_instruction(raycast=bool(ctx and ctx.raycast_hotkey), powershell=ctx is not None and ctx.powershell)
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
-        system_instruction=SYSTEM_INSTRUCTION,
+        system_instruction=instruction,
         tools=[types.Tool(function_declarations=[types.FunctionDeclaration.model_validate(d) for d in declarations])],
         context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
         session_resumption=types.SessionResumptionConfig(handle=handle),
@@ -266,8 +275,7 @@ async def _session(
     tools: _Tools,
     interrupted: bool,
 ) -> None:
-    extra = ctx.browser.declarations if ctx.browser else None
-    async with client.aio.live.connect(model=settings.model, config=_config(resume.handle, extra)) as session:
+    async with client.aio.live.connect(model=settings.model, config=_config(resume.handle, ctx)) as session:
         logger.info("connected", extra={"model": settings.model, "resumed": resume.handle is not None})
         # The resume handle is never issued mid-function-call, so abandoned call ids are unknown to the
         # resumed session; a FunctionResponse for them would be rejected. Tell the model in a note instead.
@@ -317,7 +325,19 @@ async def run(settings: Settings) -> None:
         apps = await asyncio.to_thread(load_start_apps)
         async with AsyncExitStack() as stack:
             browser = await browser_mod.connect(stack, settings.browser_mcp_url)
-            ctx = ToolContext(native=_native, frame=None, apps=apps, browser=browser)
+            raycast = find_raycast(apps)
+            powershell = not is_elevated()
+            logger.info("startup checks", extra={"raycast": raycast is not None, "powershell": powershell})
+            if not powershell:
+                logger.warning("PowerShell tool off: DeskDive is running as administrator")
+            ctx = ToolContext(
+                native=_native,
+                frame=None,
+                apps=apps,
+                browser=browser,
+                powershell=powershell,
+                raycast_hotkey=settings.raycast_hotkey if raycast else None,
+            )
             await _run_sessions(settings, ctx)
     finally:
         # sync on purpose: must run even while the task is being cancelled

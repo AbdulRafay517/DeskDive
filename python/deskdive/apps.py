@@ -69,6 +69,10 @@ def match_app(query: str, apps: list[StartApp]) -> AppMatch:
     return AppMatch(None, [by_name[n] for n in close])
 
 
+def find_raycast(apps: list[StartApp]) -> StartApp | None:
+    return next((a for a in apps if a.name.lower() == "raycast"), None)
+
+
 def launch_app(app: StartApp) -> None:
     if sys.platform != "win32":
         raise ToolUnavailable("launch_app needs Windows")
