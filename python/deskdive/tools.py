@@ -50,59 +50,99 @@ def _decl(name: str, description: str, properties: dict[str, dict[str, str]], re
 
 _STR = {"type": "STRING"}
 _INT = {"type": "INTEGER"}
+_BOOL = {"type": "BOOLEAN"}
+_X = {**_INT, "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"}
+_Y = {**_INT, "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"}
 
 TOOL_DECLARATIONS: list[dict] = [
-    _decl("launch_app", "Launch an installed app by name.", {"name": {**_STR, "description": "App name"}}, ["name"]),
+    _decl(
+        "launch_app",
+        "Start an installed app by its Start menu name. For an app that is already running this can open another window of it; "
+        "to show a window that is already open, bring that window to the front instead. "
+        "Returns launched with the matched name, or error not_found, or error ambiguous with candidates to ask the user about. "
+        "A window appearing afterwards does not show the app was running before.",
+        {"name": {**_STR, "description": "App name as the Start menu shows it; part of the name works when only one app matches"}},
+        ["name"],
+    ),
     _decl(
         "click",
-        "Click at a screen point; x and y are 0-1000 across the frame.",
+        "Click the screen at a point. It lands on whatever is under that point at that moment, so take the point from the "
+        "latest screenshot. Last resort: use a command, a keyboard shortcut or an element tool when one can reach the target.",
         {
-            "x": {**_INT, "description": "0 (left edge) to 1000 (right edge)"},
-            "y": {**_INT, "description": "0 (top edge) to 1000 (bottom edge)"},
-            "button": {**_STR, "description": "left, right or middle"},
-            "double": {"type": "BOOLEAN", "description": "Double click"},
+            "x": _X,
+            "y": _Y,
+            "button": {**_STR, "description": "left (default), right or middle"},
+            "double": {**_BOOL, "description": "true for a double click; default false"},
         },
         ["x", "y"],
     ),
     _decl(
         "scroll",
-        "Scroll at a screen point (x, y 0-1000); positive notches scroll up.",
-        {"x": _INT, "y": _INT, "notches": {**_INT, "description": "Wheel notches, + is up"}},
+        "Turn the mouse wheel over a point; whatever is under that point scrolls.",
+        {"x": _X, "y": _Y, "notches": {**_INT, "description": "Wheel notches: positive scrolls up, negative scrolls down"}},
         ["x", "y", "notches"],
     ),
-    _decl("press_keys", "Press a key combination, e.g. ctrl+c or alt+tab.", {"combo": {**_STR, "description": "Key combo"}}, ["combo"]),
+    _decl(
+        "press_keys",
+        "Press one key or key combination. It goes to whichever window has focus at that moment, so see the intended window "
+        "in front in the latest screenshot first; a combination such as alt+f4 acts on that window, whatever it is.",
+        {
+            "combo": {
+                **_STR,
+                "description": "Modifiers ctrl, shift, alt, win joined with + to at most one other key: a-z, 0-9, f1-f12, enter, tab, "
+                "esc, backspace, delete, space, up, down, left, right, home, end, pageup, pagedown. Examples: ctrl+c, alt+tab, enter",
+            }
+        },
+        ["combo"],
+    ),
     _decl(
         "type_text",
-        "Type text into the focused control.",
+        "Enter text, all at once, into the control that has keyboard focus at that moment. Put the focus in the intended field "
+        "first and see it there in the latest screenshot.",
         {
-            "text": {**_STR, "description": "Text to type"},
-            "replace": {"type": "BOOLEAN", "description": "Select the field's existing text first so the new text replaces it"},
+            "text": {**_STR, "description": "The exact text to enter"},
+            "replace": {**_BOOL, "description": "true selects the field's existing text first so the new text replaces it; default false"},
         },
         ["text"],
     ),
     _decl(
         "find_element",
-        "Find UI elements by name in the foreground window; returns their centers as x, y 0-1000.",
-        {"name": {**_STR, "description": "Element name"}},
+        "Find controls by name in the window that is in front, through Windows accessibility. Returns each match's name, role "
+        "and center x, y (0-1000), ready for click. An empty list means that window exposes no such control.",
+        {"name": {**_STR, "description": "The control's visible name or label, or part of it; case does not matter"}},
         ["name"],
     ),
     _decl(
         "show_text",
-        "Show a short caption on screen.",
-        {"text": _STR, "seconds": {"type": "NUMBER", "description": "Display time, default 4"}},
+        "Show a short caption on the screen for the user to read.",
+        {"text": {**_STR, "description": "Caption text"}, "seconds": {"type": "NUMBER", "description": "Display time, default 4"}},
         ["text"],
     ),
     _decl(
         "wait",
-        "Wait up to 10 s while an app or page loads. Returns early when the screen changes; look at the screen again before acting.",
+        "Wait up to 10 s while an app or page loads. Returns screen_changed true as soon as the screen changes, false after 10 s "
+        "without a change, or interrupted when the user speaks. Look at the returned screenshot before acting.",
         {},
         [],
     ),
-    _decl("point_at", "Draw a circle at a screen point (x, y 0-1000).", {"x": _INT, "y": _INT}, ["x", "y"]),
+    _decl(
+        "look",
+        "Get a fresh screenshot of the screen as it is now, without doing anything to it. Use it to check a result, or when "
+        "the user asks what is on the screen or whether something worked.",
+        {},
+        [],
+    ),
+    _decl(
+        "point_at",
+        "Draw a circle on the screen for 2 s to show the user where something is. It does not click.",
+        {"x": _X, "y": _Y},
+        ["x", "y"],
+    ),
     _decl(
         "request_confirmation",
-        "Ask the user to approve a risky action; returns approved true/false.",
-        {"action": {**_STR, "description": "What you are about to do"}},
+        "Ask the user on screen to approve an action that sends, posts, buys or deletes; they answer with Enter or Esc within 15 s. "
+        "Returns approved true or false; no answer is false. Approval only permits the action: you still have to perform it.",
+        {"action": {**_STR, "description": "The action in plain words, shown to the user after 'Allow:'"}},
         ["action"],
     ),
 ]
@@ -209,6 +249,10 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
         await asyncio.sleep(_WAIT_POLL_S)
 
 
+async def _look(args: Args, ctx: ToolContext) -> Result:
+    return {"ok": True}  # the screenshot is attached to every tool result
+
+
 async def _point_at(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
     await asyncio.to_thread(ctx.native.overlay_circle, x, y, _POINT_RADIUS, _POINT_MS)
@@ -225,16 +269,19 @@ async def _request_confirmation(args: Args, ctx: ToolContext) -> Result:
 
 POWERSHELL_DECLARATION = _decl(
     "run_powershell",
-    "Run a PowerShell command hidden in the background, without admin rights, and return its output, errors and exit code.",
-    {"command": {**_STR, "description": "PowerShell command or script"}},
+    "Run a PowerShell command or script hidden in the background, without admin rights. It acts on what the command names, "
+    "whichever window is in front. Returns exit_code, output and errors (each cut at 4000 characters), or error refused for a "
+    "command that asks for admin rights or stops explorer.exe, or error timeout after 30 s.",
+    {"command": {**_STR, "description": "PowerShell command or script; it runs non-interactively and cannot answer prompts"}},
     ["command"],
 )
 RAYCAST_DECLARATION = _decl(
     "raycast",
-    "Open Raycast, the Spotlight-style launcher, and type a query into it.",
+    "Open Raycast, the Spotlight-style launcher, and enter a query, replacing any query already there. "
+    "The returned screenshot shows the results.",
     {
         "query": {**_STR, "description": "What to search for or which command to run"},
-        "run": {"type": "BOOLEAN", "description": "Press Enter to run the top result; false leaves the results open to look at"},
+        "run": {**_BOOL, "description": "true presses Enter to run the top result; false (default) leaves the results open to look at"},
     },
     ["query"],
 )
@@ -271,6 +318,7 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "type_text": _type_text,
     "find_element": _find_element,
     "show_text": _show_text,
+    "look": _look,
     "point_at": _point_at,
     "wait": _wait,
     "run_powershell": _run_powershell,
