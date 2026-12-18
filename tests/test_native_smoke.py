@@ -99,14 +99,12 @@ def test_overlay_excluded_from_capture() -> None:
     finally:
         _native.overlay_clear()
     scale = a.width / a.screen_width
-    box = tuple(
-        round(v * scale)
-        for v in (
-            a.screen_width // 2 - radius,
-            a.screen_height // 2 - radius,
-            a.screen_width // 2 + radius,
-            a.screen_height // 2 + radius,
-        )
+    half_w, half_h = a.screen_width // 2, a.screen_height // 2
+    box = (
+        round((half_w - radius) * scale),
+        round((half_h - radius) * scale),
+        round((half_w + radius) * scale),
+        round((half_h + radius) * scale),
     )
     img_a = np.asarray(
         Image.open(io.BytesIO(a.jpeg)).convert("RGB").crop(box), dtype=np.float32
@@ -142,7 +140,9 @@ def test_capture_reflects_change_quickly() -> None:
     scale = after.width / after.screen_width
     cx = round((left + size // 2) * scale)
     cy = round((top + size // 2) * scale)
-    r, g, b = Image.open(io.BytesIO(after.jpeg)).convert("RGB").getpixel((cx, cy))
+    pixel = Image.open(io.BytesIO(after.jpeg)).convert("RGB").getpixel((cx, cy))
+    assert isinstance(pixel, tuple)  # an RGB image yields (r, g, b)
+    r, g, b = pixel
     assert r > 200 and g < 60 and b < 60
 
 
