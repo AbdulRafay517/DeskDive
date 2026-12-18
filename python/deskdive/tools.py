@@ -57,7 +57,8 @@ _Y = {**_INT, "description": "0 (top edge) to 1000 (bottom edge), read from the 
 TOOL_DECLARATIONS: list[dict] = [
     _decl(
         "launch_app",
-        "Start an installed app by its Start menu name; an app that is already running usually comes to the front instead. "
+        "Start an installed app by its Start menu name. For an app that is already running this can open another window of it; "
+        "to show a window that is already open, bring that window to the front instead. "
         "Returns launched with the matched name, or error not_found, or error ambiguous with candidates to ask the user about. "
         "A window appearing afterwards does not show the app was running before.",
         {"name": {**_STR, "description": "App name as the Start menu shows it; part of the name works when only one app matches"}},
