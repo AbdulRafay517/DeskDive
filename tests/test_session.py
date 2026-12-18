@@ -1,10 +1,13 @@
 import asyncio
 import time
+from collections.abc import Callable
 from types import ModuleType, SimpleNamespace
 from typing import cast
 
+import mcp
 import pytest
 from deskdive import session as sess
+from deskdive.browser import Browser
 from deskdive.coords import FrameLike
 from deskdive.tools import ToolContext
 from google.genai import types
@@ -30,6 +33,10 @@ def _ctx(jpeg: bytes | None = None) -> ToolContext:
     return ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike | None, frame), [])
 
 
+def _running(call: types.FunctionCall) -> sess._Tools:
+    return sess._Tools(acting=sess._Lane(running=call))
+
+
 def _run_event(event: str, tools: sess._Tools) -> FakeSession:
     fake = FakeSession()
     asyncio.run(sess._on_event(event, cast(AsyncSession, fake), tools))
@@ -41,20 +48,20 @@ def test_took_over_ignored_while_idle() -> None:
 
 
 def test_took_over_notifies_while_acting() -> None:
-    tools = sess._Tools(running=types.FunctionCall(id="1", name="click"))
+    tools = _running(types.FunctionCall(id="1", name="click"))
     assert _run_event("user_took_over", tools).notes == [sess._TOOK_OVER_NOTE]
 
 
 def test_took_over_notifies_while_queued() -> None:
     tools = sess._Tools()
-    tools.queue.put_nowait(types.FunctionCall(id="1", name="click"))
+    tools.acting.queue.put_nowait(types.FunctionCall(id="1", name="click"))
     assert _run_event("user_took_over", tools).notes == [sess._TOOK_OVER_NOTE]
 
 
 def test_cancellation_aborts_running_decision(monkeypatch: pytest.MonkeyPatch) -> None:
     aborted: list[bool] = []
     monkeypatch.setattr(sess, "_native", SimpleNamespace(cancel_decision=lambda: aborted.append(True)))
-    tools = sess._Tools(running=types.FunctionCall(id="a", name="request_confirmation"))
+    tools = _running(types.FunctionCall(id="a", name="request_confirmation"))
     msg = types.LiveServerMessage(tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["a", "b"]))
     sess._handle_message(msg, sess._Turn(), tools, sess._Resume(), _ctx())
     assert tools.cancelled == {"a", "b"} and aborted == [True]
@@ -74,9 +81,9 @@ def test_worker_skips_cancelled_calls(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async def scenario() -> None:
         tools = sess._Tools(cancelled={"a"})
-        tools.queue.put_nowait(types.FunctionCall(id="a", name="press_keys", args={"combo": "ctrl+v"}))
-        tools.queue.put_nowait(types.FunctionCall(id="b", name="press_keys", args={"combo": "enter"}))
-        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools, ctx))
+        tools.acting.queue.put_nowait(types.FunctionCall(id="a", name="press_keys", args={"combo": "ctrl+v"}))
+        tools.acting.queue.put_nowait(types.FunctionCall(id="b", name="press_keys", args={"combo": "enter"}))
+        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
         while not fake.responses:
             await asyncio.sleep(0.01)
         worker.cancel()
@@ -103,7 +110,7 @@ def test_reply_shown_as_growing_caption(monkeypatch: pytest.MonkeyPatch) -> None
 def test_reply_hidden_while_confirming(monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[str] = []
     monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
-    tools = sess._Tools(running=types.FunctionCall(id="1", name="request_confirmation"))
+    tools = _running(types.FunctionCall(id="1", name="request_confirmation"))
     sess._handle_content(_reply("Waiting for you."), sess._Turn(), tools, _ctx())
     assert shown == []
 
@@ -168,7 +175,8 @@ def test_watch_does_not_wake_a_model_that_is_still_working(monkeypatch: pytest.M
 
 
 def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Measured: frames streamed while a call is pending never reach the model, so the result must carry the screen.
+    # Measured: frames streamed while a call is pending reach the model, but the newest can predate the action, so the
+    # result carries the screen as it is after the action.
     _fake_capture(monkeypatch, b"after-click")
     native = SimpleNamespace(Blocked=RuntimeError, press_keys=lambda combo: None)
     ctx = ToolContext(cast(ModuleType, native), None, [])
@@ -176,8 +184,8 @@ def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyP
 
     async def scenario() -> None:
         tools = sess._Tools()
-        tools.queue.put_nowait(types.FunctionCall(id="a", name="press_keys", args={"combo": "enter"}))
-        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools, ctx))
+        tools.acting.queue.put_nowait(types.FunctionCall(id="a", name="press_keys", args={"combo": "enter"}))
+        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
         while not fake.full:
             await asyncio.sleep(0.01)
         worker.cancel()
@@ -188,7 +196,7 @@ def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyP
     assert ctx.frame is not None and ctx.frame.jpeg == b"after-click"
 
 
-def test_user_speech_acknowledged_and_ends_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_user_speech_acknowledged_and_leaves_a_running_wait_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[str] = []
     monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
     turn, ctx = sess._Turn(), _ctx()
@@ -196,7 +204,7 @@ def test_user_speech_acknowledged_and_ends_wait(monkeypatch: pytest.MonkeyPatch)
         sess._handle_content(types.LiveServerContent(input_transcription=types.Transcription(text=chunk)), turn, sess._Tools(), ctx)
     sess._handle_content(_reply("Opening YouTube."), turn, sess._Tools(), ctx)
     assert shown == ["You: Open", "You: Open YouTube.", "Opening YouTube."]
-    assert ctx.user_spoke.is_set()
+    assert not ctx.superseded.is_set()
 
 
 def _said(text: str) -> types.LiveServerContent:
@@ -236,3 +244,185 @@ def test_no_watch_after_a_chat_only_reply(monkeypatch: pytest.MonkeyPatch) -> No
 def test_tool_log_shows_args_but_not_typed_text() -> None:
     assert sess._loggable({"x": 500, "y": 120}) == {"x": 500, "y": 120}
     assert sess._loggable({"text": "hunter2", "ref": 3}) == {"text": "<7 chars>", "ref": 3}
+
+
+def _behaviors(ctx: ToolContext) -> dict[str | None, types.Behavior | None]:
+    [tool] = sess._config(None, ctx).tools or []
+    assert isinstance(tool, types.Tool)
+    return {d.name: d.behavior for d in tool.function_declarations or []}
+
+
+def test_slow_tools_are_declared_non_blocking() -> None:
+    ctx = _ctx()
+    ctx.raycast_hotkey = "win+alt+space"
+    ctx.browser = Browser(cast(mcp.Client, None), [{"name": "read_page", "description": "", "parameters_json_schema": {}}])
+    behaviors = _behaviors(ctx)
+    slow = {name for name, behavior in behaviors.items() if behavior == types.Behavior.NON_BLOCKING}
+    assert slow == {"wait", "run_powershell", "launch_app", "read_page"}
+    assert {behaviors[name] for name in ("click", "press_keys", "type_text", "scroll", "raycast", "request_confirmation")} == {
+        types.Behavior.BLOCKING
+    }
+
+
+def _call(name: str, call_id: str, /, **args: object) -> types.LiveServerMessage:
+    return types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[types.FunctionCall(id=call_id, name=name, args=args)]))
+
+
+async def _until(done: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not done():
+            await asyncio.sleep(0.01)
+
+
+def _waiting_worker(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeSession, ToolContext, sess._Tools, sess._Turn]:
+    _fake_capture(monkeypatch, b"after")
+    monkeypatch.setattr(sess._native, "overlay_text", lambda t, ms: None, raising=False)
+    monkeypatch.setattr(sess._native, "cancel_decision", lambda: None, raising=False)
+    ctx = ToolContext(cast(ModuleType, SimpleNamespace(Blocked=RuntimeError)), cast(FrameLike, SimpleNamespace(jpeg=b"before")), [])
+    return FakeSession(), ctx, sess._Tools(), sess._Turn()
+
+
+def test_user_turn_during_a_pending_wait_leaves_it_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Measured on gemini-4-live: the server does not cancel a non-blocking call when the user speaks.
+    fake, ctx, tools, turn = _waiting_worker(monkeypatch)
+
+    async def scenario() -> None:
+        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
+        sess._handle_message(_call("wait", "w"), turn, tools, sess._Resume(), ctx)
+        await _until(lambda: tools.acting.running is not None)
+        sess._handle_content(_said("How long will this take?"), turn, tools, ctx)
+        sess._handle_content(_reply("A few seconds.", done=True), turn, tools, ctx)
+        await asyncio.sleep(0.4)  # longer than one poll of the wait
+        assert tools.acting.running is not None and fake.responses == []
+        assert turn.watch_until > 0.0  # the task is still in progress, so the screen watch stays armed
+        worker.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_next_action_ends_a_pending_wait_without_a_second_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake, ctx, tools, turn = _waiting_worker(monkeypatch)
+    cast(SimpleNamespace, ctx.native).press_keys = lambda combo: None
+
+    async def scenario() -> None:
+        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
+        sess._handle_message(_call("wait", "w"), turn, tools, sess._Resume(), ctx)
+        await _until(lambda: tools.acting.running is not None)
+        sess._handle_content(_said("Never mind, press escape."), turn, tools, ctx)
+        sess._handle_message(_call("press_keys", "k", combo="esc"), turn, tools, sess._Resume(), ctx)
+        await _until(lambda: len(fake.full) == 2)
+        worker.cancel()
+
+    asyncio.run(scenario())
+    replaced, pressed = fake.full
+    assert (replaced.id, replaced.scheduling) == ("w", types.FunctionResponseScheduling.SILENT)
+    assert "interrupted" in (replaced.response or {})
+    assert (pressed.id, pressed.scheduling) == ("k", None)
+
+
+def test_look_is_answered_while_a_slow_call_is_still_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Measured on gemini-4-live: asked about the screen mid-command, the model calls look to answer.
+    fake, ctx, tools, turn = _waiting_worker(monkeypatch)
+
+    async def scenario() -> None:
+        workers = [asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), lane, tools, ctx)) for lane in tools.lanes]
+        sess._handle_message(_call("wait", "w"), turn, tools, sess._Resume(), ctx)
+        await _until(lambda: tools.acting.running is not None)
+        sess._handle_content(_said("What is on the screen?"), turn, tools, ctx)
+        sess._handle_message(_call("look", "l"), turn, tools, sess._Resume(), ctx)
+        await _until(lambda: bool(fake.responses))
+        assert fake.responses == ["l"] and tools.acting.running is not None  # the wait goes on
+        for worker in workers:
+            worker.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_a_pending_wait_ends_it_unanswered(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake, ctx, tools, turn = _waiting_worker(monkeypatch)
+
+    async def scenario() -> None:
+        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
+        sess._handle_message(_call("wait", "w"), turn, tools, sess._Resume(), ctx)
+        await _until(lambda: tools.acting.running is not None)
+        cancel = types.LiveServerMessage(tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["w"]))
+        sess._handle_message(cancel, turn, tools, sess._Resume(), ctx)
+        await _until(lambda: not tools.busy)
+        worker.cancel()
+
+    asyncio.run(scenario())
+    assert fake.responses == []
+
+
+def test_cancelling_a_named_click_during_lookup_prevents_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake, ctx, tools, turn = _waiting_worker(monkeypatch)
+    frame = SimpleNamespace(jpeg=b"before", screen_left=0, screen_top=0, screen_width=1280, screen_height=800)
+    ctx.frame = cast(FrameLike, frame)
+    native = cast(SimpleNamespace, ctx.native)
+    clicks: list[tuple] = []
+    native.click = lambda *args: clicks.append(args)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+
+        def find_elements(name: str, limit: int) -> list[tuple[str, str, int, int]]:
+            loop.call_soon_threadsafe(sess._cancel_calls, {"named"}, tools, ctx)
+            return [("Target", "Button", 100, 200)]
+
+        native.find_elements = find_elements
+        sess._handle_message(_call("click_named", "named", name="Target"), turn, tools, sess._Resume(), ctx)
+        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
+        await _until(lambda: not tools.busy)
+        worker.cancel()
+
+    asyncio.run(scenario())
+    assert clicks == [] and fake.responses == []
+
+
+def test_background_result_waits_for_the_model_to_finish_speaking() -> None:
+    ctx = _ctx()
+    assert sess._scheduling("run_powershell", {"exit_code": 0}, ctx) == types.FunctionResponseScheduling.WHEN_IDLE
+    assert sess._scheduling("wait", {"screen_changed": True}, ctx) == types.FunctionResponseScheduling.WHEN_IDLE
+    assert sess._scheduling("click", {"ok": True}, ctx) is None
+
+
+@pytest.mark.parametrize("new_input", [None, "user", "action", "cancel"])
+def test_stalled_background_result_continues_only_the_current_request(
+    monkeypatch: pytest.MonkeyPatch, new_input: str | None
+) -> None:
+    fake, ctx, tools, turn = _waiting_worker(monkeypatch)
+    session = cast(AsyncSession, fake)
+    resume = sess._Resume()
+    monkeypatch.setattr(sess, "_WATCH_POLL_S", 0.01)
+    monkeypatch.setattr(sess, "_QUIET_S", 0.03)
+
+    async def dispatch(name: str, args: dict[str, object], ctx: ToolContext) -> dict[str, object]:
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(sess, "dispatch", dispatch)
+
+    async def scenario() -> None:
+        worker = asyncio.create_task(sess._tool_worker(session, tools.acting, tools, ctx))
+        sess._handle_message(
+            _call("run_powershell", "close", command="close", next_step="Reopen the app."), turn, tools, resume, ctx
+        )
+        await _until(lambda: bool(fake.full))
+        assert fake.full[0].response == {"exit_code": 0, "next_step": "Reopen the app."}
+        assert fake.full[0].scheduling == types.FunctionResponseScheduling.WHEN_IDLE
+        sess._handle_content(_reply("Closing the app.", done=True), turn, tools, ctx)
+        if new_input == "user":
+            sess._handle_content(_said("Never mind."), turn, tools, ctx)
+        elif new_input == "action":
+            sess._handle_message(_call("launch_app", "open", name="App"), turn, tools, resume, ctx)
+            await _until(lambda: len(fake.full) == 2)
+        elif new_input == "cancel":
+            sess._cancel_calls({"close"}, tools, ctx)
+
+        watcher = asyncio.create_task(sess._watch_loop(session, tools, ctx, turn))
+        await asyncio.sleep(0.15)
+        assert fake.notes == ([] if new_input else [sess._CONTINUE_NOTE])
+        worker.cancel()
+        watcher.cancel()
+
+    monkeypatch.setattr(sess, "screen_changed", lambda a, b: False)
+    asyncio.run(scenario())
