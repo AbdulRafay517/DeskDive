@@ -10,7 +10,7 @@ from websockets.exceptions import ConnectionClosed
 
 from deskdive import _native
 from deskdive.apps import load_start_apps
-from deskdive.audio import MIC_MIME, Audio, should_send_mic
+from deskdive.audio import MIC_MIME, mic_chunks
 from deskdive.prompt import SYSTEM_INSTRUCTION
 from deskdive.settings import Settings
 from deskdive.tools import TOOL_DECLARATIONS, ToolContext, dispatch
@@ -22,6 +22,9 @@ _POLL_PERIOD_S = 0.05
 _MAX_RECONNECTS = 5
 _RECONNECT_WINDOW_S = 60.0
 _TOOK_OVER_NOTE = "[user took over the mouse/keyboard — stop and wait]"
+_CAPTION_BASE_MS = 4000
+_CAPTION_MS_PER_CHAR = 50
+_CAPTION_MAX_MS = 15000
 _INTERRUPTED_NOTE = "[connection dropped mid-action; unfinished actions were abandoned — check the screen before continuing]"
 
 
@@ -36,6 +39,11 @@ class _Cancel(Exception):
 @dataclass
 class _Resume:
     handle: str | None = None
+
+
+@dataclass
+class _Caption:
+    text: str = ""
 
 
 @dataclass
@@ -66,10 +74,9 @@ def _config(handle: str | None) -> types.LiveConnectConfig:
     )
 
 
-async def _mic_loop(session: AsyncSession, audio: Audio, full_duplex: bool) -> None:
-    async for chunk in audio.mic_chunks():
-        if should_send_mic(audio.playback_queued, full_duplex):
-            await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type=MIC_MIME))
+async def _mic_loop(session: AsyncSession) -> None:
+    async for chunk in mic_chunks():
+        await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type=MIC_MIME))
 
 
 async def _frame_loop(session: AsyncSession, ctx: ToolContext) -> None:
@@ -84,17 +91,23 @@ async def _frame_loop(session: AsyncSession, ctx: ToolContext) -> None:
         await asyncio.sleep(_FRAME_PERIOD_S)
 
 
-def _handle_content(content: types.LiveServerContent, audio: Audio) -> None:
-    if content.interrupted:
-        audio.flush()
+def _caption_ms(text: str) -> int:
+    return min(_CAPTION_BASE_MS + _CAPTION_MS_PER_CHAR * len(text), _CAPTION_MAX_MS)
+
+
+# Live models only answer in audio; the audio is dropped and its transcript is shown as a caption instead.
+def _handle_content(content: types.LiveServerContent, caption: _Caption, tools: _Tools) -> None:
     if content.input_transcription and content.input_transcription.text:
         logger.info("user", extra={"text": content.input_transcription.text})
-    if content.output_transcription and content.output_transcription.text:
-        logger.info("model", extra={"text": content.output_transcription.text})
-    parts = content.model_turn.parts if content.model_turn else None
-    for part in parts or []:
-        if part.inline_data and part.inline_data.data:
-            audio.play(part.inline_data.data)
+    chunk = content.output_transcription.text if content.output_transcription else None
+    if chunk:
+        caption.text += chunk
+        logger.info("model", extra={"text": chunk})
+        confirming = tools.running is not None and tools.running.name == "request_confirmation"
+        if not confirming:  # the confirmation prompt owns the caption until the user decides
+            _native.overlay_text(caption.text.strip(), _caption_ms(caption.text))
+    if content.interrupted or content.turn_complete:
+        caption.text = ""
 
 
 def _cancel_calls(ids: set[str], tools: _Tools) -> None:
@@ -104,7 +117,7 @@ def _cancel_calls(ids: set[str], tools: _Tools) -> None:
     logger.info("tool calls cancelled", extra={"ids": sorted(ids)})
 
 
-def _handle_message(msg: types.LiveServerMessage, audio: Audio, tools: _Tools, resume: _Resume) -> None:
+def _handle_message(msg: types.LiveServerMessage, caption: _Caption, tools: _Tools, resume: _Resume) -> None:
     update = msg.session_resumption_update
     if update and update.resumable and update.new_handle:
         resume.handle = update.new_handle
@@ -118,13 +131,14 @@ def _handle_message(msg: types.LiveServerMessage, audio: Audio, tools: _Tools, r
     if msg.tool_call_cancellation:
         _cancel_calls(set(msg.tool_call_cancellation.ids or []), tools)
     if msg.server_content:
-        _handle_content(msg.server_content, audio)
+        _handle_content(msg.server_content, caption, tools)
 
 
-async def _receive_loop(session: AsyncSession, audio: Audio, tools: _Tools, resume: _Resume) -> None:
+async def _receive_loop(session: AsyncSession, tools: _Tools, resume: _Resume) -> None:
+    caption = _Caption()
     while True:  # receive() ends after each model turn
         async for msg in session.receive():
-            _handle_message(msg, audio, tools, resume)
+            _handle_message(msg, caption, tools, resume)
 
 
 async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -> None:
@@ -148,7 +162,7 @@ async def _say(session: AsyncSession, note: str) -> None:
     await session.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=note)]), turn_complete=True)
 
 
-async def _on_event(event: str | None, session: AsyncSession, audio: Audio, tools: _Tools) -> None:
+async def _on_event(event: str | None, session: AsyncSession, tools: _Tools) -> None:
     if event == "cancel":
         logger.info("cancelled by user (Esc Esc)")
         raise _Cancel
@@ -158,13 +172,12 @@ async def _on_event(event: str | None, session: AsyncSession, audio: Audio, tool
         logger.debug("user input while idle; ignored")
         return
     logger.info("user took over")
-    audio.flush()
     await _say(session, _TOOK_OVER_NOTE)
 
 
-async def _event_loop(session: AsyncSession, audio: Audio, tools: _Tools) -> None:
+async def _event_loop(session: AsyncSession, tools: _Tools) -> None:
     while True:
-        await _on_event(_native.poll_event(), session, audio, tools)
+        await _on_event(_native.poll_event(), session, tools)
         await asyncio.sleep(_POLL_PERIOD_S)
 
 
@@ -172,7 +185,6 @@ async def _session(
     client: genai.Client,
     settings: Settings,
     ctx: ToolContext,
-    audio: Audio,
     resume: _Resume,
     tools: _Tools,
     interrupted: bool,
@@ -184,20 +196,18 @@ async def _session(
         if interrupted:
             await _say(session, _INTERRUPTED_NOTE)
         async with asyncio.TaskGroup() as tg:
-            tg.create_task(_mic_loop(session, audio, settings.full_duplex))
+            tg.create_task(_mic_loop(session))
             tg.create_task(_frame_loop(session, ctx))
-            tg.create_task(_receive_loop(session, audio, tools, resume))
+            tg.create_task(_receive_loop(session, tools, resume))
             tg.create_task(_tool_worker(session, tools, ctx))
-            tg.create_task(_event_loop(session, audio, tools))
+            tg.create_task(_event_loop(session, tools))
 
 
 async def run(settings: Settings) -> None:
-    audio: Audio | None = None
     try:
         await asyncio.to_thread(_native.start)
         apps = await asyncio.to_thread(load_start_apps)
         ctx = ToolContext(native=_native, frame=None, apps=apps)
-        audio = Audio()
         client = genai.Client(api_key=settings.api_key)
         resume = _Resume()
         attempts: list[float] = []
@@ -206,7 +216,7 @@ async def run(settings: Settings) -> None:
             cancelled = False
             tools = _Tools()
             try:
-                await _session(client, settings, ctx, audio, resume, tools, interrupted)
+                await _session(client, settings, ctx, resume, tools, interrupted)
             except* _Cancel:
                 cancelled = True
             except* (_Reconnect, errors.APIError, ConnectionClosed, OSError) as group:
@@ -223,8 +233,6 @@ async def run(settings: Settings) -> None:
             attempts.append(now)
             await asyncio.sleep(len(attempts) - 1)
     finally:
-        if audio is not None:
-            audio.close()
         # sync on purpose: must run even while the task is being cancelled
         _abort_pending()  # an orphaned await_decision thread would otherwise hold asyncio.run open
         _native.stop()
