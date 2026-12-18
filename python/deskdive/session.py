@@ -40,6 +40,9 @@ _SETTLE_S = 0.4  # let a click or key press render before showing the model the 
 _WATCH_WINDOW_S = 30.0  # cold app launches can take 20 s+
 _WATCH_POLL_S = 1.0
 _MAX_WAKES = 3  # per user request
+# Measured on gemini-4-live: turn_complete arrives with every tool call, not when the model is finished, and the
+# next step follows the tool result 3-10 s later. A wake inside that gap interrupts the step and restarts it.
+_QUIET_S = 10.0
 _WAKE_NOTE = "[screen changed. If the task is unfinished, continue it; otherwise say nothing]"
 _INTERRUPTED_NOTE = "[connection dropped mid-action; unfinished actions were abandoned — check the screen before continuing]"
 
@@ -67,6 +70,7 @@ class _Turn:
     watch_until: float = 0.0
     watch_baseline: bytes | None = None
     wakes_left: int = _MAX_WAKES
+    active_at: float = 0.0  # last message from the server
 
     def stop_watching(self) -> None:
         self.watch_until = 0.0
@@ -77,6 +81,7 @@ class _Tools:
     queue: asyncio.Queue[types.FunctionCall] = field(default_factory=asyncio.Queue)
     cancelled: set[str] = field(default_factory=set)
     running: types.FunctionCall | None = None
+    replied_at: float = 0.0  # last tool result sent
 
     @property
     def busy(self) -> bool:
@@ -151,6 +156,8 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
     if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
         turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
         turn.watch_baseline = ctx.frame.jpeg
+    if content.interrupted:
+        logger.info("model interrupted")
     if content.interrupted or content.turn_complete:
         turn.caption = ""
         turn.heard = ""
@@ -171,6 +178,8 @@ def _handle_message(msg: types.LiveServerMessage, turn: _Turn, tools: _Tools, re
     if msg.go_away is not None:
         logger.info("go_away received", extra={"time_left": msg.go_away.time_left})
         raise _Reconnect
+    if msg.tool_call or msg.server_content:
+        turn.active_at = time.monotonic()
     if msg.tool_call:
         turn.heard = ""
         turn.used_tools = True
@@ -194,7 +203,9 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
     while True:
         await asyncio.sleep(_WATCH_POLL_S)
         baseline = turn.watch_baseline
-        if ctx.frame is None or baseline is None or tools.busy or time.monotonic() > turn.watch_until:
+        now = time.monotonic()
+        working = tools.busy or now - max(turn.active_at, tools.replied_at) < _QUIET_S
+        if ctx.frame is None or baseline is None or working or now > turn.watch_until:
             previous = None
             continue
         current = ctx.frame.jpeg
@@ -236,16 +247,25 @@ async def _tool_worker(session: AsyncSession, tools: _Tools, ctx: ToolContext) -
             continue
         tools.running = call
         args = dict(call.args or {})
+        started = time.monotonic()
         result = await dispatch(name, args, ctx)
+        ran_ms = round((time.monotonic() - started) * 1000)
         logger.info(
             "tool call",
-            extra={"tool": name, "tool_args": _loggable(args), "error": result.get("error"), "approved": result.get("approved")},
+            extra={
+                "tool": name,
+                "tool_args": _loggable(args),
+                "error": result.get("error"),
+                "approved": result.get("approved"),
+                "ran_ms": ran_ms,
+            },
         )
         if call.id not in tools.cancelled:
             parts = await _screen_after(ctx)
             await session.send_tool_response(
                 function_responses=types.FunctionResponse(id=call.id, name=name, response=result, parts=parts)
             )
+            tools.replied_at = time.monotonic()
         tools.running = None
 
 

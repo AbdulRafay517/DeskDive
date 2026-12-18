@@ -19,6 +19,27 @@ def test_refuses_commands_that_ask_for_admin(command: str) -> None:
     assert shell.run_powershell(command)["error"] == "refused"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'Stop-Process -Name "explorer" -Force -ErrorAction SilentlyContinue; Start-Process "spotify:"',
+        "Get-Process explorer | Stop-Process",
+        "taskkill /f /im explorer.exe",
+        "(Get-Process explorer).Kill()",
+    ],
+)
+def test_refuses_to_stop_the_windows_shell(command: str) -> None:
+    assert shell.run_powershell(command)["error"] == "refused"
+
+
+def test_other_uses_of_explorer_and_stop_process_still_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[object] = []
+    monkeypatch.setattr(shell.subprocess, "run", lambda *a, **k: ran.append(a) or subprocess.CompletedProcess[bytes](["powershell"], 0, stdout=b"", stderr=b""))
+    for command in ('Start-Process explorer "$HOME\\Downloads"', "Stop-Process -Name notepad; Start-Process explorer"):
+        assert "error" not in shell.run_powershell(command)
+    assert len(ran) == 2
+
+
 def test_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shell, "_TIMEOUT_S", 1)
     assert shell.run_powershell("Start-Sleep -Seconds 5")["error"] == "timeout"

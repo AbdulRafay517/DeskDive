@@ -9,6 +9,12 @@ _MAX_OUTPUT = 4000
 # ponytail: keyword check only. The real boundary is that DeskDive never runs elevated (is_elevated at startup),
 # so nothing it starts has admin rights; this just keeps the model from raising UAC prompts.
 _ELEVATION = re.compile(r"-verb\s+['\"]?runas|\bsudo\b|\brunas(\.exe)?\b", re.IGNORECASE)
+# ponytail: keyword check, same as above. explorer.exe is the taskbar, the desktop and every folder window at once.
+_KILLS_SHELL = re.compile(
+    r"(\b(stop-process|spps|kill|taskkill|tskill)\b|\.kill\(|\bterminate\b)[^;\n]*\bexplorer\b"
+    r"|\bexplorer\b[^;\n]*(\b(stop-process|spps|kill)\b|\.kill\(|\bterminate\b)",
+    re.IGNORECASE,
+)
 _PRELUDE = "$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
@@ -27,6 +33,9 @@ def _clip(data: bytes) -> str:
 def run_powershell(command: str) -> dict[str, object]:
     if _ELEVATION.search(command):
         return {"error": "refused", "detail": "commands that ask for admin rights are not allowed"}
+    if _KILLS_SHELL.search(command):
+        detail = "stopping explorer.exe takes down the taskbar, the desktop and every folder window; close the one window instead"
+        return {"error": "refused", "detail": detail}
     # -EncodedCommand avoids every quoting problem between Python, the command line and PowerShell.
     encoded = base64.b64encode((_PRELUDE + command).encode("utf-16-le")).decode("ascii")
     try:
