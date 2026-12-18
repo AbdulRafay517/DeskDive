@@ -39,6 +39,7 @@ _APP_FLOW = """\
 so read the page again. In other apps, find_element gives the exact coordinates of a named control.
 - Clicking coordinates read from the screenshot: the last resort, when nothing above can reach the target.
 When a field may already hold text, call type_text with replace true.
+To close a window, close that window. Never stop the process behind it: a process can own other windows and unsaved work.
 """
 
 _OUTRO = """
