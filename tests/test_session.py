@@ -163,3 +163,27 @@ def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyP
     assert part.inline_data is not None and part.inline_data.data == b"after-click"
     assert ctx.frame is not None and ctx.frame.jpeg == b"after-click"
 
+
+def test_user_speech_acknowledged_and_ends_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[str] = []
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
+    turn, ctx = sess._Turn(), _ctx()
+    for chunk in ("Open ", "YouTube."):
+        sess._handle_content(types.LiveServerContent(input_transcription=types.Transcription(text=chunk)), turn, sess._Tools(), ctx)
+    sess._handle_content(_reply("Opening YouTube."), turn, sess._Tools(), ctx)
+    assert shown == ["You: Open", "You: Open YouTube.", "Opening YouTube."]
+    assert ctx.user_spoke.is_set()
+
+
+def _said(text: str) -> types.LiveServerContent:
+    return types.LiveServerContent(input_transcription=types.Transcription(text=text))
+
+
+def test_heard_caption_starts_fresh_after_model_acts(monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[str] = []
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms: shown.append(t)))
+    turn, ctx, tools = sess._Turn(), _ctx(), sess._Tools()
+    sess._handle_content(_said("Open YouTube."), turn, tools, ctx)
+    sess._handle_message(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[])), turn, tools, sess._Resume(), ctx)
+    sess._handle_content(_said("Play a trailer."), turn, tools, ctx)
+    assert shown[-1] == "You: Play a trailer."
