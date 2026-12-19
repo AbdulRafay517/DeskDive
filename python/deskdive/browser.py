@@ -45,8 +45,8 @@ async def connect(stack: AsyncExitStack, url: str | None) -> Browser | None:
     try:
         client = await stack.enter_async_context(mcp.Client(url))
         tools = (await client.list_tools()).tools
-    except Exception:
-        logger.warning("browser tools off: cannot reach the Brave MCP bridge", exc_info=True)
+    except Exception as exc:
+        logger.warning("browser tools off: cannot reach the Brave MCP bridge", extra={"error_type": type(exc).__name__})
         return None
     logger.info("browser tools on", extra={"tools": [t.name for t in tools]})
     return Browser(client, to_declarations(tools))
