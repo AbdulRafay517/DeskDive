@@ -66,7 +66,7 @@ mod _native {
     #[pymodule_export]
     use super::capture::{capture_frame, Frame};
     #[pymodule_export]
-    use super::hooks::{await_decision, cancel_decision, poll_event, reset_gate};
+    use super::hooks::{await_decision, cancel_decision, poll_event, reset_gate, set_agent_control};
     #[pymodule_export]
     use super::input::{click, paste_text, press_keys, scroll};
     #[pymodule_export]

@@ -164,6 +164,7 @@ class Agent:
         steps = 0
         while True:
             if not (pending or self._inbox or self._notes):
+                self.ctx.report("listening")
                 self._wake.clear()
                 await self._wake.wait()
                 continue
@@ -200,6 +201,7 @@ class Agent:
                 pending = await self._act(reply.calls, narrated=bool(reply.text.strip()))
 
     async def _think(self) -> Reply | None:
+        self.ctx.report("thinking")
         _native.overlay_text("Working..." if self._working else "Thinking...", _STATUS_MS, kind="status")
         self._thinking = asyncio.create_task(self.brain.think(self._caption))
         try:
@@ -237,6 +239,7 @@ class Agent:
     async def _act(self, calls: list[Call], *, narrated: bool = False) -> list[Outcome]:
         outcomes: list[Outcome] = []
         stop_reason: str | None = None
+        self.ctx.report("acting")
         last_ran: Call | None = None
         total = len(calls)
         for i, call in enumerate(calls):
@@ -300,7 +303,7 @@ class Agent:
         if settle_s > 0:
             await asyncio.sleep(settle_s)
         try:
-            frame = await asyncio.to_thread(_native.capture_frame)
+            frame = await self.ctx.to_thread(_native.capture_frame)
         except RuntimeError:
             logger.warning("frame capture after tool failed", exc_info=True)
             return None

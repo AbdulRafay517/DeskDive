@@ -11,6 +11,7 @@ pub enum GateEvent {
 pub enum BlockReason {
     Cancelled,
     UserActive,
+    UserControl,
 }
 
 impl BlockReason {
@@ -19,6 +20,7 @@ impl BlockReason {
         match self {
             BlockReason::Cancelled => "cancelled",
             BlockReason::UserActive => "user_active",
+            BlockReason::UserControl => "user_control",
         }
     }
 }
@@ -28,6 +30,7 @@ pub struct Gate {
     cancelled: bool,
     blocked_until: u64,
     last_escape: Option<u64>,
+    user_control: bool,
 }
 
 impl Gate {
@@ -64,7 +67,9 @@ impl Gate {
     }
 
     pub fn check(&self, now_ms: u64) -> Result<(), BlockReason> {
-        if self.cancelled {
+        if self.user_control {
+            Err(BlockReason::UserControl)
+        } else if self.cancelled {
             Err(BlockReason::Cancelled)
         } else if now_ms < self.blocked_until {
             Err(BlockReason::UserActive)
@@ -74,7 +79,12 @@ impl Gate {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { user_control: self.user_control, ..Self::default() };
+    }
+
+    pub fn set_agent_control(&mut self, enabled: bool) {
+        self.user_control = !enabled;
+        self.reset();
     }
 
     fn user_activity(&mut self, now_ms: u64) -> Option<GateEvent> {
@@ -94,5 +104,15 @@ mod tests {
     #[test] fn double_escape_cancels() { let mut g = Gate::new(); g.on_key(true, false, 0); assert!(matches!(g.on_key(true, false, 400), Some(GateEvent::Cancel))); assert!(matches!(g.check(10_000), Err(BlockReason::Cancelled))); }
     #[test] fn slow_escapes_do_not_cancel() { let mut g = Gate::new(); g.on_key(true, false, 0); assert!(!matches!(g.on_key(true, false, 401), Some(GateEvent::Cancel))); }
     #[test] fn reset_clears_cancel() { let mut g = Gate::new(); g.on_key(true, false, 0); g.on_key(true, false, 1); g.reset(); assert!(g.check(5).is_ok()); }
+    #[test]
+    fn reset_does_not_clear_user_control() {
+        let mut gate = Gate::new();
+        gate.set_agent_control(false);
+        gate.reset();
+        assert_eq!(gate.check(10_000), Err(BlockReason::UserControl));
+        gate.set_agent_control(true);
+        assert!(gate.check(10_000).is_ok());
+    }
+
     #[test] fn reason_strings() { assert_eq!(BlockReason::Cancelled.as_str(), "cancelled"); assert_eq!(BlockReason::UserActive.as_str(), "user_active"); }
 }

@@ -1,9 +1,13 @@
+from __future__ import annotations
+
 import asyncio
 import io
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 from PIL import Image, ImageChops
 
@@ -12,6 +16,9 @@ from deskdive import shell
 from deskdive.apps import StartApp, ToolUnavailable, match_app
 from deskdive.browser import Browser
 from deskdive.coords import FrameLike, frame_to_screen, screen_to_frame
+
+if TYPE_CHECKING:
+    from deskdive.control import SessionControl
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +48,16 @@ class ToolContext:
     raycast_hotkey: str | None = None  # set only when Raycast is installed
     everything: bool = False  # es.exe on PATH
     named_click_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
+    control: SessionControl | None = None
+
+    async def to_thread(self, fn, /, *args, **kwargs):
+        if self.control is None:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        return await self.control.to_thread(fn, *args, **kwargs)
+
+    def report(self, activity: str) -> None:
+        if self.control is not None:
+            self.control.report(activity)
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
@@ -202,13 +219,20 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
         if match.candidates:
             return {"error": "ambiguous", "candidates": [a.name for a in match.candidates]}
         return {"error": "not_found"}
-    await asyncio.to_thread(apps_mod.launch_app, match.app)
+    app = match.app
+
+    def launch() -> None:
+        admission = nullcontext() if ctx.control is None else ctx.control.admit()
+        with admission:
+            apps_mod.launch_app(app)
+
+    await ctx.to_thread(launch)
     return {"ok": True, "launched": match.app.name}
 
 
 async def _click(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await asyncio.to_thread(ctx.native.click, x, y, str(args.get("button", "left")), bool(args.get("double", False)))
+    await ctx.to_thread(ctx.native.click, x, y, str(args.get("button", "left")), bool(args.get("double", False)))
     return {"ok": True}
 
 
@@ -226,7 +250,7 @@ async def _click_named(args: Args, ctx: ToolContext) -> Result:
         return {"error": "element_not_found"}
     role = str(args.get("role", "")).strip().casefold()
     ctx.named_click_cancelled.clear()
-    found = await asyncio.to_thread(ctx.native.find_elements, name, 100)
+    found = await ctx.to_thread(ctx.native.find_elements, name, 100)
     if ctx.named_click_cancelled.is_set():
         return {"error": "blocked", "reason": "cancelled"}
     targets = {
@@ -239,31 +263,31 @@ async def _click_named(args: Args, ctx: ToolContext) -> Result:
     if len(targets) != 1:
         return {"error": "element_ambiguous" if targets else "element_not_found"}
     ((x, y),) = targets
-    await asyncio.to_thread(ctx.native.click, x, y, "left", bool(args.get("double", False)))
+    await ctx.to_thread(ctx.native.click, x, y, "left", bool(args.get("double", False)))
     return {"ok": True, "clicked": name}
 
 
 async def _scroll(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await asyncio.to_thread(ctx.native.scroll, x, y, int(_num(args, "notches")))
+    await ctx.to_thread(ctx.native.scroll, x, y, int(_num(args, "notches")))
     return {"ok": True}
 
 
 async def _press_keys(args: Args, ctx: ToolContext) -> Result:
-    await asyncio.to_thread(ctx.native.press_keys, str(args["combo"]))
+    await ctx.to_thread(ctx.native.press_keys, str(args["combo"]))
     return {"ok": True}
 
 
 async def _type_text(args: Args, ctx: ToolContext) -> Result:
     if args.get("replace"):
-        await asyncio.to_thread(ctx.native.press_keys, "ctrl+a")
-    await asyncio.to_thread(ctx.native.paste_text, str(args["text"]))
+        await ctx.to_thread(ctx.native.press_keys, "ctrl+a")
+    await ctx.to_thread(ctx.native.paste_text, str(args["text"]))
     return {"ok": True}
 
 
 async def _find_element(args: Args, ctx: ToolContext) -> Result:
     frame = _need_frame(ctx)
-    found = await asyncio.to_thread(ctx.native.find_elements, str(args["name"]))
+    found = await ctx.to_thread(ctx.native.find_elements, str(args["name"]))
     elements = []
     for name, role, sx, sy in found:
         if _on_frame(sx, sy, frame):
@@ -281,9 +305,9 @@ async def _show_text(args: Args, ctx: ToolContext) -> Result:
     pos = str(args["position"]).strip() if args.get("position") else None
     color = str(args["color"]).strip() if args.get("color") else None
     if sx is not None or sy is not None or pos or color:
-        await asyncio.to_thread(ctx.native.overlay_text, str(args["text"]), ms, x=sx, y=sy, anchor=pos, color=color)
+        await ctx.to_thread(ctx.native.overlay_text, str(args["text"]), ms, x=sx, y=sy, anchor=pos, color=color)
     else:
-        await asyncio.to_thread(ctx.native.overlay_text, str(args["text"]), ms)
+        await ctx.to_thread(ctx.native.overlay_text, str(args["text"]), ms)
     return {"ok": True}
 
 
@@ -311,7 +335,7 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
         if ctx.superseded.is_set():
             return {"screen_changed": False, "interrupted": "replaced by a newer action"}
         current = _need_frame(ctx).jpeg
-        if current is not start and await asyncio.to_thread(screen_changed, start, current):
+        if current is not start and await ctx.to_thread(screen_changed, start, current):
             ctx.wait_baseline = None
             return {"screen_changed": True}
         if loop.time() >= deadline:
@@ -325,15 +349,15 @@ async def _look(args: Args, ctx: ToolContext) -> Result:
 
 async def _point_at(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await asyncio.to_thread(ctx.native.overlay_circle, x, y, _POINT_RADIUS, _POINT_MS)
+    await ctx.to_thread(ctx.native.overlay_circle, x, y, _POINT_RADIUS, _POINT_MS)
     return {"ok": True}
 
 
 async def _request_confirmation(args: Args, ctx: ToolContext) -> Result:
     text = f"Allow: {args['action']}?  Enter = yes, Esc = no"
-    await asyncio.to_thread(ctx.native.overlay_text, text, _CONFIRM_MS, kind="confirm")
-    approved = await asyncio.to_thread(ctx.native.await_decision, _CONFIRM_MS)
-    await asyncio.to_thread(ctx.native.overlay_clear)
+    await ctx.to_thread(ctx.native.overlay_text, text, _CONFIRM_MS, kind="confirm")
+    approved = await ctx.to_thread(ctx.native.await_decision, _CONFIRM_MS)
+    await ctx.to_thread(ctx.native.overlay_clear)
     return {"approved": bool(approved)}
 
 
@@ -387,19 +411,22 @@ def optional_declarations(ctx: ToolContext) -> list[dict]:
 async def _run_powershell(args: Args, ctx: ToolContext) -> Result:
     if not ctx.powershell:
         raise ToolUnavailable("PowerShell is off because DeskDive is running as administrator")
-    return await asyncio.to_thread(shell.run_powershell, str(args["command"]))
+    command = str(args["command"])
+    if ctx.control is None:
+        return await ctx.to_thread(shell.run_powershell, command)
+    return await ctx.to_thread(shell.run_powershell, command, admit=ctx.control.admit)
 
 
 async def _raycast(args: Args, ctx: ToolContext) -> Result:
     if ctx.raycast_hotkey is None:
         raise ToolUnavailable("Raycast is not installed")
-    await asyncio.to_thread(ctx.native.press_keys, ctx.raycast_hotkey)
+    await ctx.to_thread(ctx.native.press_keys, ctx.raycast_hotkey)
     await asyncio.sleep(_RAYCAST_OPEN_S)
-    await asyncio.to_thread(ctx.native.press_keys, "ctrl+a")
-    await asyncio.to_thread(ctx.native.paste_text, str(args["query"]))
+    await ctx.to_thread(ctx.native.press_keys, "ctrl+a")
+    await ctx.to_thread(ctx.native.paste_text, str(args["query"]))
     if args.get("run"):
         await asyncio.sleep(_RAYCAST_RUN_S)
-        await asyncio.to_thread(ctx.native.press_keys, "enter")
+        await ctx.to_thread(ctx.native.press_keys, "enter")
     return {"ok": True}
 
 
@@ -430,10 +457,19 @@ async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
     if handler is None and not is_browser_tool:
         return {"error": "unknown_tool"}
     try:
-        if handler is None and browser is not None:
-            return await browser.call(name, args)
-        assert handler is not None
-        return await handler(args, ctx)
+        operation = nullcontext()
+        if ctx.control is not None:
+            ctx.control.check()
+            if not only_observes(name):
+                activity = "confirmation" if name == "request_confirmation" else "acting"
+                operation = ctx.control.operation(
+                    activity, external=is_browser_tool or name in {"run_powershell", "launch_app"}
+                )
+        with operation:
+            if handler is None and browser is not None:
+                return await browser.call(name, args)
+            assert handler is not None
+            return await handler(args, ctx)
     except _NoFrame:
         return {"error": "no_frame"}
     except ctx.native.Blocked as e:
