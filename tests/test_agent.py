@@ -23,7 +23,15 @@ from google.genai import errors
 
 
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
-    frame = None if jpeg is None else SimpleNamespace(jpeg=jpeg)
+    frame = None if jpeg is None else SimpleNamespace(
+        jpeg=jpeg,
+        width=1280,
+        height=720,
+        screen_left=0,
+        screen_top=0,
+        screen_width=1280,
+        screen_height=720,
+    )
     return ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike | None, frame), [])
 
 
