@@ -477,5 +477,8 @@ async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
     except ToolUnavailable as e:
         return {"error": "unavailable", "detail": str(e)}
     except Exception as e:
+        if is_browser_tool:
+            logger.warning("browser tool failed", extra={"tool": name, "error_type": type(e).__name__})
+            return {"error": "failed", "detail": "Browser bridge request failed."}
         logger.exception("tool failed", extra={"tool": name})
         return {"error": "failed", "detail": str(e)}

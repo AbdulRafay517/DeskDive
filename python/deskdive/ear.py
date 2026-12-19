@@ -74,7 +74,7 @@ async def hear_with_openai(api_key: str, model: str, sink: Sink, on_partial: Cal
                         tg.create_task(_send_speech(conn))
                         tg.create_task(_receive_transcripts(conn, sink, on_partial))
             except* (OpenAIError, OSError, ConnectionClosed) as group:
-                logger.warning("live transcription dropped, reconnecting", extra={"reason": repr(group.exceptions[0])})
+                logger.warning("live transcription dropped, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
             await asyncio.sleep(_RECONNECT_S)
 
 

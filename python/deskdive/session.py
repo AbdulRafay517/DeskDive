@@ -466,7 +466,7 @@ async def _live_session_loop(client: genai.Client, settings: Settings, ctx: Tool
         except* _Cancel:
             cancelled = True
         except* (_Reconnect, errors.APIError, ConnectionClosed, OSError) as group:
-            logger.warning("session ended, reconnecting", extra={"reason": repr(group.exceptions[0])})
+            logger.warning("session ended, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
         interrupted = tools.busy
         _abort_pending()
         if cancelled:
