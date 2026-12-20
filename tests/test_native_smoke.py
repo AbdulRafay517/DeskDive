@@ -47,7 +47,8 @@ def test_capture_frame_jpeg_bounds() -> None:
     _native.start()
     f = _native.capture_frame()
     assert f.jpeg[:2] == b"\xff\xd8"
-    assert max(f.width, f.height) == 1280
+    # Frames shrink to a 1280 px long edge; smaller screens are captured at their own size.
+    assert max(f.width, f.height) == min(1280, max(f.screen_width, f.screen_height))
     assert len(f.jpeg) < 200_000
     assert f.screen_width >= f.width
 
