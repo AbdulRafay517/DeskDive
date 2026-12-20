@@ -4,6 +4,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
+
+use crate::ink::{self, InkText, Mark, Shape};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -11,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
     AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_WORDBREAK, FW_SEMIBOLD, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    DT_NOPREFIX, DT_WORDBREAK, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,6 +38,8 @@ const FRAME_MS: u32 = 16; // ~60 fps while animating
 
 // Typography and pill layout (base 96 DPI pixels; scaled via DpiMetrics).
 const FONT_PX: i32 = 26;
+const INK_FONT_PX: i32 = 30;
+const BADGE_FONT_PX: i32 = 15;
 const PAD_X: i32 = 22;
 const PAD_Y: i32 = 13;
 const DOT_SLOT: i32 = 22;
@@ -56,28 +60,29 @@ const BORDER_THICKNESS: i32 = 4;
 const BORDER_GLOW: i32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct DpiMetrics {
+pub(crate) struct DpiMetrics {
     dpi: u32,
-    scale: f32,
+    pub(crate) scale: f32,
     font_px: i32,
+    pub(crate) ink_font_px: i32,
+    badge_font_px: i32,
     pad_x: i32,
     pad_y: i32,
     dot_slot: i32,
     max_corner_r: f32,
     shadow_pad: i32,
     shadow_offset_y: f32,
-    edge_margin: i32,
+    pub(crate) edge_margin: i32,
     top_margin: i32,
     bottom_margin: i32,
     point_gap: i32,
     avoid_pad: i32,
-    ring_width: f32,
     border_thickness: i32,
     border_glow: i32,
 }
 
 impl DpiMetrics {
-    fn for_dpi(dpi: u32) -> Self {
+    pub(crate) fn for_dpi(dpi: u32) -> Self {
         let dpi = if dpi == 0 {
             DEFAULT_DPI
         } else {
@@ -89,6 +94,8 @@ impl DpiMetrics {
             dpi,
             scale,
             font_px: px(FONT_PX),
+            ink_font_px: px(INK_FONT_PX),
+            badge_font_px: px(BADGE_FONT_PX),
             pad_x: px(PAD_X),
             pad_y: px(PAD_Y),
             dot_slot: px(DOT_SLOT),
@@ -100,7 +107,6 @@ impl DpiMetrics {
             bottom_margin: px(BOTTOM_MARGIN),
             point_gap: px(POINT_GAP),
             avoid_pad: px(AVOID_PAD),
-            ring_width: RING * scale,
             border_thickness: px(BORDER_THICKNESS).max(2),
             border_glow: px(BORDER_GLOW).max(4),
         }
@@ -154,12 +160,8 @@ const POS_SMOOTH_RATE: f32 = 14.0;
 const SIZE_SMOOTH_RATE: f32 = 18.0;
 const SETTLE_EPS: f32 = 0.75;
 
-// Circle ring styling.
-const RING: f32 = 4.0;
-const ORANGE: (f32, f32, f32) = (255.0, 140.0, 0.0);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Anchor {
+pub(crate) enum Anchor {
     Auto,
     Point(i32, i32),
     Top,
@@ -196,7 +198,7 @@ impl Anchor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaptionKind {
+pub(crate) enum CaptionKind {
     Reply,
     Status,
     User,
@@ -273,17 +275,9 @@ fn parse_color(color: Option<&str>) -> Option<(f32, f32, f32)> {
         "purple" | "violet" => Some((192.0, 132.0, 252.0)),
         "pink" => Some((244.0, 114.0, 182.0)),
         "white" => Some((255.0, 255.0, 255.0)),
+        "black" => Some((28.0, 28.0, 34.0)),
         _ => None,
     }
-}
-
-#[derive(Clone, Debug)]
-struct CircleItem {
-    x: i32,
-    y: i32,
-    r: i32,
-    born: Instant,
-    until: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -304,8 +298,9 @@ struct CaptionItem {
 }
 
 struct OverlayState {
-    circles: Vec<CircleItem>,
-    caption: Option<CaptionItem>,
+    marks: Vec<Mark>,         // drawn by tools; an action wipes them
+    reply: Option<Mark>,      // the agent's words, written on the desktop
+    caption: Option<CaptionItem>, // status and confirmation pills
     last_focus: Option<(i32, i32, Instant)>,
     status_border: Option<StatusKind>,
 }
@@ -313,7 +308,8 @@ struct OverlayState {
 impl OverlayState {
     const fn new() -> Self {
         Self {
-            circles: Vec::new(),
+            marks: Vec::new(),
+            reply: None,
             caption: None,
             last_focus: None,
             status_border: None,
@@ -329,10 +325,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 // Premultiplied BGRA, top-down, w*h pixels.
-struct Canvas<'a> {
-    px: &'a mut [u32],
-    w: i32,
-    h: i32,
+pub(crate) struct Canvas<'a> {
+    pub(crate) px: &'a mut [u32],
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 fn premul_bgra(r: f32, g: f32, b: f32, a: f32) -> u32 {
@@ -342,7 +338,7 @@ fn premul_bgra(r: f32, g: f32, b: f32, a: f32) -> u32 {
 }
 
 // Alpha-over premultiplied source (r, g, b in 0..255, a in 0..1) onto premultiplied BGRA dest.
-fn blend_over(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
+pub(crate) fn blend_over(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
     let a = a.clamp(0.0, 1.0);
     if a <= 0.001 {
         return dst;
@@ -362,7 +358,7 @@ fn blend_over(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
     ((oa * 255.0).round() as u32) << 24 | (or << 16) | (og << 8) | ob
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
 }
@@ -387,9 +383,9 @@ fn is_streaming_continuation(prev: &[u16], next: &[u16]) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BoxRect {
-    left: i32,
-    top: i32,
+pub(crate) struct BoxRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
     right: i32,
     bottom: i32,
 }
@@ -488,7 +484,7 @@ fn point_rect(
     primary
 }
 
-fn compute_target_rect(
+pub(crate) fn compute_target_rect(
     sw: i32,
     sh: i32,
     w: i32,
@@ -599,52 +595,8 @@ fn draw_status_border(cv: &mut Canvas, kind: StatusKind, m: &DpiMetrics) {
     }
 }
 
-fn draw_ring(cv: &mut Canvas, c: &CircleItem, now: Instant, origin: (i32, i32), m: &DpiMetrics) {
-    let age = now.saturating_duration_since(c.born).as_secs_f32();
-    let rem = c.until.saturating_duration_since(now).as_secs_f32();
-    let fade_in = ease_out_cubic(age / 0.16);
-    let fade_out = ease_out_cubic(rem / 0.25);
-    let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
-    if alpha <= 0.005 {
-        return;
-    }
-
-    let cx = c.x - origin.0;
-    let cy = c.y - origin.1;
-
-    // Subtle Skydive pulse on the main ring plus an expanding faint halo.
-    let pulse = 1.0 + 0.04 * (age * 6.0).sin();
-    let rf = c.r as f32 * pulse;
-    let halo_phase = (age * 1.4).fract();
-    let halo_r = c.r as f32 * (1.0 + 0.35 * halo_phase);
-    let halo_a = (1.0 - halo_phase) * 0.35 * alpha;
-
-    let bound = (halo_r.ceil() as i32) + 2;
-    let x0 = cx.saturating_sub(bound).max(0);
-    let x1 = cx.saturating_add(bound).min(cv.w - 1);
-    let y0 = cy.saturating_sub(bound).max(0);
-    let y1 = cy.saturating_add(bound).min(cv.h - 1);
-
-    let ring = m.ring_width;
-    let halo_w = 2.0 * m.scale;
-    for y in y0..=y1 {
-        let dy = (y - cy) as f32;
-        for x in x0..=x1 {
-            let dx = (x - cx) as f32;
-            let d = (dx * dx + dy * dy).sqrt();
-            let ring_cov = (0.5 + (d - (rf - ring)).min(rf - d)).clamp(0.0, 1.0) * alpha;
-            let halo_cov = (0.5 + (d - (halo_r - halo_w)).min(halo_r - d)).clamp(0.0, 1.0) * halo_a;
-            let a = ring_cov.max(halo_cov);
-            if a > 0.002 {
-                let idx = (y * cv.w + x) as usize;
-                cv.px[idx] = blend_over(cv.px[idx], ORANGE.0, ORANGE.1, ORANGE.2, a);
-            }
-        }
-    }
-}
-
 // Signed distance to a rounded rectangle centered at (cx, cy) with half-extents (hx, hy) and radius r.
-fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+pub(crate) fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r).max(0.0);
     let qy = (py - cy).abs() - (hy - r).max(0.0);
     let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
@@ -955,6 +907,7 @@ struct Surface {
     metrics: DpiMetrics,
     old_bmp: HGDIOBJ,
     old_font: HGDIOBJ,
+    fonts: ink::Fonts,
 }
 
 fn current_cursor() -> Option<(i32, i32)> {
@@ -968,7 +921,10 @@ fn redraw(hwnd: HWND, s: &Surface) {
     let origin = (s.left, s.top);
     let cursor = current_cursor().map(|(x, y)| (x - origin.0, y - origin.1));
     let mut state = lock(&STATE);
-    state.circles.retain(|c| c.until > now);
+    state.marks.retain(|m| m.until > now);
+    if state.reply.as_ref().is_some_and(|r| r.until <= now) {
+        state.reply = None;
+    }
     if state.caption.as_ref().is_some_and(|c| c.until <= now) {
         state.caption = None;
     }
@@ -988,19 +944,30 @@ fn redraw(hwnd: HWND, s: &Surface) {
         h: s.h,
     };
 
-    if let Some(status) = state.status_border {
-        draw_status_border(&mut cv, status, &s.metrics);
-    }
-
-    let mut need_anim = !state.circles.is_empty();
-    for c in state.circles.iter() {
-        draw_ring(&mut cv, c, now, origin, &s.metrics);
-    }
-
     let avoid_point = state
         .last_focus
         .map(|(x, y, _)| (x - origin.0, y - origin.1));
-    if let Some(cap) = state.caption.as_mut() {
+
+    // Text layout uses the (still empty) canvas as GDI scratch space, so it runs before anything is drawn.
+    let frame = ink::Frame { origin, cursor, avoid: avoid_point, m: &s.metrics };
+    let st = &mut *state;
+    for mark in st.marks.iter_mut().chain(st.reply.as_mut()) {
+        // SAFETY: s.dc is our memory DC backing cv, used only on this thread.
+        unsafe { mark.prepare(s.dc, &s.fonts, &mut cv, &frame) };
+    }
+
+    let scale = s.metrics.scale;
+    for mark in &st.marks {
+        mark.draw_under(&mut cv, now, scale);
+    }
+    if let Some(status) = st.status_border {
+        draw_status_border(&mut cv, status, &s.metrics);
+    }
+    let mut need_anim = false;
+    for mark in st.marks.iter_mut().chain(st.reply.as_mut()) {
+        need_anim |= mark.draw(&mut cv, now, scale);
+    }
+    if let Some(cap) = st.caption.as_mut() {
         if draw_caption(&mut cv, s.dc, cap, now, cursor, avoid_point, origin, &s.metrics) {
             need_anim = true;
         }
@@ -1009,8 +976,8 @@ fn redraw(hwnd: HWND, s: &Surface) {
     let next_wake_ms: Option<u32> = if need_anim {
         Some(FRAME_MS)
     } else {
-        let next_circle = state.circles.iter().map(|c| c.until).min();
-        let next_caption = state.caption.as_ref().map(|c| {
+        let next_mark = st.marks.iter().chain(st.reply.as_ref()).map(Mark::fade_start).min();
+        let next_caption = st.caption.as_ref().map(|c| {
             let fade_start = c
                 .until
                 .checked_sub(Duration::from_secs_f32(EXIT_S))
@@ -1021,7 +988,7 @@ fn redraw(hwnd: HWND, s: &Surface) {
                 c.until
             }
         });
-        next_circle
+        next_mark
             .into_iter()
             .chain(next_caption)
             .min()
@@ -1170,6 +1137,13 @@ unsafe fn create_surface(left: i32, top: i32, w: i32, h: i32, dpi: u32) -> Resul
             0,
             w!("Segoe UI"),
         );
+        let face = |px: i32, weight: i32, name: PCWSTR| {
+            CreateFontW(px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, name)
+        };
+        let fonts = ink::Fonts {
+            ink: face(metrics.ink_font_px, FW_NORMAL.0 as i32, w!("Segoe Script")),
+            badge: face(metrics.badge_font_px, FW_BOLD.0 as i32, w!("Segoe UI")),
+        };
         let old_bmp = SelectObject(dc, bmp.into());
         let old_font = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);
@@ -1185,6 +1159,7 @@ unsafe fn create_surface(left: i32, top: i32, w: i32, h: i32, dpi: u32) -> Resul
             metrics,
             old_bmp,
             old_font,
+            fonts,
         })
     }
 }
@@ -1195,6 +1170,8 @@ unsafe fn destroy_surface(s: Surface) {
         let font = SelectObject(s.dc, s.old_font);
         let _ = DeleteObject(bmp);
         let _ = DeleteObject(font);
+        let _ = DeleteObject(s.fonts.ink.into());
+        let _ = DeleteObject(s.fonts.badge.into());
         let _ = DeleteDC(s.dc);
     }
 }
@@ -1421,23 +1398,76 @@ pub fn overlay_text(
     let anchor = Anchor::parse(x, y, anchor);
     let kind = CaptionKind::parse(kind);
     let text_rgb = parse_color(color);
-    py.detach(|| set_caption(text, ms, anchor, kind, text_rgb));
+    // The agent's words are written on the desktop; status and confirmation keep their pill so they stand out.
+    if matches!(kind, CaptionKind::Reply | CaptionKind::Notice) {
+        py.detach(|| set_reply(text, ms, anchor, text_rgb));
+    } else {
+        py.detach(|| set_caption(text, ms, anchor, kind, text_rgb));
+    }
+}
+
+fn set_reply(text: Vec<u16>, ms: u64, anchor: Anchor, rgb: Option<(f32, f32, f32)>) {
+    let now = Instant::now();
+    let until = now + Duration::from_millis(ms);
+    let mut state = lock(&STATE);
+    let streaming = state.reply.as_ref().is_some_and(|r| {
+        r.until > now && r.label.as_ref().is_some_and(|l| is_streaming_continuation(&l.text, &text))
+    });
+    match state.reply.as_mut() {
+        Some(reply) if streaming => {
+            if let Some(label) = reply.label.as_mut() {
+                label.extend(text, rgb);
+            }
+            reply.until = until;
+        }
+        _ => {
+            let label = InkText::new(text, rgb, ink::REPLY_LINES);
+            state.reply = Some(Mark::new(Shape::Text, Vec::new(), rgb, anchor, Some(label), now, until));
+        }
+    }
+    drop(state);
+    post_redraw();
 }
 
 #[pyfunction]
-pub fn overlay_circle(py: Python<'_>, x: i32, y: i32, radius: u32, ms: u64) {
-    let r = radius.min(10_000) as i32;
+#[pyo3(signature = (shape, points, ms, color=None, label=None, anchor=None))]
+pub fn overlay_mark(
+    py: Python<'_>,
+    shape: &str,
+    points: Vec<(i32, i32)>,
+    ms: u64,
+    color: Option<&str>,
+    label: Option<&str>,
+    anchor: Option<&str>,
+) -> PyResult<()> {
+    let shape = Shape::parse(shape)
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("unknown shape: {shape}")))?;
+    let rgb = parse_color(color);
+    let label = label
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| InkText::new(t.encode_utf16().collect(), rgb, ink::LABEL_LINES));
+    let anchor = Anchor::parse(None, None, anchor);
     let now = Instant::now();
     py.detach(|| {
         let mut state = lock(&STATE);
-        state.circles.push(CircleItem {
-            x,
-            y,
-            r,
-            born: now,
-            until: now + Duration::from_millis(ms),
-        });
-        state.last_focus = Some((x, y, now));
+        if let Some(&(x, y)) = points.first() {
+            state.last_focus = Some((x, y, now));
+        }
+        let until = now + Duration::from_millis(ms);
+        state.marks.push(Mark::new(shape, points, rgb, anchor, label, now, until));
+        drop(state);
+        post_redraw();
+    });
+    Ok(())
+}
+
+// Marks describe the screen as it was; the agent's next action wipes them with a short fade.
+#[pyfunction]
+pub fn overlay_clear_marks(py: Python<'_>) {
+    py.detach(|| {
+        let now = Instant::now();
+        let mut state = lock(&STATE);
+        state.marks.iter_mut().for_each(|m| m.fade_out(now));
         drop(state);
         post_redraw();
     });
@@ -1446,9 +1476,11 @@ pub fn overlay_circle(py: Python<'_>, x: i32, y: i32, radius: u32, ms: u64) {
 #[pyfunction]
 pub fn overlay_clear(py: Python<'_>) {
     py.detach(|| {
+        let now = Instant::now();
         let mut state = lock(&STATE);
-        state.circles.clear();
-        state.caption = None;
+        let st = &mut *state;
+        st.marks.iter_mut().chain(st.reply.as_mut()).for_each(|m| m.fade_out(now));
+        st.caption = None;
         // Keep the screen-edge status border independent of temporary caption/circle clearing.
         drop(state);
         post_redraw();

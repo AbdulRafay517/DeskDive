@@ -246,6 +246,31 @@ fn latest_shot() -> Result<Arc<Shot>, String> {
         .unwrap_or_else(|| Err("no frame received from capture session".to_string()))
 }
 
+// Mean luma (0..1) of a screen-pixel rectangle in the newest captured frame, for picking ink that contrasts with it.
+// Never waits or starts capture: None when no frame is at hand. The overlay is excluded from capture, so this is the
+// desktop under it.
+pub(crate) fn region_luma(left: i32, top: i32, right: i32, bottom: i32) -> Option<f32> {
+    let slot = SESSION.try_lock().ok()?.as_ref()?.1.clone();
+    let shot = slot.shot.try_lock().ok()?.as_ref()?.as_ref().ok()?.clone();
+    let sx = shot.width as f32 / shot.screen_width.max(1) as f32;
+    let sy = shot.height as f32 / shot.screen_height.max(1) as f32;
+    let x0 = ((left as f32 * sx) as i64).clamp(0, shot.width as i64 - 1) as u32;
+    let x1 = ((right as f32 * sx) as i64).clamp(x0 as i64 + 1, shot.width as i64) as u32;
+    let y0 = ((top as f32 * sy) as i64).clamp(0, shot.height as i64 - 1) as u32;
+    let y1 = ((bottom as f32 * sy) as i64).clamp(y0 as i64 + 1, shot.height as i64) as u32;
+    let step = (((x1 - x0) * (y1 - y0)) as f32 / 400.0).sqrt().max(1.0) as usize;
+    let (mut sum, mut n) = (0.0f32, 0u32);
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..x1).step_by(step) {
+            let i = ((y * shot.width + x) * 3) as usize;
+            let p = &shot.rgb[i..i + 3];
+            sum += 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+            n += 1;
+        }
+    }
+    (n > 0).then(|| sum / n as f32 / 255.0)
+}
+
 fn grab(max_edge: u32, quality: u8) -> Result<Frame, String> {
     let shot = latest_shot()?;
     let (sw, sh) = (shot.width, shot.height);
