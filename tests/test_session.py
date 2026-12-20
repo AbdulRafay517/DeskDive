@@ -37,8 +37,8 @@ def _ctx(jpeg: bytes | None = None) -> ToolContext:
 @pytest.mark.parametrize(("model", "backend", "expected"), [
     ("gemini-4-hydrogen", "", "standard"),
     ("models/gemini-4-hydrogen", "", "standard"),
-    ("", "standard", "standard"),
-    ("", "", "live"),
+    ("gemini-4-live", "standard", "standard"),
+    ("gemini-4-live", "", "live"),
 ])
 def test_backend_selection(monkeypatch: pytest.MonkeyPatch, model: str, backend: str, expected: str) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test")
@@ -449,3 +449,23 @@ def test_stalled_background_result_continues_only_the_current_request(
 
     monkeypatch.setattr(sess, "screen_changed", lambda a, b: False)
     asyncio.run(scenario())
+
+
+def test_watch_is_disarmed_when_capture_geometry_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sess, "_WATCH_POLL_S", 0.01)
+    monkeypatch.setattr(sess, "screen_changed", lambda a, b: a != b)
+    fake, ctx = FakeSession(), _ctx(b"before")
+    turn = sess._Turn(used_tools=True)
+    sess._handle_content(_done(), turn, sess._Tools(), ctx)
+    ctx.geometry_revision += 1
+    ctx.frame = SimpleNamespace(jpeg=b"after")
+
+    async def scenario() -> None:
+        watcher = asyncio.create_task(sess._watch_loop(cast(AsyncSession, fake), sess._Tools(), ctx, turn))
+        await asyncio.sleep(0.1)
+        watcher.cancel()
+
+    asyncio.run(scenario())
+    assert turn.watch_until == 0.0
+    assert turn.watch_baseline is None
+    assert fake.notes == []

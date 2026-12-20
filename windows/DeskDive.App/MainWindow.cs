@@ -1,30 +1,73 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Graphics;
 
 namespace DeskDive.Windows;
 
 public sealed class MainWindow : Window
 {
+    private const string ModelKey = "DESKDIVE_MODEL";
+    private const string BackendKey = "DESKDIVE_BACKEND";
+    private const string ReasoningKey = "DESKDIVE_REASONING";
+    private const string TranscribeKey = "DESKDIVE_TRANSCRIBE_MODEL";
+    private const string HotkeyKey = "DESKDIVE_RAYCAST_HOTKEY";
+    private const string OpenAiKey = "OPENAI_API_KEY";
+    private const string GeminiKey = "GEMINI_API_KEY";
+
+    private enum SecretAction { Keep, Replace, Clear, UseEnvironment }
+
+    private sealed class SecretEditor(PasswordBox input, TextBlock source)
+    {
+        internal PasswordBox Input { get; } = input;
+        internal TextBlock Source { get; } = source;
+        internal Button Options { get; init; } = null!;
+        internal string SavedState { get; set; } = string.Empty;
+        internal SecretAction Pending { get; set; }
+        internal SecretAction Action => Input.Password.Trim().Length > 0 ? SecretAction.Replace : Pending;
+    }
+
+    private sealed record Choice(string Label, string Value)
+    {
+        public override string ToString() => Label;
+    }
+
     private readonly SettingsStore _store;
     private readonly Func<IReadOnlyDictionary<string, string?>, Task<SettingsIssue?>>? _validate;
-    private readonly Dictionary<string, TextBox> _text = [];
     private readonly Dictionary<string, SecretEditor> _secrets = [];
-    private readonly InfoBar _notice = new()
-    {
-        IsClosable = false,
-    };
+    private readonly Dictionary<string, Control> _fields = [];
+    private readonly Dictionary<string, bool> _modelLive = [];
+    private readonly InfoBar _notice = new() { IsClosable = true };
     private readonly TextBlock _runtime = new() { TextWrapping = TextWrapping.Wrap };
-    private readonly Button _save = new() { Content = "Save settings" };
+    private readonly ComboBox _provider = Choices(
+        new("Automatic (GPT-6.1 Terra)", ""), new("Google Gemini", "gemini"), new("OpenAI", "openai"));
+    private readonly ComboBox _model = new() { IsEditable = true, Width = 280, PlaceholderText = "Select a model" };
+    private readonly ComboBox _backend = Choices(new("Automatic", ""), new("Live (voice, streaming)", "live"), new("Standard", "standard"));
+    private readonly ComboBox _reasoning = Choices(
+        new("Automatic", ""), new("None", "none"), new("Minimal", "minimal"), new("Low", "low"),
+        new("Medium", "medium"), new("High", "high"), new("Extra high", "xhigh"), new("Maximum", "max"));
+    private readonly ComboBox _transcribe = new() { IsEditable = true, Width = 280, PlaceholderText = "Automatic" };
+    private readonly TextBox _hotkey = new() { Width = 280, PlaceholderText = "Default (Win+Alt+Space)" };
+    private readonly TextBlock _modelStatus = new();
+    private readonly TextBlock _providerHint = new();
+    private readonly ProgressRing _modelProgress = new() { Width = 20, Height = 20, IsActive = false };
+    private readonly Button _refresh = new();
+    private readonly Button _save = new() { Content = "Save" };
+    private FrameworkElement _modelCard = null!;
+    private FrameworkElement _backendCard = null!;
+    private CancellationTokenSource? _modelLoad;
     private SettingsDraft _loaded = new();
+    private bool _transcribeLoaded;
+    private bool _reloading;
     private bool _userControl = true;
     private bool _canSave;
     private bool _saving;
-
-    private sealed record SecretEditor(PasswordBox Input, ComboBox Action, TextBlock Source);
 
     internal MainWindow(
         SettingsStore store,
@@ -33,68 +76,225 @@ public sealed class MainWindow : Window
         _store = store;
         _validate = validate;
         Title = "DeskDive Settings";
+        SystemBackdrop = new MicaBackdrop();
+        ExtendsContentIntoTitleBar = true;
+        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+        // AppWindow sizes are physical pixels; scale the 96-DPI layout size for HiDPI displays.
+        double scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        AppWindow.Resize(new SizeInt32((int)(880 * scale), (int)(780 * scale)));
+
+        Grid titleBar = new() { Height = 48, Padding = new Thickness(16, 0, 0, 0) };
+        titleBar.Children.Add(new TextBlock
+        {
+            Text = "DeskDive",
+            VerticalAlignment = VerticalAlignment.Center,
+            Style = Resource<Style>("CaptionTextBlockStyle"),
+        });
+        SetTitleBar(titleBar);
 
         StackPanel form = new()
         {
-            Spacing = 12,
-            Padding = new Thickness(24),
-            MaxWidth = 680,
+            Spacing = 4,
+            Padding = new Thickness(36, 8, 36, 36),
+            MaxWidth = 1000,
         };
         form.Children.Add(new TextBlock
         {
             Text = "Settings",
-            FontSize = 28,
-            TextWrapping = TextWrapping.Wrap,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Style = Resource<Style>("TitleTextBlockStyle"),
+            Margin = new Thickness(0, 0, 0, 16),
         });
         AutomationProperties.SetLiveSetting(_runtime, AutomationLiveSetting.Polite);
-        form.Children.Add(_runtime);
         form.Children.Add(_notice);
-        AddText(form, "DESKDIVE_MODEL", "Model", "Automatic");
-        AddText(form, "DESKDIVE_BACKEND", "Backend", "Automatic, live, or standard");
-        AddText(form, "DESKDIVE_REASONING", "Reasoning", "Automatic");
-        AddText(form, "DESKDIVE_TRANSCRIBE_MODEL", "Transcription model", "Automatic");
-        AddText(form, "DESKDIVE_RAYCAST_HOTKEY", "Raycast hotkey", "Default");
+        form.Children.Add(Card("\uE7EF", "Agent status", _runtime, null));
 
-        AddSecret(form, "GEMINI_API_KEY", "Gemini API key");
-        AddSecret(form, "OPENAI_API_KEY", "OpenAI API key");
-        AddSecret(form, "DESKDIVE_BROWSER_MCP_URL", "Browser MCP URL");
-        form.Children.Add(_save);
+        Section(form, "Model");
+        form.Children.Add(Card("\uE950", "Provider", _providerHint, _provider));
+        _refresh.Content = new FontIcon { Glyph = "\uE72C", FontSize = 14 };
+        ToolTipService.SetToolTip(_refresh, "Reload models");
+        AutomationProperties.SetName(_refresh, "Reload models");
+        StackPanel modelPicker = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
+        modelPicker.Children.Add(_modelProgress);
+        modelPicker.Children.Add(_model);
+        modelPicker.Children.Add(_refresh);
+        _modelCard = Card("\uE8F1", "Model", _modelStatus, modelPicker, automationTarget: _model);
+        form.Children.Add(_modelCard);
+        _backendCard = Card("\uE968", "Connection", Caption("Live streams voice and screen; Standard works with every model."), _backend);
+        form.Children.Add(_backendCard);
+        form.Children.Add(Card("\uE9D9", "Reasoning", Caption("Higher levels think longer before acting."), _reasoning));
+
+        Section(form, "Voice and shortcuts");
+        form.Children.Add(Card("\uE720", "Transcription model", Caption("Uses your OpenAI key. Leave on Automatic unless you need a specific model."), _transcribe));
+        form.Children.Add(Card("\uE765", "Raycast hotkey", Caption("Shortcut DeskDive presses to open Raycast."), _hotkey));
+
+        Section(form, "Connections");
+        AddSecret(form, "\uE8D7", GeminiKey, "Gemini API key", "Paste a new key");
+        AddSecret(form, "\uE8D7", OpenAiKey, "OpenAI API key", "Paste a new key");
+        AddSecret(form, "\uE774", "DESKDIVE_BROWSER_MCP_URL", "Browser MCP URL", "Enter a new URL");
+
+        _save.Style = Resource<Style>("AccentButtonStyle");
+        _save.MinWidth = 120;
+        StackPanel footer = new()
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 12,
+            Margin = new Thickness(0, 24, 0, 0),
+        };
+        footer.Children.Add(new TextBlock
+        {
+            Text = "Changes apply to the next agent session.",
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = Resource<Brush>("TextFillColorSecondaryBrush"),
+        });
+        footer.Children.Add(_save);
+        form.Children.Add(footer);
+
+        _fields[ModelKey] = _model;
+        _fields[BackendKey] = _backend;
+        _fields[ReasoningKey] = _reasoning;
+        _fields[TranscribeKey] = _transcribe;
+        _fields[HotkeyKey] = _hotkey;
+
+        _provider.SelectionChanged += (_, _) =>
+        {
+            if (!_reloading)
+                ApplyProvider();
+        };
+        _model.SelectionChanged += (_, _) => MatchBackendToModel();
+        _refresh.Click += (_, _) => LoadModels();
+        _transcribe.DropDownOpened += (_, _) => LoadTranscribeModels();
         _save.Click += SaveAsync;
-        Content = new ScrollViewer { Content = form, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+
+        Grid root = new();
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        ScrollViewer scroll = new() { Content = form, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        Grid.SetRow(scroll, 1);
+        root.Children.Add(titleBar);
+        root.Children.Add(scroll);
+        Content = root;
         Reload();
     }
 
-    private void AddText(StackPanel form, string key, string label, string placeholder)
+    private static T Resource<T>(string key) => (T)Application.Current.Resources[key];
+
+    private static ComboBox Choices(params Choice[] choices)
     {
-        TextBox input = new() { Header = label, PlaceholderText = placeholder };
-        AutomationProperties.SetName(input, label);
-        _text.Add(key, input);
-        form.Children.Add(input);
+        ComboBox box = new() { Width = 280 };
+        foreach (Choice choice in choices)
+            box.Items.Add(choice);
+        return box;
     }
 
-    private void AddSecret(StackPanel form, string key, string label)
-    {
-        ComboBox action = new() { Header = label };
-        foreach (string option in new[] { "Keep current", "Replace", "Clear and ignore environment", "Use environment" })
-            action.Items.Add(option);
-        AutomationProperties.SetName(action, $"{label} action");
+    private static string SelectedValue(ComboBox box) => (box.SelectedItem as Choice)?.Value ?? string.Empty;
 
-        TextBlock source = new() { TextWrapping = TextWrapping.Wrap };
-        PasswordBox input = new() { Header = $"New {label}", PasswordRevealMode = PasswordRevealMode.Hidden };
-        AutomationProperties.SetName(input, $"New {label}");
-        action.SelectionChanged += (_, _) =>
+    private static void Select(ComboBox box, string? value)
+    {
+        string wanted = (value ?? string.Empty).Trim().ToLowerInvariant();
+        box.SelectedItem = box.Items.OfType<Choice>().FirstOrDefault(choice => choice.Value == wanted) ?? box.Items[0];
+    }
+
+    private static TextBlock Caption(string text) => new() { Text = text };
+
+    private static void Section(StackPanel form, string title) =>
+        form.Children.Add(new TextBlock
         {
-            input.Visibility = action.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-            if (action.SelectedIndex != 1)
+            Text = title,
+            Style = Resource<Style>("BodyStrongTextBlockStyle"),
+            Margin = new Thickness(1, 24, 0, 6),
+        });
+
+    // Windows 11 Settings-style row: icon, title and description on the left, control on the right.
+    private static Border Card(string glyph, string title, TextBlock description, FrameworkElement? control, Control? automationTarget = null)
+    {
+        Grid grid = new() { ColumnSpacing = 16 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.Children.Add(new FontIcon { Glyph = glyph, FontSize = 20, VerticalAlignment = VerticalAlignment.Center });
+
+        description.TextWrapping = TextWrapping.Wrap;
+        description.Style = Resource<Style>("CaptionTextBlockStyle");
+        description.Foreground = Resource<Brush>("TextFillColorSecondaryBrush");
+        StackPanel text = new() { VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap });
+        text.Children.Add(description);
+        Grid.SetColumn(text, 1);
+        grid.Children.Add(text);
+
+        if (control is not null)
+        {
+            control.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetName(automationTarget ?? control, title);
+            Grid.SetColumn(control, 2);
+            grid.Children.Add(control);
+        }
+
+        return new Border
+        {
+            Background = Resource<Brush>("CardBackgroundFillColorDefaultBrush"),
+            BorderBrush = Resource<Brush>("CardStrokeColorDefaultBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(16, 12, 16, 12),
+            MinHeight = 68,
+            Child = grid,
+        };
+    }
+
+    private void AddSecret(StackPanel form, string glyph, string key, string label, string placeholder)
+    {
+        PasswordBox input = new() { Width = 240, PlaceholderText = placeholder };
+        AutomationProperties.SetName(input, $"New {label}");
+        Button options = new() { Content = new FontIcon { Glyph = "\uE712", FontSize = 14 } };
+        ToolTipService.SetToolTip(options, "More options");
+        AutomationProperties.SetName(options, $"{label} options");
+        SecretEditor editor = new(input, new TextBlock()) { Options = options };
+
+        MenuFlyout menu = new();
+        foreach ((string text, SecretAction action) in new[]
+                 {
+                     ("Keep saved value", SecretAction.Keep),
+                     ("Remove and ignore environment", SecretAction.Clear),
+                     ("Use environment variable", SecretAction.UseEnvironment),
+                 })
+        {
+            MenuFlyoutItem item = new() { Text = text };
+            item.Click += (_, _) =>
+            {
                 input.Password = string.Empty;
+                editor.Pending = action;
+                ShowSecretState(editor);
+            };
+            menu.Items.Add(item);
+        }
+        options.Flyout = menu;
+        input.PasswordChanged += (_, _) => ShowSecretState(editor);
+        input.LostFocus += (_, _) =>
+        {
+            if (key == (SelectedValue(_provider) == "openai" ? OpenAiKey : GeminiKey) && SelectedValue(_provider).Length > 0)
+                LoadModels();
+            if (key == OpenAiKey)
+                _transcribeLoaded = false;
         };
 
-        _secrets.Add(key, new(input, action, source));
-        form.Children.Add(action);
-        form.Children.Add(source);
-        form.Children.Add(input);
+        StackPanel controls = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
+        controls.Children.Add(input);
+        controls.Children.Add(options);
+        _secrets.Add(key, editor);
+        _fields[key] = input;
+        form.Children.Add(Card(glyph, label, editor.Source, controls, automationTarget: input));
     }
+
+    private static void ShowSecretState(SecretEditor editor) =>
+        editor.Source.Text = editor.Action switch
+        {
+            SecretAction.Replace => "Will be replaced when you save",
+            SecretAction.Clear => "Will be removed when you save",
+            SecretAction.UseEnvironment => "Will use the environment variable when you save",
+            _ => editor.SavedState,
+        };
 
     internal void SetRuntimeState(string state) => _runtime.Text = state;
 
@@ -104,52 +304,226 @@ public sealed class MainWindow : Window
         if (!userControl)
         {
             foreach (SecretEditor editor in _secrets.Values)
-                editor.Action.SelectedIndex = 0;
+            {
+                editor.Input.Password = string.Empty;
+                editor.Pending = SecretAction.Keep;
+                ShowSecretState(editor);
+            }
         }
         UpdateEditorAvailability();
     }
 
     private void Reload()
     {
+        _reloading = true;
         try
         {
             _loaded = _store.Load();
             _canSave = true;
-            foreach ((string key, TextBox box) in _text)
-            {
-                box.Text = _loaded.Text.GetValueOrDefault(key) ?? string.Empty;
-                string? inherited = Environment.GetEnvironmentVariable(key);
-                if (!string.IsNullOrWhiteSpace(inherited))
-                    box.PlaceholderText = $"Environment: {inherited}";
-            }
+            string Saved(string key) => _loaded.Text.GetValueOrDefault(key) ?? string.Empty;
+
+            string model = Saved(ModelKey);
+            _model.Text = model;
+            Select(_provider, model.Length == 0 ? "" : model.StartsWith("gpt-", StringComparison.Ordinal) ? "openai" : "gemini");
+            Select(_backend, Saved(BackendKey));
+            Select(_reasoning, Saved(ReasoningKey));
+            _transcribe.Text = Saved(TranscribeKey);
+            _hotkey.Text = Saved(HotkeyKey);
+            ShowEnvironmentDefault(_provider, ModelKey);
+            ShowEnvironmentDefault(_backend, BackendKey);
+            ShowEnvironmentDefault(_reasoning, ReasoningKey);
+            if (Environment.GetEnvironmentVariable(TranscribeKey) is { Length: > 0 } transcribe)
+                _transcribe.PlaceholderText = $"Environment: {transcribe}";
+            if (Environment.GetEnvironmentVariable(HotkeyKey) is { Length: > 0 } hotkey)
+                _hotkey.PlaceholderText = $"Environment: {hotkey}";
 
             foreach ((string key, SecretEditor editor) in _secrets)
             {
-                editor.Action.SelectedIndex = 0;
                 editor.Input.Password = string.Empty;
-                editor.Source.Text = _loaded.Protected.TryGetValue(key, out string? value)
-                    ? value is null ? "Cleared" : "Saved in DeskDive"
+                editor.Pending = SecretAction.Keep;
+                editor.SavedState = _loaded.Protected.TryGetValue(key, out string? value)
+                    ? value is null ? "Removed" : "Saved securely in DeskDive"
                     : string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(key))
-                        ? "Unset" : "Set in the environment";
+                        ? "Not set" : "Using the environment variable";
+                ShowSecretState(editor);
             }
         }
-        catch (Exception exc) when (exc is IOException or JsonException or UnauthorizedAccessException)
+        catch (Exception exc) when (exc is IOException or InvalidDataException or JsonException or UnauthorizedAccessException)
         {
             _canSave = false;
             ShowNotice("DeskDive could not read its saved settings.", InfoBarSeverity.Error);
         }
+        finally
+        {
+            _reloading = false;
+        }
+        ApplyProvider();
         UpdateEditorAvailability();
+    }
+
+    private static void ShowEnvironmentDefault(ComboBox box, string key)
+    {
+        if (Environment.GetEnvironmentVariable(key) is not { Length: > 0 } inherited || box.Items[0] is not Choice automatic)
+            return;
+        bool selected = box.SelectedIndex == 0;
+        box.Items[0] = automatic with { Label = $"Automatic (environment: {inherited})" };
+        if (selected)
+            box.SelectedIndex = 0;
+    }
+
+    private void ApplyProvider()
+    {
+        string provider = SelectedValue(_provider);
+        _providerHint.Text = provider switch
+        {
+            "gemini" => "Uses your Gemini API key. Choose a model below.",
+            "openai" => "Uses your OpenAI API key. Choose a model below.",
+            _ => "Automatic uses GPT-6.1 Terra with your OpenAI key.",
+        };
+        _modelCard.Visibility = provider.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        _backendCard.Visibility = provider == "gemini" ? Visibility.Visible : Visibility.Collapsed;
+        if (provider.Length == 0)
+        {
+            _modelLoad?.Cancel();
+            _modelProgress.IsActive = false;
+            return;
+        }
+        string current = _model.Text.Trim();
+        if (current.Length > 0 && current.StartsWith("gpt-", StringComparison.Ordinal) != (provider == "openai"))
+            _model.Text = string.Empty;
+        LoadModels();
+    }
+
+    private string? CurrentSecret(string key)
+    {
+        SecretEditor editor = _secrets[key];
+        return editor.Action switch
+        {
+            SecretAction.Replace => editor.Input.Password.Trim(),
+            SecretAction.Clear => null,
+            SecretAction.Keep when _loaded.Protected.ContainsKey(key) => _loaded.Resolve().GetValueOrDefault(key),
+            _ => Environment.GetEnvironmentVariable(key),
+        };
+    }
+
+    private async void LoadModels()
+    {
+        string provider = SelectedValue(_provider);
+        if (provider.Length == 0)
+            return;
+        _modelLoad?.Cancel();
+        CancellationTokenSource cancel = new();
+        _modelLoad = cancel;
+        bool openai = provider == "openai";
+        string providerName = openai ? "OpenAI" : "Gemini";
+        string current = _model.Text.Trim();
+        _model.Items.Clear();
+        _modelLive.Clear();
+        _model.Text = current;
+
+        string? key;
+        try
+        {
+            key = CurrentSecret(openai ? OpenAiKey : GeminiKey);
+        }
+        catch (Exception exc) when (exc is CryptographicException or FormatException)
+        {
+            key = null;
+        }
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            _modelProgress.IsActive = false;
+            _modelStatus.Text = $"Add your {providerName} API key under Connections to see available models.";
+            return;
+        }
+
+        _modelStatus.Text = $"Loading {providerName} models…";
+        _modelProgress.IsActive = true;
+        _refresh.IsEnabled = false;
+        try
+        {
+            IReadOnlyList<ModelOption> models = await ModelCatalog.LoadAsync(provider, key.Trim(), cancel.Token);
+            if (cancel.IsCancellationRequested)
+                return;
+            foreach (ModelOption option in models)
+            {
+                _model.Items.Add(option.Id);
+                _modelLive[option.Id] = option.Live;
+            }
+            string preferred = current.Length > 0 ? current : openai ? "gpt-6.1-terra" : "gemini-4-live";
+            if (_modelLive.ContainsKey(preferred))
+                _model.SelectedItem = preferred;
+            else
+                _model.Text = current;
+            _modelStatus.Text = models.Count == 0
+                ? $"No compatible models were found for this {providerName} key. You can type a model name."
+                : $"{models.Count} models available with your {providerName} key.";
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            // A newer load replaced this one.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            _modelStatus.Text = $"{providerName} rejected this API key. Check it under Connections.";
+        }
+        catch (Exception exc) when (exc is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            _modelStatus.Text = $"Couldn't load {providerName} models. Check your connection, or type a model name.";
+        }
+        finally
+        {
+            if (_modelLoad == cancel)
+            {
+                _modelProgress.IsActive = false;
+                _refresh.IsEnabled = _canSave && !_saving;
+            }
+        }
+    }
+
+    // Python's automatic backend picks Live for Gemini models; switch to Standard for models without Live support.
+    private void MatchBackendToModel()
+    {
+        if (SelectedValue(_provider) == "gemini" && SelectedValue(_backend).Length == 0 &&
+            _model.SelectedItem is string id && _modelLive.TryGetValue(id, out bool live) && !live)
+            Select(_backend, "standard");
+    }
+
+    private async void LoadTranscribeModels()
+    {
+        if (_transcribeLoaded)
+            return;
+        _transcribeLoaded = true;
+        try
+        {
+            if (CurrentSecret(OpenAiKey) is not { Length: > 0 } key)
+                return;
+            string current = _transcribe.Text;
+            IReadOnlyList<string> models = await ModelCatalog.LoadOpenAiTranscribeAsync(key.Trim(), CancellationToken.None);
+            _transcribe.Items.Clear();
+            foreach (string id in models)
+                _transcribe.Items.Add(id);
+            _transcribe.Text = current;
+        }
+        catch (Exception exc) when (exc is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException
+                                        or InvalidOperationException or UnauthorizedAccessException or CryptographicException or FormatException)
+        {
+            _transcribeLoaded = false; // ponytail: silent; the box still accepts a typed model name.
+        }
     }
 
     private void UpdateEditorAvailability()
     {
-        _save.IsEnabled = _canSave && !_saving;
-        foreach (TextBox field in _text.Values)
-            field.IsEnabled = _canSave && !_saving;
+        bool editable = _canSave && !_saving;
+        _save.IsEnabled = editable;
+        _provider.IsEnabled = editable;
+        _refresh.IsEnabled = editable && !_modelProgress.IsActive;
+        foreach (Control field in _fields.Values)
+            field.IsEnabled = editable;
         foreach (SecretEditor editor in _secrets.Values)
         {
-            editor.Action.IsEnabled = _canSave && !_saving && _userControl;
-            editor.Input.IsEnabled = _canSave && !_saving && _userControl;
+            editor.Input.IsEnabled = editable && _userControl;
+            editor.Options.IsEnabled = editable && _userControl;
         }
     }
 
@@ -160,6 +534,23 @@ public sealed class MainWindow : Window
         _notice.IsOpen = true;
     }
 
+    private static void SetOrRemove(SettingsDraft draft, string key, string value)
+    {
+        if (value.Trim().Length == 0)
+            draft.Text.Remove(key);
+        else
+            draft.Text[key] = value.Trim();
+    }
+
+    private static string? ModelError(string provider, string model) => provider switch
+    {
+        "" => null,
+        _ when model.Length == 0 => "Choose a model, or set the provider to Automatic.",
+        "openai" when !model.StartsWith("gpt-", StringComparison.Ordinal) => "OpenAI models must start with gpt-.",
+        "gemini" when model.StartsWith("gpt-", StringComparison.Ordinal) => "Choose a Gemini model, or switch the provider to OpenAI.",
+        _ => null,
+    };
+
     private async void SaveAsync(object sender, RoutedEventArgs args)
     {
         _saving = true;
@@ -167,37 +558,37 @@ public sealed class MainWindow : Window
         Control? focusOnError = null;
         try
         {
-            SettingsDraft draft = _loaded.Copy();
-            foreach ((string key, TextBox box) in _text)
+            string provider = SelectedValue(_provider);
+            string model = provider.Length == 0 ? string.Empty : _model.Text.Trim();
+            if (ModelError(provider, model) is { } modelError)
             {
-                string value = box.Text.Trim();
-                if (value.Length == 0)
-                    draft.Text.Remove(key);
-                else
-                    draft.Text[key] = value;
+                ShowNotice(modelError, InfoBarSeverity.Error);
+                focusOnError = _model;
+                return;
             }
 
-            bool editsSecret = _secrets.Values.Any(editor => editor.Action.SelectedIndex > 0);
+            SettingsDraft draft = _loaded.Copy();
+            SetOrRemove(draft, ModelKey, model);
+            SetOrRemove(draft, BackendKey, provider == "gemini" ? SelectedValue(_backend) : string.Empty);
+            SetOrRemove(draft, ReasoningKey, SelectedValue(_reasoning));
+            SetOrRemove(draft, TranscribeKey, _transcribe.Text);
+            SetOrRemove(draft, HotkeyKey, _hotkey.Text);
+
+            bool editsSecret = _secrets.Values.Any(editor => editor.Action != SecretAction.Keep);
             if (editsSecret && !_userControl)
                 return;
 
             foreach ((string key, SecretEditor editor) in _secrets)
             {
-                switch (editor.Action.SelectedIndex)
+                switch (editor.Action)
                 {
-                    case 1:
-                        if (string.IsNullOrWhiteSpace(editor.Input.Password))
-                        {
-                            ShowNotice("Enter a new value or choose another action.", InfoBarSeverity.Error);
-                            focusOnError = editor.Input;
-                            return;
-                        }
+                    case SecretAction.Replace:
                         draft.SetSecret(key, editor.Input.Password.Trim());
                         break;
-                    case 2:
+                    case SecretAction.Clear:
                         draft.Protected[key] = null;
                         break;
-                    case 3:
+                    case SecretAction.UseEnvironment:
                         draft.Protected.Remove(key);
                         break;
                 }
@@ -208,8 +599,7 @@ public sealed class MainWindow : Window
                 SettingsIssue? issue = await _validate(draft.Resolve());
                 if (issue is not null)
                 {
-                    if (_text.TryGetValue(issue.Field, out TextBox? field))
-                        focusOnError = field;
+                    focusOnError = _fields.GetValueOrDefault(issue.Field);
                     ShowNotice(issue.Message, InfoBarSeverity.Error);
                     return;
                 }
@@ -219,9 +609,9 @@ public sealed class MainWindow : Window
 
             _store.Save(draft);
             Reload();
-            ShowNotice("Settings saved for the next agent session.", InfoBarSeverity.Success);
+            ShowNotice("Settings saved. They apply to the next agent session.", InfoBarSeverity.Success);
         }
-        catch (Exception exc) when (exc is IOException or UnauthorizedAccessException or CryptographicException or FormatException or TimeoutException or InvalidOperationException)
+        catch (Exception exc) when (exc is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or FormatException or TimeoutException or InvalidOperationException)
         {
             ShowNotice("DeskDive could not save these settings. The previous settings are still in use.", InfoBarSeverity.Error);
         }
@@ -232,4 +622,6 @@ public sealed class MainWindow : Window
             focusOnError?.Focus(FocusState.Programmatic);
         }
     }
+
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint window);
 }

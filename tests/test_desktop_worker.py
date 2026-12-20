@@ -70,7 +70,7 @@ def test_protocol_status_validation_and_eof_disarm(fake_controller):
         frame(1, "get_state")
         + frame(2, "validate_settings", settings={"DESKDIVE_BACKEND": "private"})
         + frame(3, "validate_settings", settings={"GEMINI_API_KEY": None})
-        + frame(4, "set_mode", mode="agent", settings={"GEMINI_API_KEY": "private"})
+        + frame(4, "set_mode", mode="agent", settings={"DESKDIVE_MODEL": "gemini-4-live", "GEMINI_API_KEY": "private"})
     )
 
     assert asyncio.run(worker.serve(io.BytesIO(data), output)) == 0
