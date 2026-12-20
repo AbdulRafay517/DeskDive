@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$BuildPython,
     [Parameter(Mandatory)][string]$EmbeddedPythonZip,
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$Version,
     [string]$Wheelhouse
 )
 
@@ -12,9 +13,15 @@ $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).ProviderPath
 $python = (Resolve-Path -LiteralPath $BuildPython).ProviderPath
 $embeddedZip = (Resolve-Path -LiteralPath $EmbeddedPythonZip).ProviderPath
+# Velopack release directory. It may already hold earlier releases, which vpk uses to build delta updates.
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-if (Test-Path -LiteralPath $output) {
-    throw "Build output already exists: $output"
+$projectVersion = ([regex]::Match((Get-Content -Raw (Join-Path $source 'pyproject.toml')), '(?m)^version = "([^"]+)"')).Groups[1].Value
+if (-not $Version) {
+    $Version = $projectVersion
+}
+# Test builds carry a pre-release suffix (1.2.3-rc.1); the core version must match the source.
+if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$' -or $Version.Split('-')[0] -ne $projectVersion) {
+    throw "Version $Version does not match pyproject.toml version $projectVersion."
 }
 
 function Invoke-BuildCommand {
@@ -39,7 +46,7 @@ try {
     Invoke-BuildCommand 'dotnet' @(
         'publish', (Join-Path $source 'windows\DeskDive.App\DeskDive.App.csproj'),
         '-c', 'Release', '-r', 'win-x64', '-p:Platform=x64', '--self-contained', 'true',
-        '-p:WindowsAppSDKSelfContained=true', '--artifacts-path', $artifacts, '-o', $payload
+        '-p:WindowsAppSDKSelfContained=true', "-p:Version=$Version", '--artifacts-path', $artifacts, '-o', $payload
     )
     # Unpackaged WinUI publish omits the application resource index.
     $appPri = Join-Path $artifacts 'bin\DeskDive.App\release_win-x64\DeskDive.App.pri'
@@ -83,11 +90,14 @@ try {
         '-I', '-c', "from deskdive import _native, desktop_worker; from deskdive.session import run; assert hasattr(_native, 'set_agent_control')"
     )
 
-    Remove-Item -LiteralPath $wheels, $artifacts -Recurse -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-DeskDive.ps1') -Destination $staging
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Uninstall-DeskDive.ps1') -Destination $payload
-    [IO.Directory]::Move($staging, $output)
-    Write-Output "DeskDive package built at $output"
+    # The package id names the install folder (%LOCALAPPDATA%\DeskDive.App), which uninstall deletes.
+    # It must differ from %LOCALAPPDATA%\DeskDive, where settings live, so they survive.
+    Invoke-BuildCommand 'vpk' @(
+        'pack', '--packId', 'DeskDive.App', '--packVersion', $Version, '--packDir', $payload,
+        '--mainExe', 'DeskDive.App.exe', '--packTitle', 'DeskDive', '--packAuthors', 'DeskDive contributors',
+        '--icon', (Join-Path $source 'windows\DeskDive.App\DeskDive.ico'), '--outputDir', $output
+    )
+    Write-Output "DeskDive $Version installer built in $output"
 } finally {
     Pop-Location
     if (Test-Path -LiteralPath $staging) {

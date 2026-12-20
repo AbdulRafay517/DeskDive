@@ -59,6 +59,8 @@ public sealed class MainWindow : Window
     private readonly ProgressRing _modelProgress = new() { Width = 20, Height = 20, IsActive = false };
     private readonly Button _refresh = new();
     private readonly Button _save = new() { Content = "Save" };
+    private readonly Button _update = new() { Content = "Restart to update", Visibility = Visibility.Collapsed };
+    private readonly TextBlock _version = new() { Text = $"Version {Updates.Version}" };
     private FrameworkElement _modelCard = null!;
     private FrameworkElement _backendCard = null!;
     private CancellationTokenSource? _modelLoad;
@@ -71,7 +73,9 @@ public sealed class MainWindow : Window
 
     internal MainWindow(
         SettingsStore store,
-        Func<IReadOnlyDictionary<string, string?>, Task<SettingsIssue?>>? validate = null)
+        Func<IReadOnlyDictionary<string, string?>, Task<SettingsIssue?>>? validate = null,
+        Action? runSetup = null,
+        Action? applyUpdate = null)
     {
         _store = store;
         _validate = validate;
@@ -131,6 +135,13 @@ public sealed class MainWindow : Window
         AddSecret(form, "\uE8D7", GeminiKey, "Gemini API key", "Paste a new key");
         AddSecret(form, "\uE8D7", OpenAiKey, "OpenAI API key", "Paste a new key");
         AddSecret(form, "\uE774", "DESKDIVE_BROWSER_MCP_URL", "Browser MCP URL", "Enter a new URL");
+
+        Section(form, "Help and updates");
+        Button setup = new() { Content = "Run setup again" };
+        setup.Click += (_, _) => runSetup?.Invoke();
+        form.Children.Add(Card("\uE897", "Setup guide", Caption("Connect a model and learn the controls again."), setup));
+        _update.Click += (_, _) => applyUpdate?.Invoke();
+        form.Children.Add(Card("\uE946", "DeskDive", _version, _update));
 
         _save.Style = Resource<Style>("AccentButtonStyle");
         _save.MinWidth = 120;
@@ -313,7 +324,13 @@ public sealed class MainWindow : Window
         UpdateEditorAvailability();
     }
 
-    private void Reload()
+    internal void ShowUpdate(string version)
+    {
+        _version.Text = $"Version {Updates.Version}. Version {version} is ready to install.";
+        _update.Visibility = Visibility.Visible;
+    }
+
+    internal void Reload()
     {
         _reloading = true;
         try

@@ -201,13 +201,13 @@ internal sealed class TrayIcon : IDisposable
         _toggle();
     }
 
-    private static bool RunsAtSignIn()
+    internal static bool RunsAtSignIn()
     {
         using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKey);
         return key?.GetValue(RunName) is string;
     }
 
-    private static void ToggleStartup()
+    internal static void ToggleStartup()
     {
         using RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey);
         if (RunsAtSignIn())

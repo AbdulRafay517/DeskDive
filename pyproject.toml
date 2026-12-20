@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "deskdive"
-version = "0.1.0"
+version = "1.0.0"
 requires-python = ">=3.12"
 dependencies = ["google-genai", "openai[realtime]>=3.74", "sounddevice", "numpy", "pillow", "mcp>=2.3", "webrtcvad-wheels"]
 

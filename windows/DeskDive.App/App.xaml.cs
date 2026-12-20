@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
+using Velopack;
 
 namespace DeskDive.Windows;
 
@@ -12,6 +13,8 @@ public partial class App : Application
     private readonly SettingsStore _store = new();
     private readonly AppInstance _instance;
     private MainWindow? _window;
+    private SetupWindow? _setup;
+    private UpdateInfo? _update;
     private TrayIcon? _tray;
     private WorkerClient? _worker;
     private WorkerState _state = WorkerState.Offline;
@@ -41,8 +44,52 @@ public partial class App : Application
             return;
         }
         StartWorker();
-        if (!_tray.IsAvailable || !Environment.GetCommandLineArgs().Contains("--background", StringComparer.OrdinalIgnoreCase))
+        if (FirstRun.Needed)
+            ShowSetup();
+        else if (!_tray.IsAvailable || !Environment.GetCommandLineArgs().Contains("--background", StringComparer.OrdinalIgnoreCase))
             ShowSettings();
+        _ = DownloadUpdateAsync();
+    }
+
+    private async Task DownloadUpdateAsync()
+    {
+        try
+        {
+            _update = await Updates.DownloadAsync();
+        }
+        catch (Exception exc) when (exc is HttpRequestException or IOException or InvalidOperationException
+                                        or OperationCanceledException or JsonException or UnauthorizedAccessException)
+        {
+            return; // ponytail: offline or GitHub unreachable; the next launch checks again.
+        }
+        if (_update is not null)
+            _window?.ShowUpdate(_update.TargetFullRelease.Version.ToString());
+    }
+
+    private void ApplyUpdate()
+    {
+        if (_update is null || _quitting)
+            return;
+        Updates.ApplyAfterExit(_update);
+        Quit();
+    }
+
+    private void ShowSetup()
+    {
+        if (_quitting)
+            return;
+        if (_setup is null)
+        {
+            _ = RequestUserControlAsync();
+            _setup = new SetupWindow(_store, ValidateAsync, () => _sessionAvailable && !_enablePending && _state.HasUserControl);
+            _setup.Closed += (_, _) =>
+            {
+                _setup = null;
+                _window?.Reload();
+            };
+        }
+        _setup.AppWindow.Show();
+        _setup.Activate();
     }
 
     private void OnRedirected(object? source, AppActivationArguments args) => _dispatcher.TryEnqueue(ShowSettings);
@@ -118,7 +165,9 @@ public partial class App : Application
             return;
         if (_window is null)
         {
-            _window = new MainWindow(_store, ValidateAsync);
+            _window = new MainWindow(_store, ValidateAsync, ShowSetup, ApplyUpdate);
+            if (_update is not null)
+                _window.ShowUpdate(_update.TargetFullRelease.Version.ToString());
             _window.AppWindow.Closing += (_, args) =>
             {
                 if (_quitting)
@@ -212,6 +261,7 @@ public partial class App : Application
         _quitting = true;
         _window?.SetUserControl(false);
         _tray?.Dispose();
+        _setup?.Close();
         try
         {
             if (_worker is not null)
