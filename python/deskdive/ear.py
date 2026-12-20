@@ -63,7 +63,7 @@ def transcription_session(model: str, *, language: str | None = "en", prompt: st
     }
 
 
-async def hear_with_openai(api_key: str, model: str, sink: Sink, on_partial: Callable[[str], None]) -> None:
+async def hear_with_openai(api_key: str, model: str, sink: Sink) -> None:
     async with AsyncOpenAI(api_key=api_key) as client:
         while True:
             try:
@@ -72,7 +72,7 @@ async def hear_with_openai(api_key: str, model: str, sink: Sink, on_partial: Cal
                     logger.info("live transcription on", extra={"model": model})
                     async with asyncio.TaskGroup() as tg:
                         tg.create_task(_send_speech(conn))
-                        tg.create_task(_receive_transcripts(conn, sink, on_partial))
+                        tg.create_task(_receive_transcripts(conn, sink))
             except* (OpenAIError, OSError, ConnectionClosed) as group:
                 logger.warning("live transcription dropped, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
             await asyncio.sleep(_RECONNECT_S)
@@ -94,15 +94,9 @@ async def _send_speech(conn) -> None:
                 sent = 0
 
 
-async def _receive_transcripts(conn, sink: Sink, on_partial: Callable[[str], None]) -> None:
-    partial: dict[str, str] = {}
+async def _receive_transcripts(conn, sink: Sink) -> None:
     async for event in conn:
-        if event.type == "conversation.item.input_audio_transcription.delta":
-            text = partial.get(event.item_id, "") + (event.delta or "")
-            partial[event.item_id] = text
-            on_partial(text.strip())
-        elif event.type == "conversation.item.input_audio_transcription.completed":
-            partial.pop(event.item_id, None)
+        if event.type == "conversation.item.input_audio_transcription.completed":
             text = event.transcript.strip()
             if text:
                 logger.info("heard", extra={"text": text})

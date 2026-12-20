@@ -33,7 +33,7 @@ def make_ctx(frame: object = FRAME, **overrides: object) -> tuple[ToolContext, l
     def rec(name: str):
         return lambda *a, **kw: calls.append((name, *a, kw) if kw else (name, *a))
 
-    names = ("click", "scroll", "press_keys", "paste_text", "overlay_text", "overlay_circle", "overlay_clear")
+    names = ("click", "scroll", "press_keys", "paste_text", "overlay_text", "overlay_mark", "overlay_clear")
     fields = {n: rec(n) for n in names}
     fields["await_decision"] = lambda ms: True
     fields["find_elements"] = lambda name, limit=10: [("Send", "Button", 1280, 720)]
@@ -109,14 +109,38 @@ def test_show_text_dynamic_position_and_color() -> None:
         dispatch("show_text", {"text": "Click here", "seconds": 3, "x": 500, "y": 250, "color": "red"}, ctx)
     ) == {"ok": True}
     assert calls == [
-        ("overlay_text", "Click here", 3000, {"x": 1280, "y": 360, "anchor": None, "color": "red"}),
+        ("overlay_mark", "text", [(1280, 360)], 3000, {"color": "red", "label": "Click here", "anchor": None}),
     ]
 
     ctx2, calls2 = make_ctx()
     assert asyncio.run(dispatch("show_text", {"text": "Top notice", "position": "top-right"}, ctx2)) == {"ok": True}
     assert calls2 == [
-        ("overlay_text", "Top notice", 4000, {"x": None, "y": None, "anchor": "top-right", "color": None}),
+        ("overlay_mark", "text", [], 4000, {"color": None, "label": "Top notice", "anchor": "top-right"}),
     ]
+
+
+def test_annotate_maps_every_point_to_screen() -> None:
+    ctx, calls = make_ctx()
+    args: dict[str, object] = {"shape": "Steps", "x": 0, "y": 0, "x2": 500, "y2": 500, "points": [1000, 1000, 7], "label": "do these"}
+    assert asyncio.run(dispatch("annotate", args, ctx)) == {"ok": True}
+    assert calls == [
+        ("overlay_mark", "steps", [(0, 0), (1280, 720), (2559, 1439)], 8000, {"color": None, "label": "do these"}),
+    ]
+
+
+def test_annotate_rejects_unknown_shape() -> None:
+    ctx, calls = make_ctx()
+    r = asyncio.run(dispatch("annotate", {"shape": "star", "x": 1, "y": 1}, ctx))
+    assert r["error"] == "unknown_shape" and calls == []
+
+
+def test_actions_wipe_marks_but_drawing_and_looking_do_not() -> None:
+    ctx, calls = make_ctx(overlay_clear_marks=lambda: calls.append(("clear_marks",)))
+    asyncio.run(dispatch("annotate", {"shape": "circle", "x": 500, "y": 500}, ctx))
+    asyncio.run(dispatch("look", {}, ctx))
+    assert ("clear_marks",) not in calls
+    asyncio.run(dispatch("click", {"x": 500, "y": 500}, ctx))
+    assert calls[-2:] == [("clear_marks",), ("click", 1280, 720, "left", False)]
 
 
 def test_find_element_maps_to_frame() -> None:

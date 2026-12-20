@@ -226,22 +226,12 @@ def test_user_speech_acknowledged_and_leaves_a_running_wait_alone(monkeypatch: p
     for chunk in ("Open ", "YouTube."):
         sess._handle_content(types.LiveServerContent(input_transcription=types.Transcription(text=chunk)), turn, sess._Tools(), ctx)
     sess._handle_content(_reply("Opening YouTube."), turn, sess._Tools(), ctx)
-    assert shown == ["You: Open", "You: Open YouTube.", "Opening YouTube."]
+    assert shown == ["Opening YouTube."]  # the user knows what they said; only the reply is shown
     assert not ctx.superseded.is_set()
 
 
 def _said(text: str) -> types.LiveServerContent:
     return types.LiveServerContent(input_transcription=types.Transcription(text=text))
-
-
-def test_heard_caption_starts_fresh_after_model_acts(monkeypatch: pytest.MonkeyPatch) -> None:
-    shown: list[str] = []
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: shown.append(t)))
-    turn, ctx, tools = sess._Turn(), _ctx(), sess._Tools()
-    sess._handle_content(_said("Open YouTube."), turn, tools, ctx)
-    sess._handle_message(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[])), turn, tools, sess._Resume(), ctx)
-    sess._handle_content(_said("Play a trailer."), turn, tools, ctx)
-    assert shown[-1] == "You: Play a trailer."
 
 
 def test_watch_survives_the_models_spoken_reply_after_a_tool(monkeypatch: pytest.MonkeyPatch) -> None:
