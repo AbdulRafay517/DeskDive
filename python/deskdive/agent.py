@@ -29,7 +29,6 @@ _STATUS_MS = 15000  # long enough to stay visible during slow commands or waits;
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
-TOOK_OVER_NOTE = "[the user took over the mouse/keyboard, so your last action was stopped. Wait for the user.]"
 _WHILE_WORKING = "[said while you were working] "
 
 # The whole utterance is a stop while busy: end the task and do not ask the model anything.
@@ -133,15 +132,6 @@ class Agent:
         elif self._acting == "wait":
             self.ctx.superseded.set()  # waiting is never worth delaying what the user just said
         self._inbox.append(heard)
-        self._wake.set()
-
-    def user_took_over(self) -> None:
-        if not self.busy:
-            return
-        logger.info("user took over")
-        self._interrupt()
-        self._halt = True
-        self._notes.append(TOOK_OVER_NOTE)
         self._wake.set()
 
     def _interrupt(self) -> None:
