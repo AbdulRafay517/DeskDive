@@ -1,6 +1,6 @@
 import logging
 
-from deskdive.logging_config import setup_logging
+from desksurf.logging_config import setup_logging
 
 
 def test_http_client_logs_cannot_leak_secret_urls() -> None:

@@ -3,9 +3,9 @@ from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from deskdive import agent as agent_mod
-from deskdive.agent import Agent
-from deskdive.brains import (
+from desksurf import agent as agent_mod
+from desksurf.agent import Agent
+from desksurf.brains import (
     KEEP_SCREENSHOTS,
     Call,
     Heard,
@@ -15,10 +15,10 @@ from deskdive.brains import (
     openai_tool,
     retry_delay,
 )
-from deskdive.coords import FrameLike
-from deskdive.ear import to_realtime_rate, transcription_session
-from deskdive.settings import DEFAULT_OPENAI_MODEL, Settings
-from deskdive.tools import ToolContext
+from desksurf.coords import FrameLike
+from desksurf.ear import to_realtime_rate, transcription_session
+from desksurf.settings import DEFAULT_OPENAI_MODEL, Settings
+from desksurf.tools import ToolContext
 from google.genai import errors
 
 
@@ -77,8 +77,8 @@ class FakeBrain:
 def test_openai_settings_auto_select(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.delenv("DESKDIVE_MODEL", raising=False)
-    monkeypatch.delenv("DESKDIVE_BACKEND", raising=False)
+    monkeypatch.delenv("DESKSURF_MODEL", raising=False)
+    monkeypatch.delenv("DESKSURF_BACKEND", raising=False)
     s = Settings.from_env()
     assert s.model == DEFAULT_OPENAI_MODEL
     assert s.backend == "standard"
@@ -88,9 +88,9 @@ def test_openai_settings_auto_select(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_openai_model_rejects_live_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("DESKDIVE_MODEL", "gpt-6.1-terra")
-    monkeypatch.setenv("DESKDIVE_BACKEND", "live")
-    with pytest.raises(SystemExit, match="requires DESKDIVE_BACKEND=standard"):
+    monkeypatch.setenv("DESKSURF_MODEL", "gpt-6.1-terra")
+    monkeypatch.setenv("DESKSURF_BACKEND", "live")
+    with pytest.raises(SystemExit, match="requires DESKSURF_BACKEND=standard"):
         Settings.from_env()
 
 

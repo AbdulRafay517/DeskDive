@@ -3,11 +3,11 @@ import io
 import json
 import subprocess
 import sys
+from typing import ClassVar
 
 import pytest
-
-from deskdive import desktop_worker as worker
-from deskdive.control import Status
+from desksurf import desktop_worker as worker
+from desksurf.control import Status
 
 
 def frame(identifier, command, **fields):
@@ -32,7 +32,7 @@ def test_invalid_request(data):
 
 
 class FakeController:
-    instances = []
+    instances: ClassVar[list["FakeController"]] = []
 
     def __init__(self, on_status):
         self.status = Status()
@@ -68,9 +68,9 @@ def test_protocol_status_validation_and_eof_disarm(fake_controller):
     output = io.BytesIO()
     data = (
         frame(1, "get_state")
-        + frame(2, "validate_settings", settings={"DESKDIVE_BACKEND": "private"})
+        + frame(2, "validate_settings", settings={"DESKSURF_BACKEND": "private"})
         + frame(3, "validate_settings", settings={"GEMINI_API_KEY": None})
-        + frame(4, "set_mode", mode="agent", settings={"DESKDIVE_MODEL": "gemini-4-live", "GEMINI_API_KEY": "private"})
+        + frame(4, "set_mode", mode="agent", settings={"DESKSURF_MODEL": "gemini-4-live", "GEMINI_API_KEY": "private"})
     )
 
     assert asyncio.run(worker.serve(io.BytesIO(data), output)) == 0
@@ -78,7 +78,7 @@ def test_protocol_status_validation_and_eof_disarm(fake_controller):
     messages = [json.loads(line) for line in output.getvalue().splitlines()]
     assert [message["type"] for message in messages] == ["hello", "reply", "reply", "reply", "state", "reply", "state"]
     assert messages[0]["state"]["phase"] == "stopped"
-    assert messages[2]["issue"]["field"] == "DESKDIVE_BACKEND"
+    assert messages[2]["issue"]["field"] == "DESKSURF_BACKEND"
     assert "issue" not in messages[3]
     assert messages[4]["state"]["phase"] == "starting"
     assert messages[6]["state"]["mode"] == "user"
@@ -97,7 +97,7 @@ def test_malformed_channel_disarms_active_session(fake_controller):
 
 def test_console_entry_point_reserves_stdout_for_protocol():
     proc = subprocess.run(
-        [sys.executable, "-u", "-m", "deskdive", "--desktop-worker"],
+        [sys.executable, "-u", "-m", "desksurf", "--desktop-worker"],
         input=frame(1, "get_state") + frame(2, "shutdown"),
         capture_output=True,
         timeout=10,
@@ -115,7 +115,7 @@ def test_child_process_cannot_read_control_input():
     program = """
 import subprocess
 import sys
-from deskdive import desktop_worker
+from desksurf import desktop_worker
 
 serve = desktop_worker.serve
 

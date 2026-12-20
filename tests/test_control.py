@@ -3,10 +3,9 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-
-from deskdive import control, session
-from deskdive.settings import Settings
-from deskdive.tools import ToolContext, dispatch
+from desksurf import control, session
+from desksurf.settings import Settings
+from desksurf.tools import ToolContext, dispatch
 
 
 class Blocked(RuntimeError):
@@ -147,7 +146,7 @@ def test_unexpected_session_exit_returns_redacted_error(monkeypatch: pytest.Monk
 
 
 def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
-    from deskdive import apps
+    from desksurf import apps
 
     native, _ = _native(monkeypatch)
 

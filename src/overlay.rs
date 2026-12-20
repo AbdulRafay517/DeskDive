@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const CLASS: PCWSTR = w!("DeskDiveOverlay");
+const CLASS: PCWSTR = w!("DeskSurfOverlay");
 const WM_REDRAW: u32 = WM_APP + 1;
 const WM_DISPLAY_REFRESH: u32 = WM_APP + 2;
 const DEFAULT_DPI: u32 = 96;
@@ -1292,7 +1292,7 @@ pub(crate) fn start_overlay() -> Result<(), String> {
     }
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::Builder::new()
-        .name("deskdive-overlay".into())
+        .name("desksurf-overlay".into())
         .spawn(move || overlay_thread(tx))
         .map_err(|e| e.to_string())?;
     match rx.recv().map_err(|e| e.to_string()).and_then(|r| r) {

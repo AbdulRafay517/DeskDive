@@ -14,7 +14,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
-pyo3::create_exception!(deskdive._native, Blocked, pyo3::exceptions::PyRuntimeError);
+pyo3::create_exception!(desksurf._native, Blocked, pyo3::exceptions::PyRuntimeError);
 
 static START: Once = Once::new();
 

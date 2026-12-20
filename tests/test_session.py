@@ -6,11 +6,11 @@ from typing import cast
 
 import mcp
 import pytest
-from deskdive import session as sess
-from deskdive.browser import Browser
-from deskdive.coords import FrameLike
-from deskdive.settings import Settings
-from deskdive.tools import ToolContext
+from desksurf import session as sess
+from desksurf.browser import Browser
+from desksurf.coords import FrameLike
+from desksurf.settings import Settings
+from desksurf.tools import ToolContext
 from google.genai import types
 from google.genai.live import AsyncSession
 
@@ -43,16 +43,16 @@ def _ctx(jpeg: bytes | None = None) -> ToolContext:
 def test_backend_selection(monkeypatch: pytest.MonkeyPatch, model: str, backend: str, expected: str) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("DESKDIVE_MODEL", model)
-    monkeypatch.setenv("DESKDIVE_BACKEND", backend)
+    monkeypatch.setenv("DESKSURF_MODEL", model)
+    monkeypatch.setenv("DESKSURF_BACKEND", backend)
     assert Settings.from_env().backend == expected
 
 
 def test_hydrogen_rejects_explicit_live_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test")
-    monkeypatch.setenv("DESKDIVE_MODEL", "gemini-4-hydrogen")
-    monkeypatch.setenv("DESKDIVE_BACKEND", "live")
-    with pytest.raises(SystemExit, match="requires DESKDIVE_BACKEND=standard"):
+    monkeypatch.setenv("DESKSURF_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("DESKSURF_BACKEND", "live")
+    with pytest.raises(SystemExit, match="requires DESKSURF_BACKEND=standard"):
         Settings.from_env()
 
 

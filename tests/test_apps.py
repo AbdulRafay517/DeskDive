@@ -1,4 +1,4 @@
-from deskdive.apps import AppMatch, StartApp, find_raycast, match_app, parse_start_apps
+from desksurf.apps import AppMatch, StartApp, find_raycast, match_app, parse_start_apps
 
 APPS = [StartApp("Visual Studio Code", "vsc"), StartApp("Code Writer", "cw"), StartApp("Notepad", "np")]
 

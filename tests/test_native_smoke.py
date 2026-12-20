@@ -7,8 +7,8 @@ import tkinter as tk
 
 import numpy as np
 import pytest
-from deskdive import _native
-from deskdive.coords import frame_to_screen
+from desksurf import _native
+from desksurf.coords import frame_to_screen
 from PIL import Image
 
 
@@ -47,7 +47,8 @@ def test_capture_frame_jpeg_bounds() -> None:
     _native.start()
     f = _native.capture_frame()
     assert f.jpeg[:2] == b"\xff\xd8"
-    assert max(f.width, f.height) == 1280
+    # Frames shrink to a 1280 px long edge; smaller screens are captured at their own size.
+    assert max(f.width, f.height) == min(1280, max(f.screen_width, f.screen_height))
     assert len(f.jpeg) < 200_000
     assert f.screen_width >= f.width
 
@@ -94,8 +95,8 @@ def test_overlay_excluded_from_capture() -> None:
     time.sleep(0.3)
     b = _native.capture_frame()
     try:
-        assert ctypes.windll.user32.FindWindowW("DeskDiveOverlay", None)
-        assert _window_class_at(cx + radius - 2, cy) != "DeskDiveOverlay"
+        assert ctypes.windll.user32.FindWindowW("DeskSurfOverlay", None)
+        assert _window_class_at(cx + radius - 2, cy) != "DeskSurfOverlay"
     finally:
         _native.overlay_clear()
     scale = a.width / a.screen_width

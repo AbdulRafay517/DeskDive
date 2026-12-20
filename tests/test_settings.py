@@ -1,20 +1,19 @@
 import pytest
-
-from deskdive.settings import DEFAULT_OPENAI_MODEL, Settings, SettingsError
+from desksurf.settings import DEFAULT_OPENAI_MODEL, Settings, SettingsError
 
 
 def test_desktop_settings_override_environment_and_suppress_url() -> None:
     settings = Settings.from_values(
         {
             "GEMINI_API_KEY": "saved-key",
-            "DESKDIVE_MODEL": "models/gemini-4-hydrogen",
-            "DESKDIVE_BROWSER_MCP_URL": None,
+            "DESKSURF_MODEL": "models/gemini-4-hydrogen",
+            "DESKSURF_BROWSER_MCP_URL": None,
         },
         environ={
             "GEMINI_API_KEY": "inherited-key",
-            "DESKDIVE_MODEL": "gemini-4-live",
-            "DESKDIVE_BROWSER_MCP_URL": "https://host/secret",
-            "DESKDIVE_RAYCAST_HOTKEY": "win+space",
+            "DESKSURF_MODEL": "gemini-4-live",
+            "DESKSURF_BROWSER_MCP_URL": "https://host/secret",
+            "DESKSURF_RAYCAST_HOTKEY": "win+space",
         },
     )
 
@@ -28,7 +27,7 @@ def test_desktop_settings_override_environment_and_suppress_url() -> None:
 
 def test_cleared_key_is_not_recovered_from_environment() -> None:
     with pytest.raises(SettingsError) as caught:
-        Settings.from_values({"GEMINI_API_KEY": None, "DESKDIVE_MODEL": "gemini-4-live"}, environ={"GEMINI_API_KEY": "inherited-key"})
+        Settings.from_values({"GEMINI_API_KEY": None, "DESKSURF_MODEL": "gemini-4-live"}, environ={"GEMINI_API_KEY": "inherited-key"})
 
     assert caught.value.field == "GEMINI_API_KEY"
     assert "inherited-key" not in str(caught.value)
@@ -43,9 +42,9 @@ def test_validation_without_credentials_and_openai_defaults() -> None:
 
 def test_backend_issue_names_field_without_repeating_user_entry() -> None:
     with pytest.raises(SettingsError) as caught:
-        Settings.from_values({"DESKDIVE_MODEL": "gpt-custom", "DESKDIVE_BACKEND": "live"}, environ={})
+        Settings.from_values({"DESKSURF_MODEL": "gpt-custom", "DESKSURF_BACKEND": "live"}, environ={})
 
-    assert caught.value.field == "DESKDIVE_BACKEND"
+    assert caught.value.field == "DESKSURF_BACKEND"
     assert "gpt-custom" not in str(caught.value)
 
 
@@ -53,15 +52,15 @@ def test_invalid_reasoning_and_browser_url_are_not_echoed() -> None:
     sentinel = "sensitive-sentinel"
     with pytest.raises(SettingsError) as caught:
         Settings.from_values(
-            {"DESKDIVE_REASONING": sentinel, "DESKDIVE_BROWSER_MCP_URL": f"https://example.invalid/{sentinel}"},
+            {"DESKSURF_REASONING": sentinel, "DESKSURF_BROWSER_MCP_URL": f"https://example.invalid/{sentinel}"},
             environ={},
             require_credentials=False,
         )
-    assert caught.value.field == "DESKDIVE_REASONING"
+    assert caught.value.field == "DESKSURF_REASONING"
     assert sentinel not in str(caught.value)
 
     settings = Settings.from_values(
-        {"DESKDIVE_BROWSER_MCP_URL": f"https://example.invalid/{sentinel}"},
+        {"DESKSURF_BROWSER_MCP_URL": f"https://example.invalid/{sentinel}"},
         environ={},
         require_credentials=False,
     )
@@ -72,7 +71,7 @@ def test_browser_connection_exception_does_not_log_url(monkeypatch, caplog) -> N
     import asyncio
     from contextlib import AsyncExitStack
 
-    from deskdive import browser
+    from desksurf import browser
 
     sentinel = "sensitive-sentinel"
 

@@ -1,0 +1,81 @@
+name: Release
+
+# Push a tag to release. vX.Y.Z publishes a stable release; vX.Y.Z-rc.N publishes a test build
+# as a GitHub pre-release, which only test builds offer as an update.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  # ponytail: 3.12.10 is the last 3.12 with a python.org embeddable zip; move both to a newer minor together.
+  PYTHON_VERSION: "3.12.10"
+  VPK_VERSION: "1.2.161"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Read the version from the tag
+        id: version
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.Contains('-').ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          # The section for this version; test builds use [Unreleased] until the stable entry exists.
+          $core = '${{ steps.version.outputs.version }}'.Split('-')[0]
+          $text = Get-Content -Raw CHANGELOG.md
+          $match = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($core))\][^\n]*\n(.*?)(?=^## \[|\z)")
+          if (-not $match.Success) { $match = [regex]::Match($text, "(?ms)^## \[Unreleased\][^\n]*\n(.*?)(?=^## \[|\z)") }
+          if (-not $match.Success -or -not $match.Groups[1].Value.Trim()) { throw "CHANGELOG.md has no notes for $core." }
+          Set-Content -Path release-notes.md -Value $match.Groups[1].Value.Trim()
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          python -m pip install "maturin>=1.7,<2"
+          dotnet tool install -g vpk --version $env:VPK_VERSION
+          Invoke-WebRequest "https://www.python.org/ftp/python/$env:PYTHON_VERSION/python-$env:PYTHON_VERSION-embed-amd64.zip" -OutFile embed.zip
+
+      - name: Fetch the previous release for delta updates
+        shell: pwsh
+        run: |
+          $pre = if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { @('--pre') } else { @() }
+          vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ secrets.GITHUB_TOKEN }} -o Releases @pre
+          if ($LASTEXITCODE -ne 0) { Write-Warning 'No earlier release found; building full packages only.'; $global:LASTEXITCODE = 0 }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          ./windows/deployment/Build-DeskSurf.ps1 `
+            -BuildPython (Get-Command python).Source `
+            -EmbeddedPythonZip embed.zip `
+            -OutputDirectory Releases `
+            -Version ${{ steps.version.outputs.version }}
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $pre = if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { @('--pre') } else { @() }
+          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token $env:GH_TOKEN `
+            -o Releases --publish --tag ${{ github.ref_name }} --releaseName "DeskSurf $version" @pre
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release edit ${{ github.ref_name }} --notes-file release-notes.md

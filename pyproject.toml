@@ -3,14 +3,15 @@ requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
 [project]
-name = "deskdive"
-version = "0.1.0"
+name = "desksurf"
+version = "1.0.0"
+license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = ["google-genai", "openai[realtime]>=3.74", "sounddevice", "numpy", "pillow", "mcp>=2.3", "webrtcvad-wheels"]
 
 [tool.maturin]
 python-source = "python"
-module-name = "deskdive._native"
+module-name = "desksurf._native"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
