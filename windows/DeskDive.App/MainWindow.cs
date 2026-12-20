@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 
 namespace DeskDive.Windows;
@@ -16,6 +17,7 @@ public sealed class MainWindow : Window
     {
         IsClosable = false,
     };
+    private readonly TextBlock _runtime = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button _save = new() { Content = "Save settings" };
     private SettingsDraft _loaded = new();
     private bool _userControl = true;
@@ -45,6 +47,8 @@ public sealed class MainWindow : Window
             TextWrapping = TextWrapping.Wrap,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         });
+        AutomationProperties.SetLiveSetting(_runtime, AutomationLiveSetting.Polite);
+        form.Children.Add(_runtime);
         form.Children.Add(_notice);
         AddText(form, "DESKDIVE_MODEL", "Model", "Automatic");
         AddText(form, "DESKDIVE_BACKEND", "Backend", "Automatic, live, or standard");
@@ -91,6 +95,8 @@ public sealed class MainWindow : Window
         form.Children.Add(source);
         form.Children.Add(input);
     }
+
+    internal void SetRuntimeState(string state) => _runtime.Text = state;
 
     internal void SetUserControl(bool userControl)
     {
