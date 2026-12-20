@@ -2,14 +2,14 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 internal sealed record ModelOption(string Id, bool Live);
 
 internal static class ModelCatalog
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
-    // Not chat-capable desktop agents; DeskDive's OpenAI path needs a gpt- chat model.
+    // Not chat-capable desktop agents; DeskSurf's OpenAI path needs a gpt- chat model.
     private static readonly string[] OpenAiExcluded = ["transcribe", "tts", "audio", "realtime", "image", "search"];
 
     internal static async Task<IReadOnlyList<ModelOption>> LoadAsync(string provider, string apiKey, CancellationToken cancel)

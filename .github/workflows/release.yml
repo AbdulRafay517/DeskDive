@@ -62,7 +62,7 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: |
-          ./windows/deployment/Build-DeskDive.ps1 `
+          ./windows/deployment/Build-DeskSurf.ps1 `
             -BuildPython (Get-Command python).Source `
             -EmbeddedPythonZip embed.zip `
             -OutputDirectory Releases `
@@ -76,6 +76,6 @@ jobs:
           $version = '${{ steps.version.outputs.version }}'
           $pre = if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { @('--pre') } else { @() }
           vpk upload github --repoUrl https://github.com/${{ github.repository }} --token $env:GH_TOKEN `
-            -o Releases --publish --tag ${{ github.ref_name }} --releaseName "DeskDive $version" @pre
+            -o Releases --publish --tag ${{ github.ref_name }} --releaseName "DeskSurf $version" @pre
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release edit ${{ github.ref_name }} --notes-file release-notes.md

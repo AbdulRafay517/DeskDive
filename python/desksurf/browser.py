@@ -40,7 +40,7 @@ def to_declarations(tools: Sequence[Tool]) -> list[dict]:
 
 async def connect(stack: AsyncExitStack, url: str | None) -> Browser | None:
     if not url:
-        logger.info("browser tools off: DESKDIVE_BROWSER_MCP_URL is not set")
+        logger.info("browser tools off: DESKSURF_BROWSER_MCP_URL is not set")
         return None
     try:
         client = await stack.enter_async_context(mcp.Client(url))

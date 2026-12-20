@@ -1,7 +1,7 @@
 import subprocess
 
 import pytest
-from deskdive import shell
+from desksurf import shell
 
 
 def test_runs_command_and_returns_output() -> None:

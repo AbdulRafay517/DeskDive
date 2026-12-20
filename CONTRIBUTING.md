@@ -1,12 +1,12 @@
-# Contributing to DeskDive
+# Contributing to DeskSurf
 
-Thanks for helping improve DeskDive. This guide covers how to report problems, propose changes and get a pull request merged.
+Thanks for helping improve DeskSurf. This guide covers how to report problems, propose changes and get a pull request merged.
 
 By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Report a bug or request a feature
 
-Search the [existing issues](https://github.com/AbdulRafay517/DeskDive/issues) first. If nothing matches, [open a new issue](https://github.com/AbdulRafay517/DeskDive/issues/new/choose) and fill in the template.
+Search the [existing issues](https://github.com/AbdulRafay517/DeskSurf/issues) first. If nothing matches, [open a new issue](https://github.com/AbdulRafay517/DeskSurf/issues/new/choose) and fill in the template.
 
 Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
@@ -23,7 +23,7 @@ Report security problems privately, as described in [SECURITY.md](SECURITY.md).
    ruff check python tests
    cargo test --locked
    cargo clippy --locked
-   dotnet build windows\DeskDive.App\DeskDive.App.csproj -c Release -p:Platform=x64 -warnaserror
+   dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64 -warnaserror
    ```
 
 6. Add a line under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for any user-visible change.

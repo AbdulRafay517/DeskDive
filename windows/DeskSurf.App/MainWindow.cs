@@ -9,15 +9,15 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 public sealed class MainWindow : Window
 {
-    private const string ModelKey = "DESKDIVE_MODEL";
-    private const string BackendKey = "DESKDIVE_BACKEND";
-    private const string ReasoningKey = "DESKDIVE_REASONING";
-    private const string TranscribeKey = "DESKDIVE_TRANSCRIBE_MODEL";
-    private const string HotkeyKey = "DESKDIVE_RAYCAST_HOTKEY";
+    private const string ModelKey = "DESKSURF_MODEL";
+    private const string BackendKey = "DESKSURF_BACKEND";
+    private const string ReasoningKey = "DESKSURF_REASONING";
+    private const string TranscribeKey = "DESKSURF_TRANSCRIBE_MODEL";
+    private const string HotkeyKey = "DESKSURF_RAYCAST_HOTKEY";
     private const string OpenAiKey = "OPENAI_API_KEY";
     private const string GeminiKey = "GEMINI_API_KEY";
 
@@ -79,7 +79,7 @@ public sealed class MainWindow : Window
     {
         _store = store;
         _validate = validate;
-        Title = "DeskDive Settings";
+        Title = "DeskSurf Settings";
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
@@ -90,7 +90,7 @@ public sealed class MainWindow : Window
         Grid titleBar = new() { Height = 48, Padding = new Thickness(16, 0, 0, 0) };
         titleBar.Children.Add(new TextBlock
         {
-            Text = "DeskDive",
+            Text = "DeskSurf",
             VerticalAlignment = VerticalAlignment.Center,
             Style = Resource<Style>("CaptionTextBlockStyle"),
         });
@@ -129,19 +129,19 @@ public sealed class MainWindow : Window
 
         Section(form, "Voice and shortcuts");
         form.Children.Add(Card("\uE720", "Transcription model", Caption("Uses your OpenAI key. Leave on Automatic unless you need a specific model."), _transcribe));
-        form.Children.Add(Card("\uE765", "Raycast hotkey", Caption("Shortcut DeskDive presses to open Raycast."), _hotkey));
+        form.Children.Add(Card("\uE765", "Raycast hotkey", Caption("Shortcut DeskSurf presses to open Raycast."), _hotkey));
 
         Section(form, "Connections");
         AddSecret(form, "\uE8D7", GeminiKey, "Gemini API key", "Paste a new key");
         AddSecret(form, "\uE8D7", OpenAiKey, "OpenAI API key", "Paste a new key");
-        AddSecret(form, "\uE774", "DESKDIVE_BROWSER_MCP_URL", "Browser MCP URL", "Enter a new URL");
+        AddSecret(form, "\uE774", "DESKSURF_BROWSER_MCP_URL", "Browser MCP URL", "Enter a new URL");
 
         Section(form, "Help and updates");
         Button setup = new() { Content = "Run setup again" };
         setup.Click += (_, _) => runSetup?.Invoke();
         form.Children.Add(Card("\uE897", "Setup guide", Caption("Connect a model and learn the controls again."), setup));
         _update.Click += (_, _) => applyUpdate?.Invoke();
-        form.Children.Add(Card("\uE946", "DeskDive", _version, _update));
+        form.Children.Add(Card("\uE946", "DeskSurf", _version, _update));
 
         _save.Style = Resource<Style>("AccentButtonStyle");
         _save.MinWidth = 120;
@@ -359,7 +359,7 @@ public sealed class MainWindow : Window
                 editor.Input.Password = string.Empty;
                 editor.Pending = SecretAction.Keep;
                 editor.SavedState = _loaded.Protected.TryGetValue(key, out string? value)
-                    ? value is null ? "Removed" : "Saved securely in DeskDive"
+                    ? value is null ? "Removed" : "Saved securely in DeskSurf"
                     : string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(key))
                         ? "Not set" : "Using the environment variable";
                 ShowSecretState(editor);
@@ -368,7 +368,7 @@ public sealed class MainWindow : Window
         catch (Exception exc) when (exc is IOException or InvalidDataException or JsonException or UnauthorizedAccessException)
         {
             _canSave = false;
-            ShowNotice("DeskDive could not read its saved settings.", InfoBarSeverity.Error);
+            ShowNotice("DeskSurf could not read its saved settings.", InfoBarSeverity.Error);
         }
         finally
         {
@@ -630,7 +630,7 @@ public sealed class MainWindow : Window
         }
         catch (Exception exc) when (exc is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or FormatException or TimeoutException or InvalidOperationException)
         {
-            ShowNotice("DeskDive could not save these settings. The previous settings are still in use.", InfoBarSeverity.Error);
+            ShowNotice("DeskSurf could not save these settings. The previous settings are still in use.", InfoBarSeverity.Error);
         }
         finally
         {

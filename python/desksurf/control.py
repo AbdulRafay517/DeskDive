@@ -8,10 +8,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from deskdive import _native, shell
+from desksurf import _native, shell
 
 if TYPE_CHECKING:
-    from deskdive.settings import Settings
+    from desksurf.settings import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +169,7 @@ class Controller:
         return self.status
 
     async def _run(self, settings: "Settings", control: SessionControl) -> None:
-        from deskdive.session import run
+        from desksurf.session import run
 
         try:
             await run(settings, control=control)

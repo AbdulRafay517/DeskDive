@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 internal sealed class TrayIcon : IDisposable
 {
@@ -12,7 +12,7 @@ internal sealed class TrayIcon : IDisposable
     private const uint NinKeySelect = 0x0401;
     private const uint LeftButtonUp = 0x0202;
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunName = "DeskDive";
+    private const string RunName = "DeskSurf";
     private readonly WindowProc _proc;
     private readonly nint _module;
     private readonly nint _window;
@@ -22,7 +22,7 @@ internal sealed class TrayIcon : IDisposable
     private readonly Action _quit;
     private readonly Action _unavailable;
     private readonly Action<bool> _sessionAvailable;
-    private readonly string _class = $"DeskDiveTray{Environment.ProcessId}";
+    private readonly string _class = $"DeskSurfTray{Environment.ProcessId}";
     private WorkerState _state = WorkerState.Offline;
     private long _lastActivation = -10_000;
     private long _lastMouseRelease = -10_000;
@@ -41,12 +41,12 @@ internal sealed class TrayIcon : IDisposable
         _module = GetModuleHandle(null);
         WindowClass windowClass = new() { Instance = _module, ClassName = _class, Proc = _proc };
         if (RegisterClass(ref windowClass) == 0)
-            throw new IOException("Could not register DeskDive's tray window.");
+            throw new IOException("Could not register DeskSurf's tray window.");
         _window = CreateWindowEx(0, _class, null, 0, 0, 0, 0, 0, 0, 0, _module, 0);
         if (_window == 0)
         {
             UnregisterClass(_class, _module);
-            throw new IOException("Could not create DeskDive's tray window.");
+            throw new IOException("Could not create DeskSurf's tray window.");
         }
         _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
         ReloadIcon();
@@ -67,7 +67,7 @@ internal sealed class TrayIcon : IDisposable
         Flags = 0x01 | 0x02 | 0x04 | 0x80,
         Message = Callback,
         Icon = _icon != 0 ? _icon : LoadIcon(0, 32512),
-        Tip = $"DeskDive · {_state.Label}",
+        Tip = $"DeskSurf · {_state.Label}",
     };
 
     // Red: the agent has control. Yellow: starting up or handing control back. Blue: off, the user has control.
@@ -216,7 +216,7 @@ internal sealed class TrayIcon : IDisposable
         {
             string command = $"\"{Environment.ProcessPath}\" --background";
             if (command.Length > 260)
-                throw new IOException("DeskDive's installed path is too long for Windows startup.");
+                throw new IOException("DeskSurf's installed path is too long for Windows startup.");
             key.SetValue(RunName, command);
         }
     }

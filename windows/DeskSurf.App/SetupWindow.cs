@@ -8,12 +8,12 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Graphics;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 internal static class FirstRun
 {
     private static readonly string Folder =
-        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskDive");
+        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskSurf");
     private static readonly string Marker = System.IO.Path.Combine(Folder, "setup-complete");
 
     // Settings saved by a build from before the setup guide count as set up.
@@ -28,12 +28,12 @@ internal static class FirstRun
 
 public sealed class SetupWindow : Window
 {
-    private const string ModelKey = "DESKDIVE_MODEL";
-    private const string BackendKey = "DESKDIVE_BACKEND";
+    private const string ModelKey = "DESKSURF_MODEL";
+    private const string BackendKey = "DESKSURF_BACKEND";
     private const string PreferredGemini = "gemini-4-live";
 
     private static readonly string[] Titles =
-        ["Welcome to DeskDive", "Connect a model", "Before you start", "How to use DeskDive"];
+        ["Welcome to DeskSurf", "Connect a model", "Before you start", "How to use DeskSurf"];
 
     private readonly SettingsStore _store;
     private readonly Func<IReadOnlyDictionary<string, string?>, Task<SettingsIssue?>> _validate;
@@ -50,7 +50,7 @@ public sealed class SetupWindow : Window
     private readonly HyperlinkButton _keyLink = new() { Padding = new Thickness(0) };
     private readonly TextBlock _keyHint = new() { TextWrapping = TextWrapping.Wrap };
     private readonly ProgressRing _checking = new() { Width = 20, Height = 20, IsActive = false };
-    private readonly CheckBox _startup = new() { Content = "Start DeskDive when I sign in to Windows" };
+    private readonly CheckBox _startup = new() { Content = "Start DeskSurf when I sign in to Windows" };
     private readonly StackPanel[] _pages;
     private int _step;
 
@@ -62,7 +62,7 @@ public sealed class SetupWindow : Window
         _store = store;
         _validate = validate;
         _userControl = userControl;
-        Title = "DeskDive Setup";
+        Title = "DeskSurf Setup";
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
@@ -72,7 +72,7 @@ public sealed class SetupWindow : Window
         Grid titleBar = new() { Height = 48, Padding = new Thickness(16, 0, 0, 0) };
         titleBar.Children.Add(new TextBlock
         {
-            Text = "DeskDive Setup",
+            Text = "DeskSurf Setup",
             VerticalAlignment = VerticalAlignment.Center,
             Style = Resource<Style>("CaptionTextBlockStyle"),
         });
@@ -165,12 +165,12 @@ public sealed class SetupWindow : Window
     {
         StackPanel page = Page();
         page.Children.Add(Paragraph(
-            "DeskDive is a voice assistant for your Windows desktop. Tell it what you want done, and it watches " +
+            "DeskSurf is a voice assistant for your Windows desktop. Tell it what you want done, and it watches " +
             "your screen and uses the mouse and keyboard to do it, while you watch."));
         page.Children.Add(Row(Glyph("\uE720"), "Talk to it", "Say what you need, like \"open my downloads and find last week's invoice\"."));
-        page.Children.Add(Row(Glyph("\uE7B3"), "Watch it work", "DeskDive answers by writing on your screen and points at what it is doing."));
+        page.Children.Add(Row(Glyph("\uE7B3"), "Watch it work", "DeskSurf answers by writing on your screen and points at what it is doing."));
         page.Children.Add(Row(Glyph("\uE8D7"), "Stay in charge",
-            "Move the mouse or press a key and DeskDive pauses. It asks before it sends, buys or deletes anything."));
+            "Move the mouse or press a key and DeskSurf pauses. It asks before it sends, buys or deletes anything."));
         page.Children.Add(Heading("What you need"));
         page.Children.Add(Paragraph("• An OpenAI or Google Gemini API key. Usage is billed by that provider to your account."));
         page.Children.Add(Paragraph("• A microphone."));
@@ -182,7 +182,7 @@ public sealed class SetupWindow : Window
     {
         StackPanel page = Page();
         page.Children.Add(Paragraph(
-            "DeskDive needs an AI model to understand what you say and see. Choose a provider and paste your API key. " +
+            "DeskSurf needs an AI model to understand what you say and see. Choose a provider and paste your API key. " +
             "The key is encrypted with your Windows account and stays on this PC."));
         _provider.Header = "Provider";
         _provider.Items.Add("OpenAI (recommended)");
@@ -208,7 +208,7 @@ public sealed class SetupWindow : Window
         StackPanel page = Page();
         page.Children.Add(Heading("Microphone"));
         page.Children.Add(Paragraph(
-            "DeskDive listens through your default microphone. If Windows blocks it, turn on " +
+            "DeskSurf listens through your default microphone. If Windows blocks it, turn on " +
             "\"Let desktop apps access your microphone\" in Privacy settings."));
         HyperlinkButton microphone = new() { Content = "Open microphone privacy settings", Padding = new Thickness(0) };
         microphone.Click += async (_, _) => await global::Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:privacy-microphone"));
@@ -218,11 +218,11 @@ public sealed class SetupWindow : Window
         page.Children.Add(Paragraph(
             "• Everything finds files instantly. Install it and its command-line tool with: " +
             "winget install voidtools.Everything voidtools.Everything.Cli"));
-        page.Children.Add(Paragraph("• Raycast for Windows, if you have it, lets DeskDive open apps and commands faster."));
-        page.Children.Add(Paragraph("DeskDive works without both, just a little slower."));
+        page.Children.Add(Paragraph("• Raycast for Windows, if you have it, lets DeskSurf open apps and commands faster."));
+        page.Children.Add(Paragraph("DeskSurf works without both, just a little slower."));
 
         page.Children.Add(Heading("Startup"));
-        page.Children.Add(Paragraph("DeskDive lives in the notification area. Start it with Windows so it is always one click away."));
+        page.Children.Add(Paragraph("DeskSurf lives in the notification area. Start it with Windows so it is always one click away."));
         try
         {
             _startup.IsChecked = TrayIcon.RunsAtSignIn();
@@ -239,23 +239,23 @@ public sealed class SetupWindow : Window
     {
         StackPanel page = Page();
         page.Children.Add(Paragraph(
-            "DeskDive's icon sits in the notification area next to the clock. Its dot shows who has control:"));
+            "DeskSurf's icon sits in the notification area next to the clock. Its dot shows who has control:"));
         WorkerState user = new(1, "user", "stopped", null, null);
         WorkerState agent = new(1, "agent", "running", null, null);
         WorkerState switching = new(1, "user", "starting", null, null);
-        page.Children.Add(Row(Dot(TrayIcon.Color(user)), "Blue: you have control", "DeskDive is idle and not listening."));
-        page.Children.Add(Row(Dot(TrayIcon.Color(agent)), "Red: DeskDive has control", "It is listening and can use your mouse and keyboard."));
-        page.Children.Add(Row(Dot(TrayIcon.Color(switching)), "Yellow: switching", "DeskDive is starting up or handing control back."));
+        page.Children.Add(Row(Dot(TrayIcon.Color(user)), "Blue: you have control", "DeskSurf is idle and not listening."));
+        page.Children.Add(Row(Dot(TrayIcon.Color(agent)), "Red: DeskSurf has control", "It is listening and can use your mouse and keyboard."));
+        page.Children.Add(Row(Dot(TrayIcon.Color(switching)), "Yellow: switching", "DeskSurf is starting up or handing control back."));
 
         page.Children.Add(Heading("Everyday use"));
         page.Children.Add(Row(Glyph("\uE8B0"), "Click the icon to start",
-            "Left-click the tray icon to hand control to DeskDive. Click it again to take control back."));
+            "Left-click the tray icon to hand control to DeskSurf. Click it again to take control back."));
         page.Children.Add(Row(Glyph("\uE720"), "Say what you want", "Speak naturally. You can interrupt or change your mind at any time."));
         page.Children.Add(Row(Glyph("\uE7C9"), "Take over at any time",
-            "Use your mouse or keyboard and DeskDive pauses. When you stop, it carries on."));
+            "Use your mouse or keyboard and DeskSurf pauses. When you stop, it carries on."));
         page.Children.Add(Row(Glyph("\uE711"), "Press Esc twice to stop", "Two quick presses of Esc end the session and give you control."));
         page.Children.Add(Row(Glyph("\uE73E"), "Approve risky steps",
-            "Before sending, buying or deleting, DeskDive asks on screen. Press Enter to approve or Esc to refuse."));
+            "Before sending, buying or deleting, DeskSurf asks on screen. Press Enter to approve or Esc to refuse."));
         page.Children.Add(Row(Glyph("\uE713"), "More options",
             "Right-click the tray icon for Settings, Start with Windows and Quit. You can run this guide again from Settings."));
         return page;
@@ -308,7 +308,7 @@ public sealed class SetupWindow : Window
         }
         _keyHint.Text = saved is null
             ? IsOpenAi
-                ? "OpenAI also powers voice transcription. DeskDive uses GPT-6.1 Terra by default."
+                ? "OpenAI also powers voice transcription. DeskSurf uses GPT-6.1 Terra by default."
                 : "Gemini Live hears your voice and sees your screen in real time."
             : $"Your {ProviderName} key is already saved. Leave this empty to keep it.";
     }
@@ -360,7 +360,7 @@ public sealed class SetupWindow : Window
         // Same rule as Settings: never accept a key while the agent could be typing into this window.
         if (typed.Length > 0 && !_userControl())
         {
-            ShowError("DeskDive is starting or has control. Wait for the blue tray dot, then try again.");
+            ShowError("DeskSurf is starting or has control. Wait for the blue tray dot, then try again.");
             return false;
         }
 
@@ -374,7 +374,7 @@ public sealed class SetupWindow : Window
         catch (Exception exc) when (exc is IOException or InvalidDataException or JsonException or UnauthorizedAccessException
                                         or CryptographicException or FormatException)
         {
-            ShowError("DeskDive could not read its saved settings.");
+            ShowError("DeskSurf could not read its saved settings.");
             return false;
         }
         if (key is null)
@@ -413,7 +413,7 @@ public sealed class SetupWindow : Window
                 ?? models.FirstOrDefault(option => option.Live) ?? models.FirstOrDefault();
             if (model is null)
             {
-                ShowError("This Gemini key has no models DeskDive can use.");
+                ShowError("This Gemini key has no models DeskSurf can use.");
                 return false;
             }
             draft.Text[ModelKey] = model.Id;
@@ -438,7 +438,7 @@ public sealed class SetupWindow : Window
         catch (Exception exc) when (exc is IOException or InvalidDataException or UnauthorizedAccessException
                                         or CryptographicException or FormatException or TimeoutException or InvalidOperationException)
         {
-            ShowError("DeskDive could not save the key. Try again.");
+            ShowError("DeskSurf could not save the key. Try again.");
             return false;
         }
         _key.Password = string.Empty;
@@ -456,7 +456,7 @@ public sealed class SetupWindow : Window
         }
         catch (Exception exc) when (exc is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
-            ShowError("DeskDive could not save your startup choice. You can change it from the tray menu.");
+            ShowError("DeskSurf could not save your startup choice. You can change it from the tray menu.");
             return;
         }
         Close();

@@ -12,20 +12,20 @@ from concurrent.futures import CancelledError
 from dataclasses import asdict
 from typing import BinaryIO
 
-from deskdive.control import Controller, Status
-from deskdive.settings import Settings, SettingsError
+from desksurf.control import Controller, Status
+from desksurf.settings import Settings, SettingsError
 
 _VERSION = 1
 _MAX_FRAME = 65536
 _SETTINGS = frozenset({
     "GEMINI_API_KEY",
     "OPENAI_API_KEY",
-    "DESKDIVE_MODEL",
-    "DESKDIVE_BACKEND",
-    "DESKDIVE_BROWSER_MCP_URL",
-    "DESKDIVE_RAYCAST_HOTKEY",
-    "DESKDIVE_TRANSCRIBE_MODEL",
-    "DESKDIVE_REASONING",
+    "DESKSURF_MODEL",
+    "DESKSURF_BACKEND",
+    "DESKSURF_BROWSER_MCP_URL",
+    "DESKSURF_RAYCAST_HOTKEY",
+    "DESKSURF_TRANSCRIBE_MODEL",
+    "DESKSURF_REASONING",
 })
 logger = logging.getLogger(__name__)
 

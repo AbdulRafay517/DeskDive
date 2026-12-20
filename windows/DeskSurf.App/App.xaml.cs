@@ -5,7 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using Velopack;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 public partial class App : Application
 {
@@ -40,7 +40,7 @@ public partial class App : Application
         catch (IOException)
         {
             ShowSettings();
-            _window?.SetRuntimeState("DeskDive could not create its tray icon.");
+            _window?.SetRuntimeState("DeskSurf could not create its tray icon.");
             return;
         }
         StartWorker();
@@ -155,7 +155,7 @@ public partial class App : Application
         if (_worker is null)
             StartWorker();
         if (_worker is null)
-            return new("", "The DeskDive worker is unavailable.");
+            return new("", "The DeskSurf worker is unavailable.");
         return await _worker.ValidateAsync(settings);
     }
 
@@ -200,7 +200,7 @@ public partial class App : Application
             StartWorker();
             if (_worker is not null)
                 return;
-            ShowStatus("The DeskDive worker is unavailable.");
+            ShowStatus("The DeskSurf worker is unavailable.");
             return;
         }
         if (ReferenceEquals(_state, WorkerState.Offline))
@@ -215,7 +215,7 @@ public partial class App : Application
         }
         catch (Exception exc) when (exc is IOException or InvalidDataException or InvalidOperationException or TimeoutException or CryptographicException or FormatException or JsonException or UnauthorizedAccessException)
         {
-            failure = "DeskDive could not start the agent. Check Settings.";
+            failure = "DeskSurf could not start the agent. Check Settings.";
         }
         finally
         {
@@ -236,7 +236,7 @@ public partial class App : Application
         }
         catch (Exception exc) when (exc is IOException or InvalidOperationException or TimeoutException)
         {
-            ShowStatus("DeskDive lost its worker connection.");
+            ShowStatus("DeskSurf lost its worker connection.");
         }
     }
 

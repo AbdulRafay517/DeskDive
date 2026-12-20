@@ -1,6 +1,6 @@
 from types import SimpleNamespace as F
 
-from deskdive.coords import frame_to_screen, screen_to_frame
+from desksurf.coords import frame_to_screen, screen_to_frame
 
 FR = F(width=1280, height=800, screen_left=0, screen_top=0, screen_width=2880, screen_height=1800)
 

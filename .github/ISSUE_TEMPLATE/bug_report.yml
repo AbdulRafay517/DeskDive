@@ -1,12 +1,12 @@
 name: Bug report
-description: Something in DeskDive doesn't work as expected.
+description: Something in DeskSurf doesn't work as expected.
 labels: [bug]
 body:
   - type: textarea
     id: what
     attributes:
       label: What happened?
-      description: What you asked DeskDive to do, what it did, and what you expected.
+      description: What you asked DeskSurf to do, what it did, and what you expected.
     validations:
       required: true
   - type: textarea
@@ -22,7 +22,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: DeskDive version
+      label: DeskSurf version
       description: Shown in Settings → Help and updates.
     validations:
       required: true

@@ -1,4 +1,4 @@
-"""Render DeskDive's app icon: windows/DeskDive.App/DeskDive.ico and docs/assets/deskdive-icon.png.
+"""Render DeskSurf's app icon: windows/DeskSurf.App/DeskSurf.ico and docs/assets/desksurf-icon.png.
 
 Run with any Python that has Pillow: python windows/deployment/make_icon.py
 """
@@ -67,8 +67,8 @@ def _master(simple: bool) -> Image.Image:
 def main() -> None:
     full, simple = _master(simple=False), _master(simple=True)
     frames = [(simple if size <= 24 else full).resize((size, size), Image.Resampling.LANCZOS) for size in ICO_SIZES]
-    frames[-1].save(ROOT / "windows/DeskDive.App/DeskDive.ico", sizes=[(s, s) for s in ICO_SIZES], append_images=frames[:-1])
-    frames[-1].save(ROOT / "docs/assets/deskdive-icon.png")
+    frames[-1].save(ROOT / "windows/DeskSurf.App/DeskSurf.ico", sizes=[(s, s) for s in ICO_SIZES], append_images=frames[:-1])
+    frames[-1].save(ROOT / "docs/assets/desksurf-icon.png")
 
 
 if __name__ == "__main__":

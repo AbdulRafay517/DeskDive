@@ -36,7 +36,7 @@ $probe = "import sys, sysconfig; assert sys.version_info >= (3,12) and sysconfig
 $pythonVersion = ((Invoke-BuildCommand $python @('-I', '-c', $probe)) | Select-Object -Last 1).Trim()
 $parent = Split-Path -Parent $output
 [void][IO.Directory]::CreateDirectory($parent)
-$staging = Join-Path $parent ('.deskdive-build-' + [Guid]::NewGuid().ToString('N'))
+$staging = Join-Path $parent ('.desksurf-build-' + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $staging 'app'
 $runtime = Join-Path $payload 'runtime'
 $wheels = Join-Path $staging 'wheels'
@@ -44,12 +44,12 @@ $artifacts = Join-Path $staging 'artifacts'
 Push-Location -LiteralPath $source
 try {
     Invoke-BuildCommand 'dotnet' @(
-        'publish', (Join-Path $source 'windows\DeskDive.App\DeskDive.App.csproj'),
+        'publish', (Join-Path $source 'windows\DeskSurf.App\DeskSurf.App.csproj'),
         '-c', 'Release', '-r', 'win-x64', '-p:Platform=x64', '--self-contained', 'true',
         '-p:WindowsAppSDKSelfContained=true', "-p:Version=$Version", '--artifacts-path', $artifacts, '-o', $payload
     )
     # Unpackaged WinUI publish omits the application resource index.
-    $appPri = Join-Path $artifacts 'bin\DeskDive.App\release_win-x64\DeskDive.App.pri'
+    $appPri = Join-Path $artifacts 'bin\DeskSurf.App\release_win-x64\DeskSurf.App.pri'
     if (-not (Test-Path -LiteralPath $appPri)) {
         throw 'WinUI application resource index was not generated.'
     }
@@ -67,7 +67,7 @@ try {
     )
     $wheel = @(Get-ChildItem -LiteralPath $wheels -Filter '*.whl')
     if ($wheel.Count -ne 1) {
-        throw 'Expected exactly one DeskDive wheel.'
+        throw 'Expected exactly one DeskSurf wheel.'
     }
 
     $sitePackages = Join-Path $runtime 'Lib\site-packages'
@@ -87,17 +87,17 @@ try {
     Set-Content -LiteralPath $pathFile -Value $runtimePaths -Encoding Ascii
     # Import the wheel and runtime dependencies without starting a desktop session.
     Invoke-BuildCommand $runtimePython @(
-        '-I', '-c', "from deskdive import _native, desktop_worker; from deskdive.session import run; assert hasattr(_native, 'set_agent_control')"
+        '-I', '-c', "from desksurf import _native, desktop_worker; from desksurf.session import run; assert hasattr(_native, 'set_agent_control')"
     )
 
-    # The package id names the install folder (%LOCALAPPDATA%\DeskDive.App), which uninstall deletes.
-    # It must differ from %LOCALAPPDATA%\DeskDive, where settings live, so they survive.
+    # The package id names the install folder (%LOCALAPPDATA%\DeskSurf.App), which uninstall deletes.
+    # It must differ from %LOCALAPPDATA%\DeskSurf, where settings live, so they survive.
     Invoke-BuildCommand 'vpk' @(
-        'pack', '--runtime', 'win-x64', '--packId', 'DeskDive.App', '--packVersion', $Version, '--packDir', $payload,
-        '--mainExe', 'DeskDive.App.exe', '--packTitle', 'DeskDive', '--packAuthors', 'DeskDive contributors',
-        '--icon', (Join-Path $source 'windows\DeskDive.App\DeskDive.ico'), '--outputDir', $output
+        'pack', '--runtime', 'win-x64', '--packId', 'DeskSurf.App', '--packVersion', $Version, '--packDir', $payload,
+        '--mainExe', 'DeskSurf.App.exe', '--packTitle', 'DeskSurf', '--packAuthors', 'DeskSurf contributors',
+        '--icon', (Join-Path $source 'windows\DeskSurf.App\DeskSurf.ico'), '--outputDir', $output
     )
-    Write-Output "DeskDive $Version installer built in $output"
+    Write-Output "DeskSurf $Version installer built in $output"
 } finally {
     Pop-Location
     if (Test-Path -LiteralPath $staging) {

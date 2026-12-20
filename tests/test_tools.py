@@ -4,11 +4,11 @@ from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import pytest
-from deskdive import tools as tools_mod
-from deskdive.apps import StartApp
-from deskdive.browser import Browser, to_declarations
-from deskdive.coords import FrameLike
-from deskdive.tools import (
+from desksurf import tools as tools_mod
+from desksurf.apps import StartApp
+from desksurf.browser import Browser, to_declarations
+from desksurf.coords import FrameLike
+from desksurf.tools import (
     TOOL_DECLARATIONS,
     ToolContext,
     dispatch,

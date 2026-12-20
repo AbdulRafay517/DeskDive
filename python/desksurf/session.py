@@ -12,24 +12,24 @@ from google.genai import errors, types
 from google.genai.live import AsyncSession
 from websockets.exceptions import ConnectionClosed
 
-from deskdive import _native
-from deskdive import browser as browser_mod
-from deskdive.agent import Agent
-from deskdive.apps import (
+from desksurf import _native
+from desksurf import browser as browser_mod
+from desksurf.agent import Agent
+from desksurf.apps import (
     find_everything_cli,
     find_raycast,
     has_everything_app,
     load_start_apps,
 )
-from deskdive.audio import MIC_MIME, mic_chunks
-from deskdive.brains import make_brain
-from deskdive.control import SessionControl
-from deskdive.ear import hear_audio, hear_with_openai
-from deskdive.prompt import build_instruction
-from deskdive.settings import Settings
-from deskdive.shell import close_shell, is_elevated
-from deskdive.shell import warm as warm_shell
-from deskdive.tools import (
+from desksurf.audio import MIC_MIME, mic_chunks
+from desksurf.brains import make_brain
+from desksurf.control import SessionControl
+from desksurf.ear import hear_audio, hear_with_openai
+from desksurf.prompt import build_instruction
+from desksurf.settings import Settings
+from desksurf.shell import close_shell, is_elevated
+from desksurf.shell import warm as warm_shell
+from desksurf.tools import (
     TOOL_DECLARATIONS,
     ToolContext,
     dispatch,
@@ -527,7 +527,7 @@ async def run(settings: Settings, *, control: SessionControl | None = None) -> N
             if not everything and has_everything_app(apps):
                 logger.info("Everything app is installed, but es.exe (CLI) was not found; install with: winget install voidtools.Everything.Cli")
             if elevated:
-                logger.warning("PowerShell tool off: DeskDive is running as administrator")
+                logger.warning("PowerShell tool off: DeskSurf is running as administrator")
             elif not powershell:
                 logger.warning("PowerShell tool off: powershell.exe not found")
             elif control is None:

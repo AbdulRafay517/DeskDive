@@ -15,8 +15,8 @@ import numpy as np
 from openai import AsyncOpenAI, OpenAIError
 from websockets.exceptions import ConnectionClosed
 
-from deskdive.audio import speech_events, utterances
-from deskdive.brains import Heard
+from desksurf.audio import speech_events, utterances
+from desksurf.brains import Heard
 
 logger = logging.getLogger(__name__)
 

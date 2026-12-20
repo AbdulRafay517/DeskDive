@@ -14,7 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 
 _TIMEOUT_S = 30.0
 _MAX_OUTPUT = 4000
-# ponytail: keyword check only. The real boundary is that DeskDive never runs elevated (is_elevated at startup),
+# ponytail: keyword check only. The real boundary is that DeskSurf never runs elevated (is_elevated at startup),
 # so nothing it starts has admin rights; this just keeps the model from raising UAC prompts.
 _ELEVATION = re.compile(r"-verb\s+['\"]?runas|\bsudo\b|\brunas(\.exe)?\b", re.IGNORECASE)
 # ponytail: keyword check, same as above. explorer.exe is the taskbar, the desktop and every folder window at once.

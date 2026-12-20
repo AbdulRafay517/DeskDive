@@ -4,7 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using Velopack;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 internal static class Program
 {
@@ -24,7 +24,7 @@ internal static class Program
         WinRT.ComWrappersSupport.InitializeComWrappers();
         AppInstance current = AppInstance.GetCurrent();
         AppActivationArguments arguments = current.GetActivatedEventArgs();
-        AppInstance instance = AppInstance.FindOrRegisterForKey($"DeskDive-{Process.GetCurrentProcess().SessionId}");
+        AppInstance instance = AppInstance.FindOrRegisterForKey($"DeskSurf-{Process.GetCurrentProcess().SessionId}");
         if (!instance.IsCurrent)
         {
             Task.Run(async () => await instance.RedirectActivationToAsync(arguments)).GetAwaiter().GetResult();

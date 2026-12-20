@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 internal sealed record SettingsIssue(string Field, string Message);
 
@@ -10,12 +10,12 @@ internal sealed class SettingsDraft
 {
     internal static readonly string[] TextFields =
     [
-        "DESKDIVE_MODEL", "DESKDIVE_BACKEND", "DESKDIVE_REASONING",
-        "DESKDIVE_TRANSCRIBE_MODEL", "DESKDIVE_RAYCAST_HOTKEY",
+        "DESKSURF_MODEL", "DESKSURF_BACKEND", "DESKSURF_REASONING",
+        "DESKSURF_TRANSCRIBE_MODEL", "DESKSURF_RAYCAST_HOTKEY",
     ];
 
     internal static readonly string[] SecretFields =
-        ["GEMINI_API_KEY", "OPENAI_API_KEY", "DESKDIVE_BROWSER_MCP_URL"];
+        ["GEMINI_API_KEY", "OPENAI_API_KEY", "DESKSURF_BROWSER_MCP_URL"];
 
     internal Dictionary<string, string?> Text { get; }
     internal Dictionary<string, string?> Protected { get; }
@@ -75,7 +75,7 @@ internal sealed class SettingsStore
 
     internal SettingsStore(string? directory = null)
     {
-        directory ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskDive");
+        directory ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskSurf");
         _path = Path.Combine(directory, "settings.json");
     }
 
@@ -91,7 +91,7 @@ internal sealed class SettingsStore
             record.Text.Keys.Except(SettingsDraft.TextFields).Any() ||
             record.Protected.Keys.Except(SettingsDraft.SecretFields).Any())
         {
-            throw new InvalidDataException("DeskDive settings format is unsupported.");
+            throw new InvalidDataException("DeskSurf settings format is unsupported.");
         }
 
         return new(record.Text, record.Protected);

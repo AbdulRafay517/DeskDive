@@ -1,4 +1,4 @@
-# DeskDive development guide
+# DeskSurf development guide
 
 - [Architecture](#architecture)
 - [Repository layout](#repository-layout)
@@ -9,21 +9,21 @@
 
 ## Architecture
 
-DeskDive is three programs in one install.
+DeskSurf is three programs in one install.
 
 ```
-DeskDive.App.exe (C#, WinUI 3)                 python.exe -m deskdive --desktop-worker
+DeskSurf.App.exe (C#, WinUI 3)                 python.exe -m desksurf --desktop-worker
   tray icon, setup guide, settings,  ◄─JSON─►   model session, tools, voice
   encrypted key storage, updates     stdin/out        │
                                                       ▼
-                                              deskdive._native (Rust, PyO3)
+                                              desksurf._native (Rust, PyO3)
                                                 screen capture, input, UI Automation,
                                                 overlay ink, low-level hooks, safety gate
 ```
 
-- **Windows app** (`windows/DeskDive.App`). A WinUI 3 tray app. It owns the user interface, stores settings and keys (keys are encrypted with `ProtectedData` for the current user), and starts the Python worker from its bundled runtime. It talks to the worker over a line-delimited JSON protocol on stdin and stdout. Velopack handles install, update and uninstall.
-- **Python package** (`python/deskdive`). Runs the model session against OpenAI or Gemini (Live or standard), streams microphone audio and screen frames, declares the tools the model can call, and dispatches them.
-- **Native extension** (`src`, crate `deskdive_native`, module `deskdive._native`). Built with PyO3 and Maturin. It captures the screen, injects mouse and keyboard input, queries UI Automation, draws the click-through ink overlay (hidden from capture), and runs low-level hooks. Every injected input passes through the **gate**, a state machine that blocks agent input while the user is active and turns a double <kbd>Esc</kbd> into a cancel.
+- **Windows app** (`windows/DeskSurf.App`). A WinUI 3 tray app. It owns the user interface, stores settings and keys (keys are encrypted with `ProtectedData` for the current user), and starts the Python worker from its bundled runtime. It talks to the worker over a line-delimited JSON protocol on stdin and stdout. Velopack handles install, update and uninstall.
+- **Python package** (`python/desksurf`). Runs the model session against OpenAI or Gemini (Live or standard), streams microphone audio and screen frames, declares the tools the model can call, and dispatches them.
+- **Native extension** (`src`, crate `desksurf_native`, module `desksurf._native`). Built with PyO3 and Maturin. It captures the screen, injects mouse and keyboard input, queries UI Automation, draws the click-through ink overlay (hidden from capture), and runs low-level hooks. Every injected input passes through the **gate**, a state machine that blocks agent input while the user is active and turns a double <kbd>Esc</kbd> into a cancel.
 
 Two rules shape most of the code:
 
@@ -34,11 +34,11 @@ Two rules shape most of the code:
 
 | Path | Contents |
 | --- | --- |
-| `python/deskdive/` | Python package: session, agent, tools, prompt, settings, desktop worker |
+| `python/desksurf/` | Python package: session, agent, tools, prompt, settings, desktop worker |
 | `src/` | Rust native extension |
 | `tests/` | Pytest suite; tests marked `manual` need a real desktop, microphone or API key |
-| `windows/DeskDive.App/` | WinUI 3 tray app |
-| `windows/deployment/` | `Build-DeskDive.ps1`, which builds the Velopack installer, and `make_icon.py`, which regenerates the app icon and the README image |
+| `windows/DeskSurf.App/` | WinUI 3 tray app |
+| `windows/deployment/` | `Build-DeskSurf.ps1`, which builds the Velopack installer, and `make_icon.py`, which regenerates the app icon and the README image |
 | `.github/workflows/` | CI and release pipelines |
 | `docs/` | User and developer documentation |
 
@@ -54,8 +54,8 @@ Develop on Windows 11 x64 with:
 Keep the checkout on a local Windows drive; the native toolchain does not work reliably from network or WSL paths.
 
 ```powershell
-git clone https://github.com/AbdulRafay517/DeskDive.git
-cd DeskDive
+git clone https://github.com/AbdulRafay517/DeskSurf.git
+cd DeskSurf
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install maturin pytest ruff
@@ -64,21 +64,21 @@ maturin develop --release
 
 `maturin develop` builds the native extension and installs the package into the virtual environment in editable mode. Run it again after changing Rust code.
 
-### Run DeskDive from source
+### Run DeskSurf from source
 
 Run a session in the terminal, with settings from environment variables:
 
 ```powershell
 $env:OPENAI_API_KEY = '...'
-python -m deskdive
+python -m desksurf
 ```
 
 Logs go to stderr as JSON lines. Press <kbd>Esc</kbd> twice or <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop.
 
-To work on the tray app, build it and run it next to a Python runtime. The app starts `runtime\python.exe -m deskdive --desktop-worker` from its own folder, so the easiest full test is to [build the installer](#build-the-installer) and run the app from the package folder.
+To work on the tray app, build it and run it next to a Python runtime. The app starts `runtime\python.exe -m desksurf --desktop-worker` from its own folder, so the easiest full test is to [build the installer](#build-the-installer) and run the app from the package folder.
 
 ```powershell
-dotnet build windows\DeskDive.App\DeskDive.App.csproj -c Release -p:Platform=x64
+dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64
 ```
 
 ## Run tests and linters
@@ -89,14 +89,14 @@ python -m pytest -m manual    # needs a desktop, microphone or API key
 ruff check python tests
 cargo test --locked
 cargo clippy --locked
-dotnet build windows\DeskDive.App\DeskDive.App.csproj -c Release -p:Platform=x64 -warnaserror
+dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64 -warnaserror
 ```
 
 CI runs all of these except the manual tests on every pull request.
 
 ## Build the installer
 
-`Build-DeskDive.ps1` publishes the WinUI app self-contained, builds the Rust and Python wheel with Maturin, installs it and its dependencies into an embeddable CPython, checks that the bundle imports, and packs the result with [Velopack](https://velopack.io).
+`Build-DeskSurf.ps1` publishes the WinUI app self-contained, builds the Rust and Python wheel with Maturin, installs it and its dependencies into an embeddable CPython, checks that the bundle imports, and packs the result with [Velopack](https://velopack.io).
 
 You also need:
 
@@ -104,7 +104,7 @@ You also need:
 - The **Windows embeddable package (64-bit)** for the same Python minor version as your build interpreter, from [python.org](https://www.python.org/downloads/windows/). The release pipeline uses 3.12.10.
 
 ```powershell
-.\windows\deployment\Build-DeskDive.ps1 `
+.\windows\deployment\Build-DeskSurf.ps1 `
     -BuildPython (Get-Command python).Source `
     -EmbeddedPythonZip C:\Downloads\python-3.12.10-embed-amd64.zip `
     -OutputDirectory .\Releases `
@@ -117,18 +117,18 @@ The output folder holds:
 
 | File | Purpose |
 | --- | --- |
-| `DeskDive.App-win-Setup.exe` | Installer for users |
-| `DeskDive.App-win-Portable.zip` | Portable copy, no install needed |
-| `DeskDive.App-<version>-full.nupkg` | Update package |
+| `DeskSurf.App-win-Setup.exe` | Installer for users |
+| `DeskSurf.App-win-Portable.zip` | Portable copy, no install needed |
+| `DeskSurf.App-<version>-full.nupkg` | Update package |
 | `releases.win.json` | Update feed the app reads |
 
 If the output folder already holds an earlier release, Velopack also builds a delta update package from it.
 
-The package ID `DeskDive.App` installs the app to `%LOCALAPPDATA%\DeskDive.App`. Settings live in `%LOCALAPPDATA%\DeskDive`, a different folder, so they survive uninstall. Keep it that way.
+The package ID `DeskSurf.App` installs the app to `%LOCALAPPDATA%\DeskSurf.App`. Settings live in `%LOCALAPPDATA%\DeskSurf`, a different folder, so they survive uninstall. Keep it that way.
 
 ## Versioning and releases
 
-DeskDive follows [Semantic Versioning](https://semver.org).
+DeskSurf follows [Semantic Versioning](https://semver.org).
 
 - **Major** for changes that break saved settings or remove features.
 - **Minor** for new features.
@@ -138,7 +138,7 @@ The version lives in three files, which must agree:
 
 - `pyproject.toml` (`version`), the source of truth the build checks
 - `Cargo.toml` (`version`), plus the matching entry in `Cargo.lock`
-- `windows/DeskDive.App/DeskDive.App.csproj` (`<Version>`), used for local builds; release builds take the version from the tag
+- `windows/DeskSurf.App/DeskSurf.App.csproj` (`<Version>`), used for local builds; release builds take the version from the tag
 
 ### Changelog
 

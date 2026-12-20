@@ -7,8 +7,8 @@ import tkinter as tk
 
 import numpy as np
 import pytest
-from deskdive import _native
-from deskdive.coords import frame_to_screen
+from desksurf import _native
+from desksurf.coords import frame_to_screen
 from PIL import Image
 
 
@@ -95,8 +95,8 @@ def test_overlay_excluded_from_capture() -> None:
     time.sleep(0.3)
     b = _native.capture_frame()
     try:
-        assert ctypes.windll.user32.FindWindowW("DeskDiveOverlay", None)
-        assert _window_class_at(cx + radius - 2, cy) != "DeskDiveOverlay"
+        assert ctypes.windll.user32.FindWindowW("DeskSurfOverlay", None)
+        assert _window_class_at(cx + radius - 2, cy) != "DeskSurfOverlay"
     finally:
         _native.overlay_clear()
     scale = a.width / a.screen_width

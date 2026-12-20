@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING
 
 from PIL import Image, ImageChops
 
-from deskdive import apps as apps_mod
-from deskdive import shell
-from deskdive.apps import StartApp, ToolUnavailable, match_app
-from deskdive.browser import Browser
-from deskdive.coords import FrameLike, frame_to_screen, screen_to_frame
+from desksurf import apps as apps_mod
+from desksurf import shell
+from desksurf.apps import StartApp, ToolUnavailable, match_app
+from desksurf.browser import Browser
+from desksurf.coords import FrameLike, frame_to_screen, screen_to_frame
 
 if TYPE_CHECKING:
-    from deskdive.control import SessionControl
+    from desksurf.control import SessionControl
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class ToolContext:
     geometry_revision: int = 0
     # Ends a running wait at once: the model sent another action, or the server cancelled this one.
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
-    powershell: bool = True  # off when DeskDive itself runs elevated
+    powershell: bool = True  # off when DeskSurf itself runs elevated
     raycast_hotkey: str | None = None  # set only when Raycast is installed
     everything: bool = False  # es.exe on PATH
     named_click_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
@@ -495,7 +495,7 @@ def optional_declarations(ctx: ToolContext) -> list[dict]:
 
 async def _run_powershell(args: Args, ctx: ToolContext) -> Result:
     if not ctx.powershell:
-        raise ToolUnavailable("PowerShell is off because DeskDive is running as administrator")
+        raise ToolUnavailable("PowerShell is off because DeskSurf is running as administrator")
     command = str(args["command"])
     if ctx.control is None:
         return await ctx.to_thread(shell.run_powershell, command)

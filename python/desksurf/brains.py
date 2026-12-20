@@ -17,8 +17,8 @@ from google import genai
 from google.genai import errors, types
 from openai import AsyncOpenAI
 
-from deskdive import _native
-from deskdive.settings import DEFAULT_STANDARD_MODEL, Settings
+from desksurf import _native
+from desksurf.settings import DEFAULT_STANDARD_MODEL, Settings
 
 logger = logging.getLogger(__name__)
 

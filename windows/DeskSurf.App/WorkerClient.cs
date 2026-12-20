@@ -3,11 +3,11 @@ using System.Text;
 using System.Text.Json;
 using System.Collections.Concurrent;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 internal sealed record WorkerState(int Generation, string Mode, string Phase, string? Activity, string? Error)
 {
-    internal static readonly WorkerState Offline = new(0, "user", "error", null, "DeskDive worker is unavailable.");
+    internal static readonly WorkerState Offline = new(0, "user", "error", null, "DeskSurf worker is unavailable.");
     internal bool HasUserControl => Mode == "user" && Phase is "stopped" or "error";
     internal string Label => Phase == "starting" ? "Starting" : Phase == "stopping" ? "Returning control…" : Phase == "error" ? (Generation > 0 ? "Agent error" : "Worker error") : Activity switch
     {
@@ -58,9 +58,9 @@ internal sealed class WorkerClient : IAsyncDisposable
         };
         start.ArgumentList.Add("-u");
         start.ArgumentList.Add("-m");
-        start.ArgumentList.Add("deskdive");
+        start.ArgumentList.Add("desksurf");
         start.ArgumentList.Add("--desktop-worker");
-        _process = Process.Start(start) ?? throw new IOException("DeskDive worker failed to start.");
+        _process = Process.Start(start) ?? throw new IOException("DeskSurf worker failed to start.");
         // Drain diagnostics without surfacing data from the worker or its providers.
         _diagnostics = DrainDiagnosticsAsync(_process.StandardError.BaseStream);
         _reader = ReadAsync();
@@ -149,7 +149,7 @@ internal sealed class WorkerClient : IAsyncDisposable
     private async Task<JsonElement> RequestAsync(string command, string? mode = null, IReadOnlyDictionary<string, string?>? settings = null)
     {
         if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _failed) != 0)
-            throw new IOException("DeskDive worker connection closed.");
+            throw new IOException("DeskSurf worker connection closed.");
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
         int id = Interlocked.Increment(ref _sequence);
         TaskCompletionSource<JsonElement> reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -159,7 +159,7 @@ internal sealed class WorkerClient : IAsyncDisposable
             await _hello.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
             string message = JsonSerializer.Serialize(new { version = 1, id, command, mode, settings }, Json);
             if (Encoding.UTF8.GetByteCount(message) + 2 > MaxMessage)
-                throw new InvalidDataException("DeskDive settings exceed the request size limit.");
+                throw new InvalidDataException("DeskSurf settings exceed the request size limit.");
             await _writer.WaitAsync(timeout.Token).ConfigureAwait(false);
             Task write = Task.Run(() => WriteAsync(message, timeout.Token));
             _ = write.ContinueWith(static failed => _ = failed.Exception, TaskContinuationOptions.OnlyOnFaulted);
@@ -169,7 +169,7 @@ internal sealed class WorkerClient : IAsyncDisposable
         catch (OperationCanceledException)
         {
             FailConnection();
-            throw new TimeoutException("DeskDive worker did not respond.");
+            throw new TimeoutException("DeskSurf worker did not respond.");
         }
         catch (IOException)
         {
@@ -203,7 +203,7 @@ internal sealed class WorkerClient : IAsyncDisposable
                 !issue.TryGetProperty("field", out JsonElement name) || name.ValueKind != JsonValueKind.String)
             {
                 FailConnection();
-                throw new InvalidDataException("DeskDive worker returned an invalid reply.");
+                throw new InvalidDataException("DeskSurf worker returned an invalid reply.");
             }
             string field = name.GetString() ?? "";
             if (SettingsDraft.TextFields.Contains(field) || SettingsDraft.SecretFields.Contains(field))
@@ -211,8 +211,8 @@ internal sealed class WorkerClient : IAsyncDisposable
                 // The worker validates values, but UI text never repeats a value read from the channel.
                 string message = field switch
                 {
-                    "DESKDIVE_BACKEND" => "Select a backend compatible with the model.",
-                    "DESKDIVE_REASONING" => "Enter a valid reasoning level.",
+                    "DESKSURF_BACKEND" => "Select a backend compatible with the model.",
+                    "DESKSURF_REASONING" => "Enter a valid reasoning level.",
                     "OPENAI_API_KEY" => "Set an OpenAI API key to use this model.",
                     "GEMINI_API_KEY" => "Set a Gemini API key to use this model.",
                     _ => "Check this setting and try again.",
@@ -235,9 +235,9 @@ internal sealed class WorkerClient : IAsyncDisposable
         if (Interlocked.Exchange(ref _failed, 1) != 0)
             return;
         _ = Task.Run(TryCloseInput);
-        _hello.TrySetException(new IOException("DeskDive worker connection closed."));
+        _hello.TrySetException(new IOException("DeskSurf worker connection closed."));
         foreach (var request in _pending.Values)
-            request.TrySetException(new IOException("DeskDive worker connection closed."));
+            request.TrySetException(new IOException("DeskSurf worker connection closed."));
         _onState(WorkerState.Offline);
     }
 

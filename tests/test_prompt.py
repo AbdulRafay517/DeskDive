@@ -1,4 +1,4 @@
-from deskdive.prompt import build_instruction
+from desksurf.prompt import build_instruction
 
 
 def test_raycast_section_only_when_installed() -> None:

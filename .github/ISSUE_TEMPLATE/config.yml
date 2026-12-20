@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
-    url: https://github.com/AbdulRafay517/DeskDive/security/advisories/new
+    url: https://github.com/AbdulRafay517/DeskSurf/security/advisories/new
     about: Report security issues privately, not as a public issue.

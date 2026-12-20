@@ -2,11 +2,11 @@ using System.Reflection;
 using Velopack;
 using Velopack.Sources;
 
-namespace DeskDive.Windows;
+namespace DeskSurf.Windows;
 
 internal static class Updates
 {
-    private const string Repository = "https://github.com/AbdulRafay517/DeskDive";
+    private const string Repository = "https://github.com/AbdulRafay517/DeskSurf";
 
     internal static string Version { get; } =
         typeof(Updates).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "dev";

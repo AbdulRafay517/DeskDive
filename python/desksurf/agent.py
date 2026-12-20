@@ -1,6 +1,6 @@
 """The standard backend's agent: it keeps working while the user talks.
 
-A model without a live API answers one request at a time, so DeskDive makes the conversation continuous. Listening,
+A model without a live API answers one request at a time, so DeskSurf makes the conversation continuous. Listening,
 screen capture and acting all run at once. Each clause the user finishes joins the very next model request, whether
 the agent is idle or halfway through a task. Speech does not pause the work. The user can add to a task or redirect
 it mid-flight. A correction ("no, ...", "wait, ...") cuts the current step short so it is handled at once. A bare
@@ -12,10 +12,10 @@ import logging
 import re
 import time
 
-from deskdive import _native
-from deskdive.brains import Brain, Call, Heard, Outcome, Reply
-from deskdive.coords import FrameLike, frame_to_screen
-from deskdive.tools import ToolContext, dispatch, only_observes
+from desksurf import _native
+from desksurf.brains import Brain, Call, Heard, Outcome, Reply
+from desksurf.coords import FrameLike, frame_to_screen
+from desksurf.tools import ToolContext, dispatch, only_observes
 
 logger = logging.getLogger(__name__)
 
