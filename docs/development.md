@@ -38,7 +38,7 @@ Two rules shape most of the code:
 | `src/` | Rust native extension |
 | `tests/` | Pytest suite; tests marked `manual` need a real desktop, microphone or API key |
 | `windows/DeskDive.App/` | WinUI 3 tray app |
-| `windows/deployment/` | `Build-DeskDive.ps1`, which builds the Velopack installer |
+| `windows/deployment/` | `Build-DeskDive.ps1`, which builds the Velopack installer, and `make_icon.py`, which regenerates the app icon and the README image |
 | `.github/workflows/` | CI and release pipelines |
 | `docs/` | User and developer documentation |
 
