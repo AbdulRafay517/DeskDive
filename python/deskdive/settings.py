@@ -57,7 +57,7 @@ class Settings:
         gemini_key = read("GEMINI_API_KEY")
         openai_key = read("OPENAI_API_KEY") or None
         model = read("DESKDIVE_MODEL")
-        if not model and openai_key and not gemini_key:
+        if not model:
             model = DEFAULT_OPENAI_MODEL
         openai = is_openai_model(model)
         hydrogen = model.removeprefix("models/") == DEFAULT_STANDARD_MODEL

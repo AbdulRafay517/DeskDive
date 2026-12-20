@@ -28,7 +28,7 @@ def test_desktop_settings_override_environment_and_suppress_url() -> None:
 
 def test_cleared_key_is_not_recovered_from_environment() -> None:
     with pytest.raises(SettingsError) as caught:
-        Settings.from_values({"GEMINI_API_KEY": None}, environ={"GEMINI_API_KEY": "inherited-key"})
+        Settings.from_values({"GEMINI_API_KEY": None, "DESKDIVE_MODEL": "gemini-4-live"}, environ={"GEMINI_API_KEY": "inherited-key"})
 
     assert caught.value.field == "GEMINI_API_KEY"
     assert "inherited-key" not in str(caught.value)
