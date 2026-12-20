@@ -1,6 +1,7 @@
 [package]
 name = "deskdive_native"
 version = "1.0.0"
+license = "MIT"
 edition = "2021"
 
 [lib]
