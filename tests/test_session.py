@@ -60,25 +60,13 @@ def _running(call: types.FunctionCall) -> sess._Tools:
     return sess._Tools(acting=sess._Lane(running=call))
 
 
-def _run_event(event: str, tools: sess._Tools) -> FakeSession:
-    fake = FakeSession()
-    asyncio.run(sess._on_event(event, cast(AsyncSession, fake), tools))
-    return fake
-
-
-def test_took_over_ignored_while_idle() -> None:
-    assert _run_event("user_took_over", sess._Tools()).notes == []
-
-
-def test_took_over_notifies_while_acting() -> None:
-    tools = _running(types.FunctionCall(id="1", name="click"))
-    assert _run_event("user_took_over", tools).notes == [sess._TOOK_OVER_NOTE]
-
-
-def test_took_over_notifies_while_queued() -> None:
-    tools = sess._Tools()
-    tools.acting.queue.put_nowait(types.FunctionCall(id="1", name="click"))
-    assert _run_event("user_took_over", tools).notes == [sess._TOOK_OVER_NOTE]
+def test_took_over_does_not_stop_the_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    events = iter(["user_took_over", None, "cancel"])
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(poll_event=lambda: next(events)))
+    monkeypatch.setattr(sess, "_POLL_PERIOD_S", 0)
+    with pytest.raises(sess._Cancel):
+        asyncio.run(sess._event_loop())
+    assert next(events, "drained") == "drained"
 
 
 def test_cancellation_aborts_running_decision(monkeypatch: pytest.MonkeyPatch) -> None:

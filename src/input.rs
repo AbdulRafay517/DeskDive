@@ -1,6 +1,6 @@
 use std::mem::size_of;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -15,12 +15,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+use crate::gate::BlockReason;
 use crate::hooks::{gate_check, INPUT_ADMISSION};
 use crate::Blocked;
 
 const WHEEL_DELTA: i32 = 120;
 // How long the target app gets to read the clipboard before the user's text is restored.
 const PASTE_SETTLE: Duration = Duration::from_millis(500);
+// ponytail: a user who never goes idle gets user_active after this, so the agent looks again instead of hanging.
+const USER_WAIT: Duration = Duration::from_secs(5);
 
 enum Fail {
     Blocked(&'static str),
@@ -42,6 +45,15 @@ fn to_py(f: Fail) -> PyErr {
 
 fn gate() -> Result<(), Fail> {
     gate_check().map_err(|r| Fail::Blocked(r.as_str()))
+}
+
+// User input pauses the agent between actions instead of stopping it. Within an
+// action admit still fails fast, so a held modifier never mixes with the user's keys.
+fn wait_for_user() {
+    let deadline = Instant::now() + USER_WAIT;
+    while gate_check() == Err(BlockReason::UserActive) && Instant::now() < deadline {
+        sleep(Duration::from_millis(50));
+    }
 }
 
 fn admit<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, Fail> {
@@ -212,6 +224,7 @@ fn click_inner(x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail> {
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         other => return Err(Fail::Os(format!("unknown mouse button '{other}'"))),
     };
+    wait_for_user();
     admit(|| move_to(x, y))?;
     for _ in 0..if double { 2 } else { 1 } {
         admit(|| send(&[mouse_event(down, 0, 0, 0)]))?;
@@ -256,6 +269,7 @@ pub fn click(py: Python<'_>, x: i32, y: i32, button: &str, double: bool) -> PyRe
 #[pyfunction]
 pub fn scroll(py: Python<'_>, x: i32, y: i32, notches: i32) -> PyResult<()> {
     py.detach(|| -> Result<(), Fail> {
+        wait_for_user();
         admit(|| move_to(x, y))?;
         let delta = notches.saturating_mul(WHEEL_DELTA);
         admit(|| send(&[mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta)]))
@@ -265,13 +279,18 @@ pub fn scroll(py: Python<'_>, x: i32, y: i32, notches: i32) -> PyResult<()> {
 
 #[pyfunction]
 pub fn press_keys(py: Python<'_>, combo: &str) -> PyResult<()> {
-    py.detach(|| press_vks(&parse_combo(combo)?))
+    py.detach(|| {
+        let vks = parse_combo(combo)?;
+        wait_for_user();
+        press_vks(&vks)
+    })
         .map_err(to_py)
 }
 
 #[pyfunction]
 pub fn paste_text(py: Python<'_>, text: &str) -> PyResult<()> {
     py.detach(|| {
+        wait_for_user();
         swap_paste_guarded(
             text,
             |cb, text| admit(|| cb.set_text(text).map_err(|e| e.to_string())),
