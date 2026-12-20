@@ -4,3 +4,7 @@ __pycache__/
 .venv/
 .env
 *.pdb
+
+# Superpowers planning notes (local only)
+docs/superpowers/
+.superpowers/
