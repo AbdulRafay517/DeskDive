@@ -3,9 +3,9 @@ import io
 import json
 import subprocess
 import sys
+from typing import ClassVar
 
 import pytest
-
 from deskdive import desktop_worker as worker
 from deskdive.control import Status
 
@@ -32,7 +32,7 @@ def test_invalid_request(data):
 
 
 class FakeController:
-    instances = []
+    instances: ClassVar[list["FakeController"]] = []
 
     def __init__(self, on_status):
         self.status = Status()

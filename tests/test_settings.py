@@ -1,5 +1,4 @@
 import pytest
-
 from deskdive.settings import DEFAULT_OPENAI_MODEL, Settings, SettingsError
 
 

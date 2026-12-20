@@ -3,7 +3,6 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-
 from deskdive import control, session
 from deskdive.settings import Settings
 from deskdive.tools import ToolContext, dispatch

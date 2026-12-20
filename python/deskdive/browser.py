@@ -45,7 +45,8 @@ async def connect(stack: AsyncExitStack, url: str | None) -> Browser | None:
     try:
         client = await stack.enter_async_context(mcp.Client(url))
         tools = (await client.list_tools()).tools
-    except Exception as exc:
+    # The client's task group wraps transport failures (refused, unknown host, not an MCP server) in an ExceptionGroup.
+    except (ExceptionGroup, mcp.MCPError, OSError) as exc:
         logger.warning("browser tools off: cannot reach the Brave MCP bridge", extra={"error_type": type(exc).__name__})
         return None
     logger.info("browser tools on", extra={"tools": [t.name for t in tools]})
