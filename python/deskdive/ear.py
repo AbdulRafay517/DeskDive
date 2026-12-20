@@ -9,6 +9,7 @@ import asyncio
 import base64
 import logging
 from collections.abc import Callable
+from contextlib import aclosing
 
 import numpy as np
 from openai import AsyncOpenAI, OpenAIError
@@ -63,33 +64,34 @@ def transcription_session(model: str, *, language: str | None = "en", prompt: st
 
 
 async def hear_with_openai(api_key: str, model: str, sink: Sink, on_partial: Callable[[str], None]) -> None:
-    client = AsyncOpenAI(api_key=api_key)
-    while True:
-        try:
-            async with client.realtime.connect(extra_query={"intent": "transcription"}) as conn:
-                await conn.session.update(session=transcription_session(model))  # type: ignore[arg-type]
-                logger.info("live transcription on", extra={"model": model})
-                async with asyncio.TaskGroup() as tg:
-                    tg.create_task(_send_speech(conn))
-                    tg.create_task(_receive_transcripts(conn, sink, on_partial))
-        except* (OpenAIError, OSError, ConnectionClosed) as group:
-            logger.warning("live transcription dropped, reconnecting", extra={"reason": repr(group.exceptions[0])})
-        await asyncio.sleep(_RECONNECT_S)
+    async with AsyncOpenAI(api_key=api_key) as client:
+        while True:
+            try:
+                async with client.realtime.connect(extra_query={"intent": "transcription"}) as conn:
+                    await conn.session.update(session=transcription_session(model))  # type: ignore[arg-type]
+                    logger.info("live transcription on", extra={"model": model})
+                    async with asyncio.TaskGroup() as tg:
+                        tg.create_task(_send_speech(conn))
+                        tg.create_task(_receive_transcripts(conn, sink, on_partial))
+            except* (OpenAIError, OSError, ConnectionClosed) as group:
+                logger.warning("live transcription dropped, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
+            await asyncio.sleep(_RECONNECT_S)
 
 
 async def _send_speech(conn) -> None:
     sent = 0
-    async for kind, pcm in speech_events():
-        audio = to_realtime_rate(pcm)
-        if audio:
-            await conn.input_audio_buffer.append(audio=base64.b64encode(audio).decode())
-            sent += len(audio)
-        if kind == "end":
-            if sent >= _MIN_COMMIT_BYTES:
-                await conn.input_audio_buffer.commit()
-            else:
-                await conn.input_audio_buffer.clear()
-            sent = 0
+    async with aclosing(speech_events()) as events:
+        async for kind, pcm in events:
+            audio = to_realtime_rate(pcm)
+            if audio:
+                await conn.input_audio_buffer.append(audio=base64.b64encode(audio).decode())
+                sent += len(audio)
+            if kind == "end":
+                if sent >= _MIN_COMMIT_BYTES:
+                    await conn.input_audio_buffer.commit()
+                else:
+                    await conn.input_audio_buffer.clear()
+                sent = 0
 
 
 async def _receive_transcripts(conn, sink: Sink, on_partial: Callable[[str], None]) -> None:
@@ -110,5 +112,6 @@ async def _receive_transcripts(conn, sink: Sink, on_partial: Callable[[str], Non
 
 
 async def hear_audio(sink: Sink) -> None:
-    async for audio in utterances(lambda: None):
-        sink(Heard(audio=audio))
+    async with aclosing(utterances(lambda: None)) as recordings:
+        async for audio in recordings:
+            sink(Heard(audio=audio))

@@ -3,7 +3,7 @@ import logging
 import os
 import shutil
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from deskdive.apps import (
 )
 from deskdive.audio import MIC_MIME, mic_chunks
 from deskdive.brains import make_brain
+from deskdive.control import SessionControl
 from deskdive.ear import hear_audio, hear_with_openai
 from deskdive.prompt import build_instruction
 from deskdive.settings import Settings
@@ -86,6 +87,7 @@ class _Turn:
     # because new video frames alone never give the model a turn.
     watch_until: float = 0.0
     watch_baseline: bytes | None = None
+    watch_geometry_revision: int = 0
     wakes_left: int = _MAX_WAKES
     active_at: float = 0.0  # last message from the server
 
@@ -163,18 +165,19 @@ def _config(handle: str | None, ctx: ToolContext | None = None) -> types.LiveCon
 
 
 async def _mic_loop(session: AsyncSession) -> None:
-    async for chunk in mic_chunks():
-        await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type=MIC_MIME))
+    async with aclosing(mic_chunks()) as chunks:
+        async for chunk in chunks:
+            await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type=MIC_MIME))
 
 
 async def _frame_loop(session: AsyncSession | None, ctx: ToolContext) -> None:
     while True:
         try:
-            frame = await asyncio.to_thread(_native.capture_frame)
+            frame = await ctx.to_thread(_native.capture_frame)
         except RuntimeError:
             logger.warning("frame capture failed", exc_info=True)
         else:
-            ctx.frame = frame
+            ctx.update_frame(frame)
             if session is not None:
                 await session.send_realtime_input(video=types.Blob(data=frame.jpeg, mime_type="image/jpeg"))
         await asyncio.sleep(_FRAME_PERIOD_S)
@@ -189,6 +192,7 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
     confirming = tools.acting.running is not None and tools.acting.running.name == "request_confirmation"
     heard = content.input_transcription.text if content.input_transcription else None
     if heard:
+        ctx.report("thinking")
         logger.info("user", extra={"text": heard})
         turn.stop_watching()
         turn.wakes_left = _MAX_WAKES
@@ -211,10 +215,12 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
     if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
         turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
         turn.watch_baseline = ctx.frame.jpeg
+        turn.watch_geometry_revision = ctx.geometry_revision
     if content.interrupted:
         logger.info("model interrupted")
         tools.continuation_call = None
     if content.interrupted or content.turn_complete:
+        ctx.report("listening")
         turn.caption = ""
         turn.heard = ""
 
@@ -287,6 +293,10 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
     while True:
         await asyncio.sleep(_WATCH_POLL_S)
         baseline = turn.watch_baseline
+        if turn.watch_geometry_revision != ctx.geometry_revision:
+            turn.stop_watching()
+            turn.watch_baseline = None
+            previous = None
         now = time.monotonic()
         working = tools.busy or now - max(turn.active_at, tools.replied_at) < _QUIET_S
         if (
@@ -328,11 +338,11 @@ async def _screen_after(ctx: ToolContext, *, settle: bool = True) -> list[types.
     if settle:
         await asyncio.sleep(_SETTLE_S)
     try:
-        frame = await asyncio.to_thread(_native.capture_frame)
+        frame = await ctx.to_thread(_native.capture_frame)
     except RuntimeError:
         logger.warning("frame capture after tool failed", exc_info=True)
         return None
-    ctx.frame = frame
+    ctx.update_frame(frame)
     return [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg"))]
 
 
@@ -424,6 +434,7 @@ async def _session(
     interrupted: bool,
 ) -> None:
     async with client.aio.live.connect(model=settings.model, config=_config(resume.handle, ctx)) as session:
+        ctx.report("listening")
         logger.info("connected", extra={"model": settings.model, "resumed": resume.handle is not None})
         # The resume handle is never issued mid-function-call, so abandoned call ids are unknown to the
         # resumed session; a FunctionResponse for them would be rejected. Tell the model in a note instead.
@@ -442,7 +453,14 @@ async def _session(
 
 async def _run_sessions(settings: Settings, ctx: ToolContext) -> None:
     # Live is served only on v1beta/v1alpha; the SDK's default v1 answers every Live connect with HTTP 404.
-    client = genai.Client(api_key=settings.api_key, http_options=types.HttpOptions(api_version="v1beta"))
+    # The public SDK has distinct sync and async client lifetimes.
+    # https://googleapis.github.io/python-genai/#client-context-managers
+    with genai.Client(api_key=settings.api_key, http_options=types.HttpOptions(api_version="v1beta")) as client:
+        async with client.aio:
+            await _live_session_loop(client, settings, ctx)
+
+
+async def _live_session_loop(client: genai.Client, settings: Settings, ctx: ToolContext) -> None:
     resume = _Resume()
     attempts: list[float] = []
     interrupted = False
@@ -454,7 +472,7 @@ async def _run_sessions(settings: Settings, ctx: ToolContext) -> None:
         except* _Cancel:
             cancelled = True
         except* (_Reconnect, errors.APIError, ConnectionClosed, OSError) as group:
-            logger.warning("session ended, reconnecting", extra={"reason": repr(group.exceptions[0])})
+            logger.warning("session ended, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
         interrupted = tools.busy
         _abort_pending()
         if cancelled:
@@ -465,12 +483,14 @@ async def _run_sessions(settings: Settings, ctx: ToolContext) -> None:
             logger.error("giving up: too many reconnects", extra={"attempts": len(attempts)})
             raise SystemExit(1)
         attempts.append(now)
+        ctx.report("reconnecting")
         await asyncio.sleep(len(attempts) - 1)
 
 
 async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
     brain = make_brain(settings, _instruction(ctx, standard=True), _declarations(ctx))
     agent = Agent(brain, ctx)
+    ctx.report("listening")
 
     async def listen() -> None:
         if settings.openai_api_key:
@@ -500,7 +520,7 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
         await brain.close()
 
 
-async def run(settings: Settings) -> None:
+async def run(settings: Settings, *, control: SessionControl | None = None) -> None:
     logger.info("model selected", extra={
         "backend": settings.backend,
         "provider": settings.provider,
@@ -510,9 +530,10 @@ async def run(settings: Settings) -> None:
             "transcription": settings.transcribe_model if settings.openai_api_key else "native",
         } if settings.backend == "standard" else {}),
     })
+    to_thread = asyncio.to_thread if control is None else control.to_thread
     try:
-        await asyncio.to_thread(_native.start)
-        apps = await asyncio.to_thread(load_start_apps)
+        await to_thread(_native.start)
+        apps = await to_thread(load_start_apps)
         async with AsyncExitStack() as stack:
             browser = await browser_mod.connect(stack, settings.browser_mcp_url)
             raycast = find_raycast(apps)
@@ -531,7 +552,7 @@ async def run(settings: Settings) -> None:
                 logger.warning("PowerShell tool off: DeskDive is running as administrator")
             elif not powershell:
                 logger.warning("PowerShell tool off: powershell.exe not found")
-            else:
+            elif control is None:
                 asyncio.create_task(asyncio.to_thread(warm_shell))
             ctx = ToolContext(
                 native=_native,
@@ -541,13 +562,28 @@ async def run(settings: Settings) -> None:
                 powershell=powershell,
                 raycast_hotkey=settings.raycast_hotkey if raycast else None,
                 everything=everything,
+                control=control,
             )
             if settings.backend == "standard":
                 await _run_standard(settings, ctx)
             else:
                 await _run_sessions(settings, ctx)
     finally:
-        # sync on purpose: must run even while the task is being cancelled
-        close_shell()
-        _abort_pending()  # an orphaned await_decision thread would otherwise hold asyncio.run open
-        _native.stop()
+        if control is None:
+            close_shell()
+            _abort_pending()
+            _native.stop()
+        else:
+            control.revoke()
+            try:
+                # An executor call can outlive its cancelled awaiter. Drain it
+                # before restarting the native stack for another generation.
+                await control.drain()
+            finally:
+                try:
+                    try:
+                        await asyncio.to_thread(close_shell)
+                    finally:
+                        _abort_pending()
+                finally:
+                    await asyncio.to_thread(_native.stop)

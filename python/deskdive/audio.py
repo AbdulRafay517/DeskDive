@@ -1,7 +1,8 @@
 import asyncio
 import io
 import wave
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import aclosing, nullcontext
 
 import sounddevice as sd
 
@@ -14,7 +15,7 @@ END_SILENCE_FRAMES = 14  # 280 ms: snappy clause commit so the agent starts acti
 _MAX_SPEECH_BYTES = MIC_RATE * 2 * 60
 
 
-async def mic_chunks() -> AsyncIterator[bytes]:
+async def mic_chunks() -> AsyncGenerator[bytes, None]:
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[bytes] = asyncio.Queue()
 
@@ -26,7 +27,7 @@ async def mic_chunks() -> AsyncIterator[bytes]:
             yield await queue.get()
 
 
-async def speech_events(chunks: AsyncIterator[bytes] | None = None) -> AsyncIterator[tuple[str, bytes]]:
+async def speech_events(chunks: AsyncIterator[bytes] | None = None) -> AsyncGenerator[tuple[str, bytes], None]:
     """("start", audio) when speech begins, ("audio", frame) while it goes on, ("end", b"") at a pause."""
     import webrtcvad
 
@@ -34,27 +35,29 @@ async def speech_events(chunks: AsyncIterator[bytes] | None = None) -> AsyncIter
     previous = b""
     speaking = False
     length = voiced = silence = 0
-    async for chunk in chunks if chunks is not None else mic_chunks():
-        for offset in range(0, len(chunk) - VAD_FRAME_BYTES + 1, VAD_FRAME_BYTES):
-            frame = chunk[offset : offset + VAD_FRAME_BYTES]
-            speech = vad.is_speech(frame, MIC_RATE)
-            if not speaking:
-                voiced = voiced + 1 if speech else 0
-                if voiced == _START_FRAMES:
-                    speaking = True
-                    length = len(previous) + len(frame)
-                    silence = 0
-                    yield "start", previous + frame
-                previous = frame
-                continue
-            length += len(frame)
-            yield "audio", frame
-            silence = 0 if speech else silence + 1
-            if silence >= END_SILENCE_FRAMES or length >= _MAX_SPEECH_BYTES:
-                speaking = False
-                previous = b""
-                voiced = 0
-                yield "end", b""
+    stream = aclosing(mic_chunks()) if chunks is None else nullcontext(chunks)
+    async with stream as source:
+        async for chunk in source:
+            for offset in range(0, len(chunk) - VAD_FRAME_BYTES + 1, VAD_FRAME_BYTES):
+                frame = chunk[offset : offset + VAD_FRAME_BYTES]
+                speech = vad.is_speech(frame, MIC_RATE)
+                if not speaking:
+                    voiced = voiced + 1 if speech else 0
+                    if voiced == _START_FRAMES:
+                        speaking = True
+                        length = len(previous) + len(frame)
+                        silence = 0
+                        yield "start", previous + frame
+                    previous = frame
+                    continue
+                length += len(frame)
+                yield "audio", frame
+                silence = 0 if speech else silence + 1
+                if silence >= END_SILENCE_FRAMES or length >= _MAX_SPEECH_BYTES:
+                    speaking = False
+                    previous = b""
+                    voiced = 0
+                    yield "end", b""
 
 
 def wav(pcm: bytes) -> bytes:
@@ -65,12 +68,13 @@ def wav(pcm: bytes) -> bytes:
     return output.getvalue()
 
 
-async def utterances(on_speech: Callable[[], None]) -> AsyncIterator[bytes]:
+async def utterances(on_speech: Callable[[], None]) -> AsyncGenerator[bytes, None]:
     recording = bytearray()
-    async for kind, pcm in speech_events():
-        if kind == "start":
-            on_speech()
-        recording.extend(pcm)
-        if kind == "end":
-            yield wav(bytes(recording))
-            recording.clear()
+    async with aclosing(speech_events()) as events:
+        async for kind, pcm in events:
+            if kind == "start":
+                on_speech()
+            recording.extend(pcm)
+            if kind == "end":
+                yield wav(bytes(recording))
+                recording.clear()

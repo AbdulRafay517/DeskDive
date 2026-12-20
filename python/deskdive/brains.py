@@ -299,7 +299,10 @@ class GeminiBrain:
         return types.Content(role="model", parts=parts)
 
     async def close(self) -> None:
-        await self.client.aclose()
+        try:
+            await self.client.aio.aclose()
+        finally:
+            self.client.close()
 
 
 def _is_user_message(content: types.Content) -> bool:
