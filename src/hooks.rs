@@ -33,6 +33,9 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         ..Default::default()
     })
 });
+// This lock orders ownership changes against action starts without holding the
+// hook state lock during SendInput. Windows can call a low-level hook during a send.
+pub(crate) static INPUT_ADMISSION: Mutex<()> = Mutex::new(());
 static DECIDED: Condvar = Condvar::new();
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 static THREAD: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
@@ -180,6 +183,9 @@ pub fn poll_event(py: Python<'_>) -> Option<&'static str> {
 
 fn wait_decision(timeout_ms: u64) -> bool {
     let mut s = state();
+    if matches!(s.gate.check(now_ms()), Err(BlockReason::UserControl)) {
+        return false;
+    }
     s.deciding = true;
     s.decision = None;
     let (mut s, _) = DECIDED
@@ -217,6 +223,21 @@ pub fn reset_gate(py: Python<'_>) {
         let mut s = state();
         s.gate.reset();
         s.events.clear();
+    });
+}
+
+#[pyfunction]
+pub fn set_agent_control(py: Python<'_>, enabled: bool) {
+    py.detach(|| {
+        let _admission = INPUT_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = state();
+        s.gate.set_agent_control(enabled);
+        s.events.clear();
+        if !enabled && s.deciding {
+            s.deciding = false;
+            s.decision = Some(false);
+            DECIDED.notify_all();
+        }
     });
 }
 

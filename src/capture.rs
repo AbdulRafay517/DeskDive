@@ -174,11 +174,18 @@ fn run_worker(slot: &Slot) {
     }
 }
 
-type Session = (CaptureControl<Grabber, String>, Arc<Slot>, JoinHandle<()>);
+type Session = (CaptureControl<Grabber, String>, Arc<Slot>, JoinHandle<()>, isize);
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-fn shutdown((control, slot, worker): Session) -> Result<(), String> {
+fn primary_hmonitor() -> isize {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    // SAFETY: plain Win32 call returning the current primary monitor handle.
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize }
+}
+
+fn shutdown((control, slot, worker, _): Session) -> Result<(), String> {
     slot.stop.store(true, Ordering::Release);
     slot.raw_arrived.notify_all();
     let stopped = control.stop().map_err(|e| format!("stop capture: {e}"));
@@ -187,13 +194,14 @@ fn shutdown((control, slot, worker): Session) -> Result<(), String> {
 }
 
 fn ensure_session(guard: &mut Option<Session>) -> Result<Arc<Slot>, String> {
-    if let Some((control, slot, _)) = guard {
-        if !control.is_finished() {
+    let current_monitor = primary_hmonitor();
+    if let Some((control, slot, _, mon)) = guard {
+        if !control.is_finished() && *mon == current_monitor {
             return Ok(slot.clone());
         }
     }
     if let Some(dead) = guard.take() {
-        // The capture thread already ended (and its error with it); this only reaps the worker.
+        // The capture thread ended or the primary monitor changed; stop and reap before restarting.
         let _ = shutdown(dead);
     }
     let slot = Arc::new(Slot::default());
@@ -214,7 +222,7 @@ fn ensure_session(guard: &mut Option<Session>) -> Result<Arc<Slot>, String> {
         let slot = slot.clone();
         move || run_worker(&slot)
     });
-    *guard = Some((control, slot.clone(), worker));
+    *guard = Some((control, slot.clone(), worker, current_monitor));
     Ok(slot)
 }
 

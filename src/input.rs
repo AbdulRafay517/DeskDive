@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::hooks::gate_check;
+use crate::hooks::{gate_check, INPUT_ADMISSION};
 use crate::Blocked;
 
 const WHEEL_DELTA: i32 = 120;
@@ -42,6 +42,12 @@ fn to_py(f: Fail) -> PyErr {
 
 fn gate() -> Result<(), Fail> {
     gate_check().map_err(|r| Fail::Blocked(r.as_str()))
+}
+
+fn admit<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, Fail> {
+    let _admission = INPUT_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    gate()?;
+    Ok(action()?)
 }
 
 pub fn parse_combo(combo: &str) -> Result<Vec<u16>, String> {
@@ -162,7 +168,7 @@ fn release_keys(pressed: &[u16]) {
 fn press_vks(vks: &[u16]) -> Result<(), Fail> {
     let mut pressed = Vec::with_capacity(vks.len());
     for &vk in vks {
-        let step = gate().and_then(|()| Ok(send(&[key_event(vk, false)])?));
+        let step = admit(|| send(&[key_event(vk, false)]));
         if let Err(e) = step {
             release_keys(&pressed);
             return Err(e);
@@ -206,22 +212,29 @@ fn click_inner(x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail> {
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         other => return Err(Fail::Os(format!("unknown mouse button '{other}'"))),
     };
-    gate()?;
-    move_to(x, y)?;
+    admit(|| move_to(x, y))?;
     for _ in 0..if double { 2 } else { 1 } {
-        gate()?;
-        send(&[mouse_event(down, 0, 0, 0)])?;
+        admit(|| send(&[mouse_event(down, 0, 0, 0)]))?;
         // The up always follows its down; a button is never left held.
         send(&[mouse_event(up, 0, 0, 0)])?;
     }
     Ok(())
 }
 
-pub fn swap_paste(text: &str, paste: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+#[cfg(test)]
+fn swap_paste(text: &str, paste: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    swap_paste_guarded(text, |cb, text| cb.set_text(text).map_err(|e| e.to_string()), paste)
+}
+
+fn swap_paste_guarded<E: From<String>>(
+    text: &str,
+    write: impl FnOnce(&mut arboard::Clipboard, &str) -> Result<(), E>,
+    paste: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     // ponytail: only text is preserved; an image or file list on the clipboard is cleared.
     let old = cb.get_text().ok();
-    cb.set_text(text).map_err(|e| e.to_string())?;
+    write(&mut cb, text)?;
     let pasted = paste();
     // ponytail: fixed settle time; a target slower than 500 ms may paste the old clipboard.
     // Upgrade path: poll for the paste before restoring.
@@ -231,7 +244,7 @@ pub fn swap_paste(text: &str, paste: impl FnOnce() -> Result<(), String>) -> Res
         None => cb.clear(),
     };
     pasted?;
-    restored.map_err(|e| e.to_string())
+    Ok(restored.map_err(|e| e.to_string())?)
 }
 
 #[pyfunction]
@@ -243,10 +256,9 @@ pub fn click(py: Python<'_>, x: i32, y: i32, button: &str, double: bool) -> PyRe
 #[pyfunction]
 pub fn scroll(py: Python<'_>, x: i32, y: i32, notches: i32) -> PyResult<()> {
     py.detach(|| -> Result<(), Fail> {
-        gate()?;
-        move_to(x, y)?;
+        admit(|| move_to(x, y))?;
         let delta = notches.saturating_mul(WHEEL_DELTA);
-        Ok(send(&[mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta)])?)
+        admit(|| send(&[mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta)]))
     })
     .map_err(to_py)
 }
@@ -259,22 +271,12 @@ pub fn press_keys(py: Python<'_>, combo: &str) -> PyResult<()> {
 
 #[pyfunction]
 pub fn paste_text(py: Python<'_>, text: &str) -> PyResult<()> {
-    py.detach(|| -> Result<(), Fail> {
-        gate()?;
-        let mut blocked = None;
-        let pasted = swap_paste(text, || {
-            press_vks(&[0x11, 0x56]).map_err(|f| match f {
-                Fail::Blocked(r) => {
-                    blocked = Some(r);
-                    format!("blocked: {r}")
-                }
-                Fail::Os(m) => m,
-            })
-        });
-        match blocked {
-            Some(r) => Err(Fail::Blocked(r)),
-            None => Ok(pasted?),
-        }
+    py.detach(|| {
+        swap_paste_guarded(
+            text,
+            |cb, text| admit(|| cb.set_text(text).map_err(|e| e.to_string())),
+            || press_vks(&[0x11, 0x56]),
+        )
     })
     .map_err(to_py)
 }

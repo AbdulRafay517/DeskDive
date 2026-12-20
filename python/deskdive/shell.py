@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 
 _TIMEOUT_S = 30.0
 _MAX_OUTPUT = 4000
@@ -115,13 +117,14 @@ class _PowerShellWorker:
     def alive(self) -> bool:
         return self.proc.poll() is None
 
-    def run(self, command: str, timeout: float) -> dict[str, object]:
+    def run(self, command: str, timeout: float, admit: Callable[[], AbstractContextManager] = nullcontext) -> dict[str, object]:
         assert self.proc.stdin is not None
         token = uuid.uuid4().hex
         prefix = f"{token} ".encode("ascii")
         b64_cmd = base64.b64encode(command.encode("utf-8")).decode("ascii")
-        self.proc.stdin.write(f"{token} {b64_cmd}\n".encode("ascii"))
-        self.proc.stdin.flush()
+        with admit():
+            self.proc.stdin.write(f"{token} {b64_cmd}\n".encode("ascii"))
+            self.proc.stdin.flush()
 
         end = time.monotonic() + timeout
         while True:
@@ -161,6 +164,17 @@ _LOCK = threading.Lock()
 _WORKER: _PowerShellWorker | None = None
 
 
+def stop_current() -> None:
+    # The active call holds _LOCK while awaiting stdout. Kill the child without
+    # taking that lock so the call can unwind. Admission prevents a new command.
+    worker = _WORKER
+    if worker is not None:
+        try:
+            worker.proc.kill()
+        except OSError:
+            pass
+
+
 def close_shell() -> None:
     global _WORKER
     with _LOCK:
@@ -172,12 +186,13 @@ def close_shell() -> None:
 atexit.register(close_shell)
 
 
-def _get_worker() -> _PowerShellWorker:
+def _get_worker(admit: Callable[[], AbstractContextManager] = nullcontext) -> _PowerShellWorker:
     global _WORKER
     if _WORKER is None or not _WORKER.alive():
         if _WORKER is not None:
             _WORKER.close()
-        _WORKER = _PowerShellWorker()
+        with admit():
+            _WORKER = _PowerShellWorker()
     return _WORKER
 
 
@@ -187,16 +202,16 @@ def warm() -> None:
         _get_worker()
 
 
-def run_powershell(command: str) -> dict[str, object]:
+def run_powershell(command: str, *, admit: Callable[[], AbstractContextManager] | None = None) -> dict[str, object]:
     if _ELEVATION.search(command):
         return {"error": "refused", "detail": "commands that ask for admin rights are not allowed"}
     if _KILLS_SHELL.search(command):
         detail = "stopping explorer.exe takes down the taskbar, the desktop and every folder window; close the one window instead"
         return {"error": "refused", "detail": detail}
     with _LOCK:
-        worker = _get_worker()
+        worker = _get_worker() if admit is None else _get_worker(admit)
         try:
-            return worker.run(command, _TIMEOUT_S)
+            return worker.run(command, _TIMEOUT_S) if admit is None else worker.run(command, _TIMEOUT_S, admit)
         except subprocess.TimeoutExpired:
             # ponytail: kills powershell itself; a program it started can outlive it.
             worker.close()
@@ -206,9 +221,9 @@ def run_powershell(command: str) -> dict[str, object]:
             worker.close()
             _reset_worker(worker)
             # Retry once with a fresh worker if the previous one died (e.g. a prior command called `exit`).
-            fresh = _get_worker()
+            fresh = _get_worker() if admit is None else _get_worker(admit)
             try:
-                return fresh.run(command, _TIMEOUT_S)
+                return fresh.run(command, _TIMEOUT_S) if admit is None else fresh.run(command, _TIMEOUT_S, admit)
             except subprocess.TimeoutExpired:
                 fresh.close()
                 _reset_worker(fresh)
