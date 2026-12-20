@@ -4,6 +4,7 @@ mod capture;
 mod gate;
 mod hooks;
 mod input;
+mod ink;
 mod overlay;
 mod uia;
 
@@ -70,7 +71,7 @@ mod _native {
     #[pymodule_export]
     use super::input::{click, paste_text, press_keys, scroll};
     #[pymodule_export]
-    use super::overlay::{overlay_circle, overlay_clear, overlay_status, overlay_text};
+    use super::overlay::{overlay_clear, overlay_clear_marks, overlay_mark, overlay_status, overlay_text};
     #[pymodule_export]
     use super::uia::find_elements;
     #[pymodule_export]
