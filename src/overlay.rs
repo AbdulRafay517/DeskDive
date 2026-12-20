@@ -8,28 +8,33 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, FW_SEMIBOLD, HDC,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    GetMonitorInfoW, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
+    AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_WORDBREAK, FW_SEMIBOLD, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer,
-    SetWindowDisplayAffinity, ShowWindow, UnregisterClassW, UpdateLayeredWindow, MSG, PM_NOREMOVE,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_APP,
-    WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow,
+    HWND_TOPMOST, MSG, PM_NOREMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_QUIT, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CLASS: PCWSTR = w!("DeskDiveOverlay");
 const WM_REDRAW: u32 = WM_APP + 1;
+const WM_DISPLAY_REFRESH: u32 = WM_APP + 2;
+const DEFAULT_DPI: u32 = 96;
 const TIMER_ID: usize = 1;
 const FRAME_MS: u32 = 16; // ~60 fps while animating
 
-// Typography and pill layout.
+// Typography and pill layout (base 96 DPI pixels; scaled via DpiMetrics).
 const FONT_PX: i32 = 26;
 const PAD_X: i32 = 22;
 const PAD_Y: i32 = 13;
@@ -38,13 +43,108 @@ const MAX_CORNER_R: f32 = 28.0;
 const SHADOW_PAD: i32 = 16;
 const SHADOW_OFFSET_Y: f32 = 5.0;
 
-// Dynamic positioning margins and avoidance.
+// Dynamic positioning margins and avoidance (base 96 DPI pixels).
 const EDGE_MARGIN: i32 = 36;
 const TOP_MARGIN: i32 = 42;
 const BOTTOM_MARGIN: i32 = 80;
 const POINT_GAP: i32 = 36;
 const AVOID_PAD: i32 = 44;
 const FOCUS_TTL: Duration = Duration::from_secs(6);
+
+// Screen-edge status border (base 96 DPI pixels).
+const BORDER_THICKNESS: i32 = 4;
+const BORDER_GLOW: i32 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DpiMetrics {
+    dpi: u32,
+    scale: f32,
+    font_px: i32,
+    pad_x: i32,
+    pad_y: i32,
+    dot_slot: i32,
+    max_corner_r: f32,
+    shadow_pad: i32,
+    shadow_offset_y: f32,
+    edge_margin: i32,
+    top_margin: i32,
+    bottom_margin: i32,
+    point_gap: i32,
+    avoid_pad: i32,
+    ring_width: f32,
+    border_thickness: i32,
+    border_glow: i32,
+}
+
+impl DpiMetrics {
+    fn for_dpi(dpi: u32) -> Self {
+        let dpi = if dpi == 0 {
+            DEFAULT_DPI
+        } else {
+            dpi.clamp(72, 480)
+        };
+        let scale = dpi as f32 / DEFAULT_DPI as f32;
+        let px = |base: i32| ((base as f32) * scale).round().max(1.0) as i32;
+        Self {
+            dpi,
+            scale,
+            font_px: px(FONT_PX),
+            pad_x: px(PAD_X),
+            pad_y: px(PAD_Y),
+            dot_slot: px(DOT_SLOT),
+            max_corner_r: MAX_CORNER_R * scale,
+            shadow_pad: px(SHADOW_PAD),
+            shadow_offset_y: SHADOW_OFFSET_Y * scale,
+            edge_margin: px(EDGE_MARGIN),
+            top_margin: px(TOP_MARGIN),
+            bottom_margin: px(BOTTOM_MARGIN),
+            point_gap: px(POINT_GAP),
+            avoid_pad: px(AVOID_PAD),
+            ring_width: RING * scale,
+            border_thickness: px(BORDER_THICKNESS).max(2),
+            border_glow: px(BORDER_GLOW).max(4),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusKind {
+    Starting,  // starting / reconnecting -> blue
+    Listening, // listening -> teal
+    Working,   // thinking / acting -> purple
+    Attention, // confirmation / handoff -> amber
+    Error,     // fault -> red
+}
+
+impl StatusKind {
+    fn parse(status: Option<&str>) -> Option<Self> {
+        match status
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("" | "none" | "idle" | "user" | "stopped") => None,
+            Some("starting" | "reconnecting" | "connecting") => Some(Self::Starting),
+            Some("listening") => Some(Self::Listening),
+            Some("thinking" | "acting" | "working") => Some(Self::Working),
+            Some("confirmation" | "confirm" | "handoff" | "stopping" | "takeover") => {
+                Some(Self::Attention)
+            }
+            Some("error" | "fault") => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    fn rgb(self) -> (f32, f32, f32) {
+        match self {
+            Self::Starting => (56.0, 189.0, 248.0),  // blue
+            Self::Listening => (45.0, 212.0, 191.0), // teal
+            Self::Working => (168.0, 85.0, 247.0),   // purple
+            Self::Attention => (245.0, 158.0, 11.0), // amber
+            Self::Error => (239.0, 68.0, 68.0),      // red
+        }
+    }
+}
 
 // Animation timings.
 const ENTER_S: f32 = 0.24;
@@ -207,6 +307,7 @@ struct OverlayState {
     circles: Vec<CircleItem>,
     caption: Option<CaptionItem>,
     last_focus: Option<(i32, i32, Instant)>,
+    status_border: Option<StatusKind>,
 }
 
 impl OverlayState {
@@ -215,6 +316,7 @@ impl OverlayState {
             circles: Vec::new(),
             caption: None,
             last_focus: None,
+            status_border: None,
         }
     }
 }
@@ -293,11 +395,12 @@ struct BoxRect {
 }
 
 impl BoxRect {
-    fn from_center(cx: i32, cy: i32, w: i32, h: i32, sw: i32, sh: i32) -> Self {
-        let max_l = (sw - EDGE_MARGIN - w).max(EDGE_MARGIN);
-        let max_t = (sh - EDGE_MARGIN - h).max(EDGE_MARGIN);
-        let left = (cx - w / 2).clamp(EDGE_MARGIN.min(max_l), max_l);
-        let top = (cy - h / 2).clamp(EDGE_MARGIN.min(max_t), max_t);
+    fn from_center(cx: i32, cy: i32, w: i32, h: i32, sw: i32, sh: i32, m: &DpiMetrics) -> Self {
+        let margin = m.edge_margin;
+        let max_l = (sw - margin - w).max(margin);
+        let max_t = (sh - margin - h).max(margin);
+        let left = (cx - w / 2).clamp(margin.min(max_l), max_l);
+        let top = (cy - h / 2).clamp(margin.min(max_t), max_t);
         Self {
             left,
             top,
@@ -333,41 +436,51 @@ enum Zone {
     BottomRight,
 }
 
-fn zone_rect(zone: Zone, w: i32, h: i32, sw: i32, sh: i32) -> BoxRect {
+fn zone_rect(zone: Zone, w: i32, h: i32, sw: i32, sh: i32, m: &DpiMetrics) -> BoxRect {
     let cx = match zone {
-        Zone::TopLeft | Zone::BottomLeft => EDGE_MARGIN + w / 2,
-        Zone::TopRight | Zone::BottomRight => sw - EDGE_MARGIN - w / 2,
+        Zone::TopLeft | Zone::BottomLeft => m.edge_margin + w / 2,
+        Zone::TopRight | Zone::BottomRight => sw - m.edge_margin - w / 2,
         _ => sw / 2,
     };
     let cy = match zone {
-        Zone::Top | Zone::TopLeft | Zone::TopRight => TOP_MARGIN + h / 2,
-        Zone::UpperCenter => (sh * 22 / 100).max(TOP_MARGIN + h / 2),
+        Zone::Top | Zone::TopLeft | Zone::TopRight => m.top_margin + h / 2,
+        Zone::UpperCenter => (sh * 22 / 100).max(m.top_margin + h / 2),
         Zone::Center => sh / 2,
-        Zone::Bottom | Zone::BottomLeft | Zone::BottomRight => sh - BOTTOM_MARGIN - h / 2,
+        Zone::Bottom | Zone::BottomLeft | Zone::BottomRight => sh - m.bottom_margin - h / 2,
     };
-    BoxRect::from_center(cx, cy, w, h, sw, sh)
+    BoxRect::from_center(cx, cy, w, h, sw, sh, m)
 }
 
-fn point_rect(px: i32, py: i32, w: i32, h: i32, sw: i32, sh: i32, cursor: Option<(i32, i32)>) -> BoxRect {
-    let above_cy = py - POINT_GAP - h / 2;
-    let below_cy = py + POINT_GAP + h / 2;
-    let fits_above = py - POINT_GAP - h >= TOP_MARGIN;
-    let fits_below = py + POINT_GAP + h <= sh - EDGE_MARGIN;
+fn point_rect(
+    px: i32,
+    py: i32,
+    w: i32,
+    h: i32,
+    sw: i32,
+    sh: i32,
+    cursor: Option<(i32, i32)>,
+    m: &DpiMetrics,
+) -> BoxRect {
+    let above_cy = py - m.point_gap - h / 2;
+    let below_cy = py + m.point_gap + h / 2;
+    let fits_above = py - m.point_gap - h >= m.top_margin;
+    let fits_below = py + m.point_gap + h <= sh - m.edge_margin;
     let primary = if fits_above {
-        BoxRect::from_center(px, above_cy, w, h, sw, sh)
+        BoxRect::from_center(px, above_cy, w, h, sw, sh, m)
     } else if fits_below {
-        BoxRect::from_center(px, below_cy, w, h, sw, sh)
+        BoxRect::from_center(px, below_cy, w, h, sw, sh, m)
     } else {
-        BoxRect::from_center(px, above_cy, w, h, sw, sh)
+        BoxRect::from_center(px, above_cy, w, h, sw, sh, m)
     };
+    let cursor_pad = (16.0 * m.scale).round() as i32;
     if let Some(c) = cursor {
-        if primary.contains_padded(c, 16) {
+        if primary.contains_padded(c, cursor_pad) {
             let alt = if fits_above && fits_below {
-                BoxRect::from_center(px, below_cy, w, h, sw, sh)
+                BoxRect::from_center(px, below_cy, w, h, sw, sh, m)
             } else {
-                BoxRect::from_center(px, above_cy, w, h, sw, sh)
+                BoxRect::from_center(px, above_cy, w, h, sw, sh, m)
             };
-            if !alt.contains_padded(c, 16) {
+            if !alt.contains_padded(c, cursor_pad) {
                 return alt;
             }
         }
@@ -384,20 +497,21 @@ fn compute_target_rect(
     kind: CaptionKind,
     cursor: Option<(i32, i32)>,
     avoid_point: Option<(i32, i32)>,
+    m: &DpiMetrics,
 ) -> BoxRect {
     match anchor {
-        Anchor::Point(px, py) => point_rect(px, py, w, h, sw, sh, cursor),
+        Anchor::Point(px, py) => point_rect(px, py, w, h, sw, sh, cursor, m),
         Anchor::NearCursor => match cursor {
-            Some((cx, cy)) => point_rect(cx, cy, w, h, sw, sh, None),
-            None => zone_rect(Zone::Top, w, h, sw, sh),
+            Some((cx, cy)) => point_rect(cx, cy, w, h, sw, sh, None, m),
+            None => zone_rect(Zone::Top, w, h, sw, sh, m),
         },
-        Anchor::Top => zone_rect(Zone::Top, w, h, sw, sh),
-        Anchor::Bottom => zone_rect(Zone::Bottom, w, h, sw, sh),
-        Anchor::Center => zone_rect(Zone::Center, w, h, sw, sh),
-        Anchor::TopLeft => zone_rect(Zone::TopLeft, w, h, sw, sh),
-        Anchor::TopRight => zone_rect(Zone::TopRight, w, h, sw, sh),
-        Anchor::BottomLeft => zone_rect(Zone::BottomLeft, w, h, sw, sh),
-        Anchor::BottomRight => zone_rect(Zone::BottomRight, w, h, sw, sh),
+        Anchor::Top => zone_rect(Zone::Top, w, h, sw, sh, m),
+        Anchor::Bottom => zone_rect(Zone::Bottom, w, h, sw, sh, m),
+        Anchor::Center => zone_rect(Zone::Center, w, h, sw, sh, m),
+        Anchor::TopLeft => zone_rect(Zone::TopLeft, w, h, sw, sh, m),
+        Anchor::TopRight => zone_rect(Zone::TopRight, w, h, sw, sh, m),
+        Anchor::BottomLeft => zone_rect(Zone::BottomLeft, w, h, sw, sh, m),
+        Anchor::BottomRight => zone_rect(Zone::BottomRight, w, h, sw, sh, m),
         Anchor::Auto => {
             let candidates: &[Zone] = match kind {
                 CaptionKind::Status => &[Zone::Top, Zone::TopRight, Zone::TopLeft, Zone::Bottom],
@@ -413,9 +527,9 @@ fn compute_target_rect(
                 ],
             };
             for &z in candidates {
-                let r = zone_rect(z, w, h, sw, sh);
-                let hits_cursor = cursor.is_some_and(|pt| r.contains_padded(pt, AVOID_PAD));
-                let hits_focus = avoid_point.is_some_and(|pt| r.contains_padded(pt, AVOID_PAD));
+                let r = zone_rect(z, w, h, sw, sh, m);
+                let hits_cursor = cursor.is_some_and(|pt| r.contains_padded(pt, m.avoid_pad));
+                let hits_focus = avoid_point.is_some_and(|pt| r.contains_padded(pt, m.avoid_pad));
                 if !hits_cursor && !hits_focus {
                     return r;
                 }
@@ -423,18 +537,69 @@ fn compute_target_rect(
             // Fallback: avoid cursor at minimum, else first preferred zone.
             if let Some(pt) = cursor {
                 for &z in candidates {
-                    let r = zone_rect(z, w, h, sw, sh);
-                    if !r.contains_padded(pt, AVOID_PAD / 2) {
+                    let r = zone_rect(z, w, h, sw, sh, m);
+                    if !r.contains_padded(pt, m.avoid_pad / 2) {
                         return r;
                     }
                 }
             }
-            zone_rect(candidates[0], w, h, sw, sh)
+            zone_rect(candidates[0], w, h, sw, sh, m)
         }
     }
 }
 
-fn draw_ring(cv: &mut Canvas, c: &CircleItem, now: Instant) {
+fn edge_alpha(dist: i32, thickness: i32, glow: i32) -> f32 {
+    if dist < thickness {
+        0.88
+    } else if glow > 0 && dist < thickness + glow {
+        let t = (dist - thickness + 1) as f32 / (glow + 1) as f32;
+        0.30 * (1.0 - t).powi(2)
+    } else {
+        0.0
+    }
+}
+
+// Draws a DPI-scaled status border inside the monitor bounds over a transparent interior.
+fn draw_status_border(cv: &mut Canvas, kind: StatusKind, m: &DpiMetrics) {
+    if cv.w <= 0 || cv.h <= 0 {
+        return;
+    }
+    let (r, g, b) = kind.rgb();
+    let half_min = (cv.w / 2).min(cv.h / 2);
+    let thickness = m.border_thickness.min(half_min).max(1);
+    let glow = m.border_glow.min(half_min.saturating_sub(thickness)).max(0);
+    let band = (thickness + glow).min(cv.w).min(cv.h);
+    let mut paint = |x: i32, y: i32| {
+        let dist = x.min(cv.w - 1 - x).min(y).min(cv.h - 1 - y);
+        let a = edge_alpha(dist, thickness, glow);
+        if a > 0.002 {
+            let idx = (y * cv.w + x) as usize;
+            cv.px[idx] = blend_over(cv.px[idx], r, g, b, a);
+        }
+    };
+    let bottom_start = (cv.h - band).max(band);
+    for y in 0..band {
+        for x in 0..cv.w {
+            paint(x, y);
+        }
+    }
+    for y in bottom_start..cv.h {
+        for x in 0..cv.w {
+            paint(x, y);
+        }
+    }
+    let right_start = (cv.w - band).max(band);
+    for y in band..bottom_start {
+        for x in 0..band {
+            paint(x, y);
+        }
+        for x in right_start..cv.w {
+            paint(x, y);
+        }
+    }
+}
+
+fn draw_ring(cv: &mut Canvas, c: &CircleItem, now: Instant, origin: (i32, i32), m: &DpiMetrics) {
     let age = now.saturating_duration_since(c.born).as_secs_f32();
     let rem = c.until.saturating_duration_since(now).as_secs_f32();
     let fade_in = ease_out_cubic(age / 0.16);
@@ -444,6 +609,9 @@ fn draw_ring(cv: &mut Canvas, c: &CircleItem, now: Instant) {
         return;
     }
 
+    let cx = c.x - origin.0;
+    let cy = c.y - origin.1;
+
     // Subtle Skydive pulse on the main ring plus an expanding faint halo.
     let pulse = 1.0 + 0.04 * (age * 6.0).sin();
     let rf = c.r as f32 * pulse;
@@ -452,18 +620,20 @@ fn draw_ring(cv: &mut Canvas, c: &CircleItem, now: Instant) {
     let halo_a = (1.0 - halo_phase) * 0.35 * alpha;
 
     let bound = (halo_r.ceil() as i32) + 2;
-    let x0 = c.x.saturating_sub(bound).max(0);
-    let x1 = c.x.saturating_add(bound).min(cv.w - 1);
-    let y0 = c.y.saturating_sub(bound).max(0);
-    let y1 = c.y.saturating_add(bound).min(cv.h - 1);
+    let x0 = cx.saturating_sub(bound).max(0);
+    let x1 = cx.saturating_add(bound).min(cv.w - 1);
+    let y0 = cy.saturating_sub(bound).max(0);
+    let y1 = cy.saturating_add(bound).min(cv.h - 1);
 
+    let ring = m.ring_width;
+    let halo_w = 2.0 * m.scale;
     for y in y0..=y1 {
-        let dy = (y - c.y) as f32;
+        let dy = (y - cy) as f32;
         for x in x0..=x1 {
-            let dx = (x - c.x) as f32;
+            let dx = (x - cx) as f32;
             let d = (dx * dx + dy * dy).sqrt();
-            let ring_cov = (0.5 + (d - (rf - RING)).min(rf - d)).clamp(0.0, 1.0) * alpha;
-            let halo_cov = (0.5 + (d - (halo_r - 2.0)).min(halo_r - d)).clamp(0.0, 1.0) * halo_a;
+            let ring_cov = (0.5 + (d - (rf - ring)).min(rf - d)).clamp(0.0, 1.0) * alpha;
+            let halo_cov = (0.5 + (d - (halo_r - halo_w)).min(halo_r - d)).clamp(0.0, 1.0) * halo_a;
             let a = ring_cov.max(halo_cov);
             if a > 0.002 {
                 let idx = (y * cv.w + x) as usize;
@@ -492,11 +662,13 @@ fn draw_caption(
     now: Instant,
     cursor: Option<(i32, i32)>,
     avoid_point: Option<(i32, i32)>,
+    origin: (i32, i32),
+    m: &DpiMetrics,
 ) -> bool {
     let mut buf = cap.text.clone();
-    let dot_w = if cap.kind.has_dot() { DOT_SLOT } else { 0 };
-    let max_text_w = (cv.w * 3 / 5 - 2 * PAD_X - dot_w).max(200);
-    let mut m = RECT {
+    let dot_w = if cap.kind.has_dot() { m.dot_slot } else { 0 };
+    let max_text_w = (cv.w * 3 / 5 - 2 * m.pad_x - dot_w).max((200.0 * m.scale).round() as i32);
+    let mut rc_measure = RECT {
         left: 0,
         top: 0,
         right: max_text_w,
@@ -504,22 +676,27 @@ fn draw_caption(
     };
     let fmt = (if cap.kind.has_dot() { DT_LEFT } else { DT_CENTER }) | DT_WORDBREAK | DT_NOPREFIX;
     // SAFETY: dc is our memory DC with the DIB and font selected.
-    unsafe { DrawTextW(dc, &mut buf, &mut m, fmt | DT_CALCRECT) };
-    let tw = m.right.min(max_text_w).max(1);
-    let th = m.bottom.min(cv.h / 2).max(1);
+    unsafe { DrawTextW(dc, &mut buf, &mut rc_measure, fmt | DT_CALCRECT) };
+    let tw = rc_measure.right.min(max_text_w).max(1);
+    let th = rc_measure.bottom.min(cv.h / 2).max(1);
 
-    let target_w = (tw + 2 * PAD_X + dot_w).min(cv.w - 2 * EDGE_MARGIN);
-    let target_h = (th + 2 * PAD_Y).min(cv.h / 2);
+    let target_w = (tw + 2 * m.pad_x + dot_w).min(cv.w - 2 * m.edge_margin);
+    let target_h = (th + 2 * m.pad_y).min(cv.h / 2);
 
+    let local_anchor = match cap.anchor {
+        Anchor::Point(px, py) => Anchor::Point(px - origin.0, py - origin.1),
+        other => other,
+    };
     let target_rect = compute_target_rect(
         cv.w,
         cv.h,
         target_w,
         target_h,
-        cap.anchor,
+        local_anchor,
         cap.kind,
         cursor,
         avoid_point,
+        m,
     );
     let (target_cx, target_cy) = target_rect.center();
 
@@ -575,8 +752,8 @@ fn draw_caption(
     // into a full capsule pill on entrance, and contracts cleanly on exit.
     let top_half = cur_cy < (cv.h as f32 * 0.45);
     let dir = if top_half { -1.0 } else { 1.0 };
-    let slide_in = (1.0 - enter_p) * 10.0 * dir;
-    let slide_out = (1.0 - exit_p) * -6.0 * dir;
+    let slide_in = (1.0 - enter_p) * 10.0 * m.scale * dir;
+    let slide_out = (1.0 - exit_p) * -6.0 * m.scale * dir;
     let anim_cy = cur_cy + slide_in + slide_out;
 
     let bloom = (enter_p * exit_p).clamp(0.0, 1.0);
@@ -585,7 +762,7 @@ fn draw_caption(
     let box_w = (box_h + (full_w - box_h) * bloom).round().max(box_h);
     let hx = box_w * 0.5;
     let hy = box_h * 0.5;
-    let corner_r = hy.min(MAX_CORNER_R);
+    let corner_r = hy.min(m.max_corner_r);
 
     // Reveal text smoothly once the capsule blooms past ~30% width, and fade it before collapse.
     let text_reveal = ((enter_p - 0.25) / 0.75).clamp(0.0, 1.0)
@@ -598,7 +775,7 @@ fn draw_caption(
     let bottom = ((anim_cy + hy).ceil() as i32).clamp(top + 1, cv.h);
 
     // 1. Capture GDI text coverage inside the text rect without destroying existing overlay pixels.
-    let text_left = (left + PAD_X + dot_w).clamp(0, cv.w - 1);
+    let text_left = (left + m.pad_x + dot_w).clamp(0, cv.w - 1);
     let text_top = (top + ((bottom - top - th) / 2).max(0)).clamp(0, cv.h - 1);
     let text_right = (text_left + tw).clamp(text_left, cv.w);
     let text_bottom = (text_top + th).clamp(text_top, cv.h);
@@ -634,10 +811,10 @@ fn draw_caption(
     }
 
     // 2. Composite soft drop shadow + dark frosted glass pill + 1px hairline border.
-    let s_left = (left - SHADOW_PAD).max(0);
-    let s_right = (right + SHADOW_PAD).min(cv.w);
-    let s_top = (top - SHADOW_PAD).max(0);
-    let s_bottom = (bottom + SHADOW_PAD + SHADOW_OFFSET_Y as i32).min(cv.h);
+    let s_left = (left - m.shadow_pad).max(0);
+    let s_right = (right + m.shadow_pad).min(cv.w);
+    let s_top = (top - m.shadow_pad).max(0);
+    let s_bottom = (bottom + m.shadow_pad + m.shadow_offset_y.ceil() as i32).min(cv.h);
 
     let ((bg_top_r, bg_top_g, bg_top_b), (bg_bot_r, bg_bot_g, bg_bot_b), bg_max_a) =
         cap.kind.bg_colors();
@@ -657,15 +834,15 @@ fn draw_caption(
             // Soft elevation shadow underneath the pill.
             let sd_shadow = rounded_box_sdf(
                 px,
-                py - SHADOW_OFFSET_Y,
+                py - m.shadow_offset_y,
                 cur_cx,
                 anim_cy,
                 hx,
                 hy,
                 corner_r,
             );
-            if sd_shadow < SHADOW_PAD as f32 {
-                let norm = (sd_shadow.max(0.0) / SHADOW_PAD as f32).clamp(0.0, 1.0);
+            if sd_shadow < m.shadow_pad as f32 {
+                let norm = (sd_shadow.max(0.0) / m.shadow_pad as f32).clamp(0.0, 1.0);
                 let falloff = (1.0 - norm).powi(2);
                 let sa = falloff * 0.30 * alpha;
                 if sa > 0.002 {
@@ -678,10 +855,12 @@ fn draw_caption(
             let fill_cov = (0.5 - sd).clamp(0.0, 1.0);
             if fill_cov > 0.001 {
                 cv.px[idx] = blend_over(cv.px[idx], bg_r, bg_g, bg_b, fill_cov * bg_max_a * alpha);
-                // 1.2px inner border, slightly brighter along the top edge for glass sheen.
+                // DPI-scaled inner border, slightly brighter along the top edge for glass sheen.
                 let inner_dist = -sd;
-                if inner_dist > 0.0 && inner_dist < 1.6 {
-                    let edge_cov = (1.0 - (inner_dist - 0.6).abs()).clamp(0.0, 1.0);
+                let border_w = 1.6 * m.scale;
+                if inner_dist > 0.0 && inner_dist < border_w {
+                    let edge_cov =
+                        (1.0 - (inner_dist - 0.6 * m.scale).abs() / m.scale).clamp(0.0, 1.0);
                     let top_boost = 1.0 + 0.35 * (1.0 - grad_t);
                     cv.px[idx] = blend_over(
                         cv.px[idx],
@@ -697,12 +876,12 @@ fn draw_caption(
 
     // 3. Optional animated pulsing Skydive status/confirm indicator dot.
     if cap.kind.has_dot() {
-        let dot_cx = left as f32 + PAD_X as f32 + 5.0;
+        let dot_cx = left as f32 + m.pad_x as f32 + 5.0 * m.scale;
         let dot_cy = anim_cy;
         let pulse = 0.5 + 0.5 * (age * 4.5 + PI * 0.5).sin();
         let (dr, dg, db) = cap.kind.dot_color();
-        let halo_r = 10.0 + 2.5 * pulse;
-        let core_r = 4.2;
+        let halo_r = (10.0 + 2.5 * pulse) * m.scale;
+        let core_r = 4.2 * m.scale;
         let d_left = ((dot_cx - halo_r).floor() as i32).max(0);
         let d_right = ((dot_cx + halo_r).ceil() as i32).min(cv.w - 1);
         let d_top = ((dot_cy - halo_r).floor() as i32).max(0);
@@ -736,7 +915,15 @@ fn draw_caption(
                 let cov = glyph_cov[src_row + col];
                 if cov > 0 {
                     let px = (text_left + col as i32) as f32 + 0.5;
-                    let sd = rounded_box_sdf(px, py, cur_cx, anim_cy, (hx - 6.0).max(1.0), hy, corner_r);
+                    let sd = rounded_box_sdf(
+                        px,
+                        py,
+                        cur_cx,
+                        anim_cy,
+                        (hx - 6.0 * m.scale).max(1.0),
+                        hy,
+                        corner_r,
+                    );
                     let clip = (0.5 - sd).clamp(0.0, 1.0);
                     if clip > 0.01 {
                         let ta = (cov as f32 / 255.0) * text_alpha * clip;
@@ -760,8 +947,12 @@ fn draw_caption(
 struct Surface {
     dc: HDC,
     px: *mut u32,
+    left: i32,
+    top: i32,
     w: i32,
     h: i32,
+    dpi: u32,
+    metrics: DpiMetrics,
     old_bmp: HGDIOBJ,
     old_font: HGDIOBJ,
 }
@@ -774,7 +965,8 @@ fn current_cursor() -> Option<(i32, i32)> {
 
 fn redraw(hwnd: HWND, s: &Surface) {
     let now = Instant::now();
-    let cursor = current_cursor();
+    let origin = (s.left, s.top);
+    let cursor = current_cursor().map(|(x, y)| (x - origin.0, y - origin.1));
     let mut state = lock(&STATE);
     state.circles.retain(|c| c.until > now);
     if state.caption.as_ref().is_some_and(|c| c.until <= now) {
@@ -796,14 +988,20 @@ fn redraw(hwnd: HWND, s: &Surface) {
         h: s.h,
     };
 
-    let mut need_anim = !state.circles.is_empty();
-    for c in state.circles.iter() {
-        draw_ring(&mut cv, c, now);
+    if let Some(status) = state.status_border {
+        draw_status_border(&mut cv, status, &s.metrics);
     }
 
-    let avoid_point = state.last_focus.map(|(x, y, _)| (x, y));
+    let mut need_anim = !state.circles.is_empty();
+    for c in state.circles.iter() {
+        draw_ring(&mut cv, c, now, origin, &s.metrics);
+    }
+
+    let avoid_point = state
+        .last_focus
+        .map(|(x, y, _)| (x - origin.0, y - origin.1));
     if let Some(cap) = state.caption.as_mut() {
-        if draw_caption(&mut cv, s.dc, cap, now, cursor, avoid_point) {
+        if draw_caption(&mut cv, s.dc, cap, now, cursor, avoid_point, origin, &s.metrics) {
             need_anim = true;
         }
     }
@@ -846,7 +1044,7 @@ fn redraw(hwnd: HWND, s: &Surface) {
         let _ = UpdateLayeredWindow(
             hwnd,
             None,
-            Some(&POINT { x: 0, y: 0 }),
+            Some(&POINT { x: s.left, y: s.top }),
             Some(&SIZE { cx: s.w, cy: s.h }),
             Some(s.dc),
             Some(&POINT { x: 0, y: 0 }),
@@ -865,13 +1063,75 @@ fn redraw(hwnd: HWND, s: &Surface) {
     }
 }
 
+// Queries the primary monitor's full physical bounds (rcMonitor, not taskbar work area).
+unsafe fn primary_monitor_rect() -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: MonitorFromPoint and GetMonitorInfoW are plain Win32 calls with initialized cbSize.
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if GetMonitorInfoW(hmon, &mut info).as_bool()
+            && info.rcMonitor.right > info.rcMonitor.left
+            && info.rcMonitor.bottom > info.rcMonitor.top
+        {
+            return info.rcMonitor;
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(1),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
+        }
+    }
+}
+
+unsafe fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: hwnd is our overlay window on this thread.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        DEFAULT_DPI
+    } else {
+        dpi
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_DPICHANGED {
+        // Follow Microsoft's WM_DPICHANGED suggested-rectangle pattern, then rebuild the surface for the new DPI.
+        if lp.0 != 0 {
+            // SAFETY: Windows supplies a valid RECT pointer in lParam for WM_DPICHANGED.
+            let suggested = unsafe { &*(lp.0 as *const RECT) };
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    suggested.left,
+                    suggested.top,
+                    (suggested.right - suggested.left).max(1),
+                    (suggested.bottom - suggested.top).max(1),
+                    SWP_NOACTIVATE,
+                )
+            };
+        }
+        let _ = unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), WM_DISPLAY_REFRESH, WPARAM(0), LPARAM(0))
+        };
+        return LRESULT(0);
+    }
+    if msg == WM_DISPLAYCHANGE {
+        let _ = unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), WM_DISPLAY_REFRESH, WPARAM(0), LPARAM(0))
+        };
+    }
     // SAFETY: forwarding the unmodified window-procedure arguments.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
 // SAFETY (all fns below): plain Win32 calls on the overlay thread with handles it created.
-unsafe fn create_surface(w: i32, h: i32) -> Result<Surface, String> {
+unsafe fn create_surface(left: i32, top: i32, w: i32, h: i32, dpi: u32) -> Result<Surface, String> {
+    let metrics = DpiMetrics::for_dpi(dpi);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -895,7 +1155,7 @@ unsafe fn create_surface(w: i32, h: i32) -> Result<Surface, String> {
             }
         };
         let font = CreateFontW(
-            FONT_PX,
+            metrics.font_px,
             0,
             0,
             0,
@@ -917,8 +1177,12 @@ unsafe fn create_surface(w: i32, h: i32) -> Result<Surface, String> {
         Ok(Surface {
             dc,
             px: bits.cast(),
+            left,
+            top,
             w,
             h,
+            dpi: metrics.dpi,
+            metrics,
             old_bmp,
             old_font,
         })
@@ -935,7 +1199,7 @@ unsafe fn destroy_surface(s: Surface) {
     }
 }
 
-unsafe fn create_window(w: i32, h: i32) -> Result<HWND, String> {
+unsafe fn create_window(left: i32, top: i32, w: i32, h: i32) -> Result<HWND, String> {
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let wc = WNDCLASSW {
@@ -951,8 +1215,8 @@ unsafe fn create_window(w: i32, h: i32) -> Result<HWND, String> {
             CLASS,
             None,
             WS_POPUP,
-            0,
-            0,
+            left,
+            top,
             w,
             h,
             None,
@@ -970,21 +1234,52 @@ unsafe fn create_window(w: i32, h: i32) -> Result<HWND, String> {
     }
 }
 
+unsafe fn refresh_surface(hwnd: HWND, surface: &mut Surface) {
+    // SAFETY: plain Win32 calls on our overlay thread.
+    unsafe {
+        let rc = primary_monitor_rect();
+        let left = rc.left;
+        let top = rc.top;
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), left, top, w, h, SWP_NOACTIVATE);
+        let dpi = window_dpi(hwnd);
+        if (left, top, w, h, dpi) != (surface.left, surface.top, surface.w, surface.h, surface.dpi) {
+            match create_surface(left, top, w, h, dpi) {
+                Ok(next) => {
+                    let old = std::mem::replace(surface, next);
+                    destroy_surface(old);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                Err(_) => {
+                    // Avoid displaying stale geometry after a failed resize. A later
+                    // display notification retries allocation and restores the window.
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
 fn overlay_thread(ready: mpsc::Sender<Result<u32, String>>) {
     let mut msg = MSG::default();
     // SAFETY: plain Win32 calls; the window and surface are destroyed before the thread exits.
     unsafe {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-        // ponytail: sized once at start to the primary monitor (origin 0,0); restart after a resolution change.
-        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let hwnd = match create_window(w, h) {
+        let rc = primary_monitor_rect();
+        let left = rc.left;
+        let top = rc.top;
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let hwnd = match create_window(left, top, w, h) {
             Ok(h) => h,
             Err(e) => {
                 let _ = ready.send(Err(e));
                 return;
             }
         };
-        let surface = match create_surface(w, h) {
+        let dpi = window_dpi(hwnd);
+        let mut surface = match create_surface(left, top, w, h, dpi) {
             Ok(s) => s,
             Err(e) => {
                 let _ = DestroyWindow(hwnd);
@@ -995,7 +1290,10 @@ fn overlay_thread(ready: mpsc::Sender<Result<u32, String>>) {
         let _ = ready.send(Ok(GetCurrentThreadId()));
         redraw(hwnd, &surface);
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.message == WM_REDRAW || (msg.message == WM_TIMER && msg.hwnd == hwnd) {
+            if msg.message == WM_DISPLAY_REFRESH {
+                refresh_surface(hwnd, &mut surface);
+                redraw(hwnd, &surface);
+            } else if msg.message == WM_REDRAW || (msg.message == WM_TIMER && msg.hwnd == hwnd) {
                 redraw(hwnd, &surface);
             } else {
                 DispatchMessageW(&msg);
@@ -1006,6 +1304,8 @@ fn overlay_thread(ready: mpsc::Sender<Result<u32, String>>) {
         destroy_surface(surface);
         let _ = UnregisterClassW(CLASS, GetModuleHandleW(None).ok().map(Into::into));
     }
+    let mut state = lock(&STATE);
+    state.status_border = None;
 }
 
 pub(crate) fn start_overlay() -> Result<(), String> {
@@ -1149,6 +1449,22 @@ pub fn overlay_clear(py: Python<'_>) {
         let mut state = lock(&STATE);
         state.circles.clear();
         state.caption = None;
+        // Keep the screen-edge status border independent of temporary caption/circle clearing.
+        drop(state);
+        post_redraw();
+    });
+}
+
+#[pyfunction]
+#[pyo3(signature = (status=None))]
+pub fn overlay_status(py: Python<'_>, status: Option<&str>) {
+    let next = StatusKind::parse(status);
+    py.detach(|| {
+        let mut state = lock(&STATE);
+        if state.status_border == next {
+            return;
+        }
+        state.status_border = next;
         drop(state);
         post_redraw();
     });
@@ -1160,6 +1476,7 @@ mod tests {
 
     #[test]
     fn auto_reply_avoids_cursor_at_bottom() {
+        let m = DpiMetrics::for_dpi(DEFAULT_DPI);
         let r = compute_target_rect(
             1920,
             1080,
@@ -1169,6 +1486,7 @@ mod tests {
             CaptionKind::Reply,
             Some((960, 980)),
             None,
+            &m,
         );
         // Should dodge upward to top-center when the cursor sits in the bottom zone.
         assert!(r.top < 120, "expected top zone, got {r:?}");
@@ -1176,6 +1494,7 @@ mod tests {
 
     #[test]
     fn auto_status_prefers_top_and_dodges_cursor() {
+        let m = DpiMetrics::for_dpi(DEFAULT_DPI);
         let top = compute_target_rect(
             1920,
             1080,
@@ -1185,6 +1504,7 @@ mod tests {
             CaptionKind::Status,
             Some((960, 600)),
             None,
+            &m,
         );
         assert!(top.top < 120, "status should prefer top-center: {top:?}");
 
@@ -1197,6 +1517,7 @@ mod tests {
             CaptionKind::Status,
             Some((960, 60)),
             None,
+            &m,
         );
         assert!(
             !dodged.contains_padded((960, 60), 10),
@@ -1206,6 +1527,7 @@ mod tests {
 
     #[test]
     fn point_anchor_places_above_or_below_and_clamps_on_screen() {
+        let m = DpiMetrics::for_dpi(DEFAULT_DPI);
         let above = compute_target_rect(
             1920,
             1080,
@@ -1215,6 +1537,7 @@ mod tests {
             CaptionKind::Status,
             None,
             None,
+            &m,
         );
         assert!(above.bottom <= 500 - POINT_GAP + 1, "expected above point: {above:?}");
 
@@ -1227,9 +1550,52 @@ mod tests {
             CaptionKind::Status,
             None,
             None,
+            &m,
         );
         assert!(near_top.top >= 20 + POINT_GAP - 1, "expected below top edge: {near_top:?}");
         assert!(near_top.left >= EDGE_MARGIN, "expected clamped left margin: {near_top:?}");
+    }
+
+    #[test]
+    fn dpi_metrics_scale_across_standard_windows_scales() {
+        let m100 = DpiMetrics::for_dpi(96);
+        let m150 = DpiMetrics::for_dpi(144);
+        let m200 = DpiMetrics::for_dpi(192);
+        assert_eq!(m100.font_px, FONT_PX);
+        assert_eq!(m100.border_thickness, BORDER_THICKNESS);
+        assert!(m150.font_px > m100.font_px);
+        assert_eq!(m200.font_px, FONT_PX * 2);
+        assert_eq!(m200.border_thickness, BORDER_THICKNESS * 2);
+        assert_eq!(DpiMetrics::for_dpi(0).dpi, DEFAULT_DPI);
+    }
+
+    #[test]
+    fn status_border_paints_edges_and_keeps_interior_transparent() {
+        let m = DpiMetrics::for_dpi(96);
+        let (w, h) = (120, 80);
+        let mut px = vec![0u32; (w * h) as usize];
+        let mut cv = Canvas { px: &mut px, w, h };
+        draw_status_border(&mut cv, StatusKind::Listening, &m);
+        // Outer edge pixels have non-zero alpha.
+        assert!((cv.px[0] >> 24) > 200);
+        assert!((cv.px[(h - 1) as usize * w as usize + (w - 1) as usize] >> 24) > 200);
+        // Center interior remains completely transparent.
+        assert_eq!(cv.px[(h / 2) as usize * w as usize + (w / 2) as usize], 0);
+    }
+
+    #[test]
+    fn status_kind_maps_palette_and_clears_user_control() {
+        assert_eq!(StatusKind::parse(None), None);
+        assert_eq!(StatusKind::parse(Some("user")), None);
+        assert_eq!(StatusKind::parse(Some("stopped")), None);
+        assert_eq!(StatusKind::parse(Some("starting")), Some(StatusKind::Starting));
+        assert_eq!(StatusKind::parse(Some("reconnecting")), Some(StatusKind::Starting));
+        assert_eq!(StatusKind::parse(Some("listening")), Some(StatusKind::Listening));
+        assert_eq!(StatusKind::parse(Some("thinking")), Some(StatusKind::Working));
+        assert_eq!(StatusKind::parse(Some("acting")), Some(StatusKind::Working));
+        assert_eq!(StatusKind::parse(Some("confirmation")), Some(StatusKind::Attention));
+        assert_eq!(StatusKind::parse(Some("handoff")), Some(StatusKind::Attention));
+        assert_eq!(StatusKind::parse(Some("error")), Some(StatusKind::Error));
     }
 
     #[test]

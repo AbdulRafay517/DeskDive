@@ -87,6 +87,7 @@ class _Turn:
     # because new video frames alone never give the model a turn.
     watch_until: float = 0.0
     watch_baseline: bytes | None = None
+    watch_geometry_revision: int = 0
     wakes_left: int = _MAX_WAKES
     active_at: float = 0.0  # last message from the server
 
@@ -176,7 +177,7 @@ async def _frame_loop(session: AsyncSession | None, ctx: ToolContext) -> None:
         except RuntimeError:
             logger.warning("frame capture failed", exc_info=True)
         else:
-            ctx.frame = frame
+            ctx.update_frame(frame)
             if session is not None:
                 await session.send_realtime_input(video=types.Blob(data=frame.jpeg, mime_type="image/jpeg"))
         await asyncio.sleep(_FRAME_PERIOD_S)
@@ -214,6 +215,7 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
     if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
         turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
         turn.watch_baseline = ctx.frame.jpeg
+        turn.watch_geometry_revision = ctx.geometry_revision
     if content.interrupted:
         logger.info("model interrupted")
         tools.continuation_call = None
@@ -291,6 +293,10 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
     while True:
         await asyncio.sleep(_WATCH_POLL_S)
         baseline = turn.watch_baseline
+        if turn.watch_geometry_revision != ctx.geometry_revision:
+            turn.stop_watching()
+            turn.watch_baseline = None
+            previous = None
         now = time.monotonic()
         working = tools.busy or now - max(turn.active_at, tools.replied_at) < _QUIET_S
         if (
@@ -336,7 +342,7 @@ async def _screen_after(ctx: ToolContext, *, settle: bool = True) -> list[types.
     except RuntimeError:
         logger.warning("frame capture after tool failed", exc_info=True)
         return None
-    ctx.frame = frame
+    ctx.update_frame(frame)
     return [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg"))]
 
 

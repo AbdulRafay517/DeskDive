@@ -18,6 +18,7 @@ public partial class App : Application
     private bool _sessionAvailable = true;
     private bool _enablePending;
     private bool _quitting;
+    private bool _recovering;
     private int _workerGeneration;
 
     internal App(AppInstance instance)
@@ -66,15 +67,18 @@ public partial class App : Application
 
     private async void ApplyState(int generation, WorkerState state)
     {
-        if (_quitting || generation != _workerGeneration)
+        if (_quitting || _recovering || generation != _workerGeneration)
             return;
         if (!ReferenceEquals(state, WorkerState.Offline) || _worker is null)
         {
+            if (!ReferenceEquals(state, WorkerState.Offline) && state.Generation < _state.Generation)
+                return;
             _state = state;
             UpdateControls();
             return;
         }
 
+        _recovering = true;
         _state = new(state.Generation, "user", "stopping", null, null);
         UpdateControls();
         WorkerClient worker = _worker;
@@ -85,6 +89,7 @@ public partial class App : Application
             if (_worker == worker && worker.ExitConfirmed)
             {
                 _worker = null;
+                _recovering = false;
                 _state = WorkerState.Offline;
                 UpdateControls();
             }
@@ -159,7 +164,7 @@ public partial class App : Application
             SettingsIssue? issue = await _worker.SetModeAsync("agent", _store.Load().Resolve());
             failure = issue?.Message;
         }
-        catch (Exception exc) when (exc is IOException or InvalidOperationException or TimeoutException or CryptographicException or FormatException or JsonException or UnauthorizedAccessException)
+        catch (Exception exc) when (exc is IOException or InvalidDataException or InvalidOperationException or TimeoutException or CryptographicException or FormatException or JsonException or UnauthorizedAccessException)
         {
             failure = "DeskDive could not start the agent. Check Settings.";
         }
