@@ -90,7 +90,7 @@ def test_overlay_excluded_from_capture() -> None:
     cx = a.screen_left + a.screen_width // 2
     cy = a.screen_top + a.screen_height // 2
     radius = 200
-    _native.overlay_circle(cx, cy, radius, 5000)
+    _native.overlay_mark("circle", [(cx - radius, cy - radius), (cx + radius, cy + radius)], 5000)
     time.sleep(0.3)
     b = _native.capture_frame()
     try:

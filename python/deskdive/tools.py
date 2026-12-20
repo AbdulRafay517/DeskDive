@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
@@ -23,8 +23,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CONFIRM_MS = 15000
-_POINT_RADIUS = 40
 _POINT_MS = 2000
+_MARK_S = 8.0
 _WAIT_MAX_S = 4.0
 _WAIT_HARD_MAX_S = 10.0
 _RAYCAST_OPEN_S = 0.35  # Raycast's window needs a moment before it takes typing
@@ -82,7 +82,7 @@ class ToolContext:
         return changed
 
 
-def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:
+def _decl(name: str, description: str, properties: Mapping[str, Mapping[str, object]], required: list[str]) -> dict:
     return {
         "name": name,
         "description": description,
@@ -96,6 +96,7 @@ _BOOL = {"type": "BOOLEAN"}
 _NEXT_STEP = {**_STR, "description": "For an unfinished request, the next user-requested step after checking this result"}
 _X = {**_INT, "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"}
 _Y = {**_INT, "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"}
+_COLOR = {**_STR, "description": "Optional ink color name (black, white, red, orange, yellow, green, blue, purple, pink) or #RRGGBB"}
 
 TOOL_DECLARATIONS: list[dict] = [
     _decl(
@@ -172,11 +173,11 @@ TOOL_DECLARATIONS: list[dict] = [
     ),
     _decl(
         "show_text",
-        "Show a short Skydive-style floating caption on the screen for the user to read. Optionally place it near a "
-        "specific screen coordinate (x, y in 0-1000) or screen zone; otherwise it positions itself dynamically to stay "
-        "out of the way.",
+        "Write a short note on the screen in handwriting for the user to read. Optionally place it near a specific screen "
+        "coordinate (x, y in 0-1000) or screen zone; otherwise it places itself out of the way. It stays until your next "
+        "action or until seconds pass.",
         {
-            "text": {**_STR, "description": "Caption text"},
+            "text": {**_STR, "description": "Note text"},
             "seconds": {"type": "NUMBER", "description": "Display time, default 4"},
             "x": {"type": "INTEGER", "description": "Optional x (0-1000) to anchor the caption near a UI target"},
             "y": {"type": "INTEGER", "description": "Optional y (0-1000) to anchor the caption near a UI target"},
@@ -184,7 +185,7 @@ TOOL_DECLARATIONS: list[dict] = [
                 **_STR,
                 "description": "Optional screen zone: auto (default), top, bottom, center, top-left, top-right, bottom-left, bottom-right, near-cursor",
             },
-            "color": {**_STR, "description": "Optional text color name (white, red, orange, yellow, green, blue, purple, pink) or #RRGGBB"},
+            "color": _COLOR,
         },
         ["text"],
     ),
@@ -207,6 +208,31 @@ TOOL_DECLARATIONS: list[dict] = [
         "Draw a circle on the screen for 2 s to show the user where something is. It does not click.",
         {"x": _X, "y": _Y},
         ["x", "y"],
+    ),
+    _decl(
+        "annotate",
+        "Draw on the screen to show or teach the user something; it does not click. The mark stays until your next action "
+        "or until seconds pass. Shapes: circle rings a target; arrow points at a target; underline marks text from x, y "
+        "to x2, y2; box frames the region between corners x, y and x2, y2; highlight is a see-through marker over that "
+        "region; spotlight dims everything except that region; steps puts numbered badges 1, 2, 3 at each point in order; "
+        "pointer glides a pretend cursor to a target and taps it; tick and cross mark a target done or wrong; bracket "
+        "groups the items from x, y down to x2, y2; freehand draws a pen line through points.",
+        {
+            "shape": {**_STR, "description": "circle, arrow, underline, box, highlight, spotlight, steps, pointer, tick, cross, bracket or freehand"},
+            "x": _X,
+            "y": _Y,
+            "x2": {**_INT, "description": "Optional second point x (0-1000): the end or second corner"},
+            "y2": {**_INT, "description": "Optional second point y (0-1000): the end or second corner"},
+            "points": {
+                "type": "ARRAY",
+                "items": _INT,
+                "description": "For steps and freehand: more points as a flat list x1, y1, x2, y2, ... (0-1000), after x, y",
+            },
+            "label": {**_STR, "description": "Optional short text written beside the mark"},
+            "color": _COLOR,
+            "seconds": {"type": "NUMBER", "description": "Display time if no action comes first, default 8"},
+        },
+        ["shape", "x", "y"],
     ),
     _decl(
         "request_confirmation",
@@ -318,18 +344,51 @@ async def _find_element(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True, "elements": elements}
 
 
+def _opt_str(args: Args, key: str) -> str | None:
+    value = str(args.get(key) or "").strip()
+    return value or None
+
+
 async def _show_text(args: Args, ctx: ToolContext) -> Result:
     ms = int(_num(args, "seconds", 4) * 1000)
-    sx: int | None = None
-    sy: int | None = None
+    points: list[tuple[int, int]] = []
     if args.get("x") is not None and args.get("y") is not None and ctx.frame is not None:
-        sx, sy = frame_to_screen(_num(args, "x"), _num(args, "y"), ctx.frame)
-    pos = str(args["position"]).strip() if args.get("position") else None
-    color = str(args["color"]).strip() if args.get("color") else None
-    if sx is not None or sy is not None or pos or color:
-        await ctx.to_thread(ctx.native.overlay_text, str(args["text"]), ms, x=sx, y=sy, anchor=pos, color=color)
-    else:
-        await ctx.to_thread(ctx.native.overlay_text, str(args["text"]), ms)
+        points.append(frame_to_screen(_num(args, "x"), _num(args, "y"), ctx.frame))
+    await ctx.to_thread(
+        ctx.native.overlay_mark,
+        "text",
+        points,
+        ms,
+        color=_opt_str(args, "color"),
+        label=str(args["text"]),
+        anchor=_opt_str(args, "position"),
+    )
+    return {"ok": True}
+
+
+_SHAPES = frozenset(
+    {"circle", "arrow", "underline", "box", "highlight", "spotlight", "steps", "pointer", "tick", "cross", "bracket", "freehand"}
+)
+
+
+def _frame_points(args: Args) -> list[tuple[float, float]]:
+    flat = [_num(args, "x"), _num(args, "y")]
+    if args.get("x2") is not None and args.get("y2") is not None:
+        flat += [_num(args, "x2"), _num(args, "y2")]
+    extra = args.get("points")
+    if isinstance(extra, list):
+        flat += [float(v) for v in extra]
+    return list(zip(flat[0::2], flat[1::2]))  # an unpaired trailing number is dropped
+
+
+async def _annotate(args: Args, ctx: ToolContext) -> Result:
+    frame = _need_frame(ctx)
+    shape = str(args["shape"]).strip().lower()
+    if shape not in _SHAPES:
+        return {"error": "unknown_shape", "shapes": sorted(_SHAPES)}
+    points = [frame_to_screen(fx, fy, frame) for fx, fy in _frame_points(args)]
+    ms = int(_num(args, "seconds", _MARK_S) * 1000)
+    await ctx.to_thread(ctx.native.overlay_mark, shape, points, ms, color=_opt_str(args, "color"), label=_opt_str(args, "label"))
     return {"ok": True}
 
 
@@ -370,8 +429,8 @@ async def _look(args: Args, ctx: ToolContext) -> Result:
 
 
 async def _point_at(args: Args, ctx: ToolContext) -> Result:
-    x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await ctx.to_thread(ctx.native.overlay_circle, x, y, _POINT_RADIUS, _POINT_MS)
+    point = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
+    await ctx.to_thread(ctx.native.overlay_mark, "circle", [point], _POINT_MS)
     return {"ok": True}
 
 
@@ -415,6 +474,10 @@ _BACKGROUND = frozenset({"wait", "run_powershell", "launch_app"})
 
 # Tools that read the desktop and change nothing, so they need no place in the order of actions.
 _OBSERVES = frozenset({"look", "find_element"})
+
+# Tools that draw on the overlay. Every other tool that is not an observation is an action, and an action wipes the
+# marks: they described the screen as it was before it.
+_DRAWS = frozenset({"show_text", "point_at", "annotate"})
 
 
 def only_observes(name: str) -> bool:
@@ -463,6 +526,7 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "show_text": _show_text,
     "look": _look,
     "point_at": _point_at,
+    "annotate": _annotate,
     "wait": _wait,
     "run_powershell": _run_powershell,
     "raycast": _raycast,
@@ -488,6 +552,10 @@ async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
                     activity, external=is_browser_tool or name in {"run_powershell", "launch_app"}
                 )
         with operation:
+            if not only_observes(name) and name not in _DRAWS and name != "wait":
+                clear_marks = getattr(ctx.native, "overlay_clear_marks", None)
+                if callable(clear_marks):
+                    clear_marks()
             if handler is None and browser is not None:
                 return await browser.call(name, args)
             assert handler is not None

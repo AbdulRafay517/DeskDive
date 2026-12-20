@@ -49,7 +49,6 @@ _TOOK_OVER_NOTE = "[user took over the mouse/keyboard — stop and wait]"
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
-_HEARD_MS = 4000
 _SETTLE_S = 0.4  # let a click or key press render before showing the model the result
 _WATCH_WINDOW_S = 30.0  # cold app launches can take 20 s+
 _WATCH_POLL_S = 1.0
@@ -81,7 +80,6 @@ class _Resume:
 @dataclass
 class _Turn:
     caption: str = ""
-    heard: str = ""  # the user's words so far, shown at once so they know they were heard
     used_tools: bool = False  # acted since the user last spoke, or was still acting when they spoke
     # Screen watch: a model turn that acted and then ended is woken once the screen settles into something new,
     # because new video frames alone never give the model a turn.
@@ -202,12 +200,8 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         # one keeps running and the model answers beside it. That call's result still belongs to the task, so the
         # task counts as acted on and the screen watch can arm after the spoken reply.
         turn.used_tools = tools.busy
-        turn.heard += heard
-        if not confirming:
-            _native.overlay_text(f"You: {turn.heard.strip()}", _HEARD_MS, kind="user")
     chunk = content.output_transcription.text if content.output_transcription else None
     if chunk:  # speaking does not stop the watch: a model that says "opening Spotify" and stops still needs waking
-        turn.heard = ""
         turn.caption += chunk
         logger.info("model", extra={"text": chunk})
         if not confirming:  # the confirmation prompt owns the caption until the user decides
@@ -222,7 +216,6 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
     if content.interrupted or content.turn_complete:
         ctx.report("listening")
         turn.caption = ""
-        turn.heard = ""
 
 
 def _cancel_calls(ids: set[str], tools: _Tools, ctx: ToolContext) -> None:
@@ -271,7 +264,6 @@ def _handle_message(msg: types.LiveServerMessage, turn: _Turn, tools: _Tools, re
     if msg.tool_call or msg.server_content:
         turn.active_at = time.monotonic()
     if msg.tool_call:
-        turn.heard = ""
         turn.used_tools = True
         turn.stop_watching()
         for call in msg.tool_call.function_calls or []:
@@ -494,7 +486,7 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
 
     async def listen() -> None:
         if settings.openai_api_key:
-            await hear_with_openai(settings.openai_api_key, settings.transcribe_model, agent.heard, agent.partial)
+            await hear_with_openai(settings.openai_api_key, settings.transcribe_model, agent.heard)
         else:
             await hear_audio(agent.heard)
 

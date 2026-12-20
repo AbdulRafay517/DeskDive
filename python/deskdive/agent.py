@@ -26,7 +26,6 @@ _BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> ty
 _FAST_TOOLS = frozenset({"type_text", "press_keys", "run_powershell", "scroll"})
 _NOTICE_MS = 4000
 _STATUS_MS = 15000  # long enough to stay visible during slow commands or waits; replaced on the next step
-_PARTIAL_MS = 2500
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
@@ -135,11 +134,6 @@ class Agent:
             self.ctx.superseded.set()  # waiting is never worth delaying what the user just said
         self._inbox.append(heard)
         self._wake.set()
-
-    def partial(self, text: str) -> None:
-        """Live transcript while the user is still talking; shown only when it covers nothing else."""
-        if text and not self.busy:
-            _native.overlay_text(f"\u201c{text}\u201d", _PARTIAL_MS, kind="user")
 
     def user_took_over(self) -> None:
         if not self.busy:
