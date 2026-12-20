@@ -45,7 +45,6 @@ _FRAME_PERIOD_S = 1.0
 _POLL_PERIOD_S = 0.05
 _MAX_RECONNECTS = 5
 _RECONNECT_WINDOW_S = 60.0
-_TOOK_OVER_NOTE = "[user took over the mouse/keyboard — stop and wait]"
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
@@ -397,23 +396,12 @@ async def _say(session: AsyncSession, note: str) -> None:
     await session.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=note)]), turn_complete=True)
 
 
-async def _on_event(event: str | None, session: AsyncSession, tools: _Tools) -> None:
-    if event == "cancel":
-        logger.info("cancelled by user (Esc Esc)")
-        raise _Cancel
-    if event != "user_took_over":
-        return
-    tools.continuation_call = None
-    if not tools.busy:
-        logger.debug("user input while idle; ignored")
-        return
-    logger.info("user took over")
-    await _say(session, _TOOK_OVER_NOTE)
-
-
-async def _event_loop(session: AsyncSession, tools: _Tools) -> None:
+async def _event_loop() -> None:
     while True:
-        await _on_event(_native.poll_event(), session, tools)
+        # user_took_over needs nothing here: native input waits for the user to go idle, then the agent carries on.
+        if _native.poll_event() == "cancel":
+            logger.info("cancelled by user (Esc Esc)")
+            raise _Cancel
         await asyncio.sleep(_POLL_PERIOD_S)
 
 
@@ -440,7 +428,7 @@ async def _session(
             tg.create_task(_watch_loop(session, tools, ctx, turn))
             for lane in tools.lanes:
                 tg.create_task(_tool_worker(session, lane, tools, ctx))
-            tg.create_task(_event_loop(session, tools))
+            tg.create_task(_event_loop())
 
 
 async def _run_sessions(settings: Settings, ctx: ToolContext) -> None:
@@ -495,8 +483,6 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
             event = _native.poll_event()
             if event == "cancel":
                 raise _Cancel
-            if event == "user_took_over":
-                agent.user_took_over()
             await asyncio.sleep(_POLL_PERIOD_S)
 
     try:

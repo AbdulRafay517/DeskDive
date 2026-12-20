@@ -70,15 +70,38 @@ internal sealed class TrayIcon : IDisposable
         Tip = $"DeskDive · {_state.Label}",
     };
 
+    // Red: the agent has control. Yellow: starting up or handing control back. Blue: off, the user has control.
+    internal static uint Color(WorkerState state) =>
+        state.Phase is "starting" or "stopping" ? 0xF5B800u : state.Mode == "agent" ? 0xE53935u : 0x1E88E5u;
+
+    // A 32-bit icon resource: header, straight-alpha BGRA rows, then an empty AND mask.
+    internal static byte[] Dot(int size, uint rgb)
+    {
+        using MemoryStream stream = new();
+        using BinaryWriter writer = new(stream);
+        writer.Write(40); writer.Write(size); writer.Write(size * 2);
+        writer.Write((short)1); writer.Write((short)32);
+        writer.Write(new byte[24]);
+        float center = size / 2f, radius = size / 2f - 1;
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++)
+            {
+                float distance = MathF.Sqrt((x + 0.5f - center) * (x + 0.5f - center) + (y + 0.5f - center) * (y + 0.5f - center));
+                writer.Write((byte)rgb); writer.Write((byte)(rgb >> 8)); writer.Write((byte)(rgb >> 16));
+                writer.Write((byte)(Math.Clamp(radius - distance + 0.5f, 0, 1) * 255));
+            }
+        writer.Write(new byte[(size + 31) / 32 * 4 * size]);
+        return stream.ToArray();
+    }
+
     private void ReloadIcon()
     {
-        // Use notification-area DPI for the multi-size icon resource.
+        // Draw at notification-area DPI so the dot stays crisp.
         nint tray = FindWindow("Shell_TrayWnd", null);
         uint dpi = tray == 0 ? GetDpiForSystem() : GetDpiForWindow(tray);
         int size = GetSystemMetricsForDpi(49, dpi); // SM_CXSMICON
-        nint icon = LoadImage(_module, 32512, 1, size, size, 0); // IMAGE_ICON
-        if (icon == 0)
-            icon = LoadImage(_module, 1, 1, size, size, 0);
+        byte[] dot = Dot(size, Color(_state));
+        nint icon = CreateIconFromResourceEx(dot, (uint)dot.Length, true, 0x00030000, size, size, 0);
         if (_icon != 0)
             DestroyIcon(_icon);
         _icon = icon;
@@ -107,7 +130,10 @@ internal sealed class TrayIcon : IDisposable
     {
         if (_disposed)
             return;
+        bool recolor = Color(state) != Color(_state);
         _state = state;
+        if (recolor)
+            ReloadIcon();
         IconData data = Data();
         ShellNotifyIcon(1, ref data);
     }
@@ -288,7 +314,7 @@ internal sealed class TrayIcon : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint DefWindowProc(nint window, uint message, nuint wParam, nint lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint LoadIcon(nint instance, nint resource);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint LoadImage(nint instance, nint name, uint type, int width, int height, uint flags);
+    [DllImport("user32.dll")] private static extern nint CreateIconFromResourceEx(byte[] bits, uint size, bool icon, uint version, int width, int height, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint FindWindow(string className, string? title);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint window);
     [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
