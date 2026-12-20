@@ -255,6 +255,15 @@ class Agent:
                 if _BATCH_STEP_S > 0 and not only_observes(call.name) and not only_observes(calls[i - 1].name):
                     await asyncio.sleep(_BATCH_STEP_S)
             if call.name != "wait" and self._seen is not None:
+                current = self.ctx.frame
+                if current is not None and any(
+                    getattr(current, key, None) != getattr(self._seen, key, None)
+                    for key in ("screen_left", "screen_top", "screen_width", "screen_height")
+                ):
+                    self._seen = None
+                    outcomes.append(Outcome(call, {"error": "screen_geometry_changed"}))
+                    stop_reason = "screen_geometry_changed"
+                    continue
                 self.ctx.frame = self._seen  # coordinate actions use the frame the model actually saw
             status = tool_status(call)
             if status and (not narrated or i > 0 or call.name == "wait"):
@@ -307,5 +316,6 @@ class Agent:
         except RuntimeError:
             logger.warning("frame capture after tool failed", exc_info=True)
             return None
-        self.ctx.frame = frame
+        if self.ctx.update_frame(frame):
+            self._seen = None
         return frame

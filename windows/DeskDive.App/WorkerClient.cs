@@ -9,7 +9,7 @@ internal sealed record WorkerState(int Generation, string Mode, string Phase, st
 {
     internal static readonly WorkerState Offline = new(0, "user", "error", null, "DeskDive worker is unavailable.");
     internal bool HasUserControl => Mode == "user" && Phase is "stopped" or "error";
-    internal string Label => Phase == "starting" ? "Starting" : Phase == "stopping" ? "Returning control…" : Phase == "error" ? "Worker error" : Activity switch
+    internal string Label => Phase == "starting" ? "Starting" : Phase == "stopping" ? "Returning control…" : Phase == "error" ? (Generation > 0 ? "Agent error" : "Worker error") : Activity switch
     {
         "listening" => "Listening",
         "thinking" => "Thinking",
@@ -100,7 +100,7 @@ internal sealed class WorkerClient : IAsyncDisposable
                 }
             }
         }
-        catch (Exception exc) when (exc is IOException or JsonException or InvalidOperationException or KeyNotFoundException or DecoderFallbackException or FormatException)
+        catch (Exception exc) when (exc is IOException or InvalidDataException or JsonException or InvalidOperationException or KeyNotFoundException or DecoderFallbackException or FormatException)
         {
             // Fail closed on any broken protocol, even when the child is still alive.
         }

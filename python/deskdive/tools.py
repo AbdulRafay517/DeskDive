@@ -42,6 +42,7 @@ class ToolContext:
     apps: list[StartApp]
     browser: Browser | None = None
     wait_baseline: bytes | None = None  # screen before a run of wait calls
+    geometry_revision: int = 0
     # Ends a running wait at once: the model sent another action, or the server cancelled this one.
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
     powershell: bool = True  # off when DeskDive itself runs elevated
@@ -58,6 +59,27 @@ class ToolContext:
     def report(self, activity: str) -> None:
         if self.control is not None:
             self.control.report(activity)
+            return
+        update = getattr(self.native, "overlay_status", None)
+        if callable(update):
+            update(activity)
+
+    def update_frame(self, frame: FrameLike) -> bool:
+        """Replace the latest frame and invalidate stale baselines if capture geometry changed."""
+        prev = self.frame
+        self.frame = frame
+        if prev is None:
+            return False
+        changed = (
+            getattr(prev, "screen_left", None) != getattr(frame, "screen_left", None)
+            or getattr(prev, "screen_top", None) != getattr(frame, "screen_top", None)
+            or getattr(prev, "screen_width", None) != getattr(frame, "screen_width", None)
+            or getattr(prev, "screen_height", None) != getattr(frame, "screen_height", None)
+        )
+        if changed:
+            self.wait_baseline = None
+            self.geometry_revision += 1
+        return changed
 
 
 def _decl(name: str, description: str, properties: dict[str, dict[str, str]], required: list[str]) -> dict:

@@ -41,6 +41,12 @@ try {
         '-c', 'Release', '-r', 'win-x64', '-p:Platform=x64', '--self-contained', 'true',
         '-p:WindowsAppSDKSelfContained=true', '--artifacts-path', $artifacts, '-o', $payload
     )
+    # Unpackaged WinUI publish omits the application resource index.
+    $appPri = Join-Path $artifacts 'bin\DeskDive.App\release_win-x64\DeskDive.App.pri'
+    if (-not (Test-Path -LiteralPath $appPri)) {
+        throw 'WinUI application resource index was not generated.'
+    }
+    Copy-Item -LiteralPath $appPri -Destination $payload
     Expand-Archive -LiteralPath $embeddedZip -DestinationPath $runtime
     $runtimePython = Join-Path $runtime 'python.exe'
     $runtimeVersion = ((Invoke-BuildCommand $runtimePython @('-I', '-c', $probe)) | Select-Object -Last 1).Trim()
@@ -77,7 +83,7 @@ try {
         '-I', '-c', "from deskdive import _native, desktop_worker; from deskdive.session import run; assert hasattr(_native, 'set_agent_control')"
     )
 
-    Remove-Item -LiteralPath $wheels, $artifacts -Recurse
+    Remove-Item -LiteralPath $wheels, $artifacts -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-DeskDive.ps1') -Destination $staging
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Uninstall-DeskDive.ps1') -Destination $payload
     [IO.Directory]::Move($staging, $output)

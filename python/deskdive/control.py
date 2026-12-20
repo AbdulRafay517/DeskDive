@@ -25,6 +25,25 @@ class Status:
     error: str | None = None
 
 
+def overlay_status_name(status: Status) -> str | None:
+    """Map authoritative controller status to the native screen-edge border state."""
+    if status.phase == "error":
+        return "error"
+    if status.phase == "stopping":
+        return "handoff"
+    if status.mode != "agent" or status.phase == "stopped":
+        return None
+    if status.phase == "starting":
+        return "starting"
+    return status.activity
+
+
+def _sync_overlay(status: Status) -> None:
+    update = getattr(_native, "overlay_status", None)
+    if callable(update):
+        update(overlay_status_name(status))
+
+
 class SessionControl:
     def __init__(self, notify: Callable[[str], None]) -> None:
         self._revoked = threading.Event()
@@ -116,14 +135,18 @@ class Controller:
         self._session: asyncio.Task | None = None
         self._control: SessionControl | None = None
         self._closed = False
+        _sync_overlay(self._status)
 
     @property
     def status(self) -> Status:
         return self._status
 
     def _publish(self, status: Status) -> None:
+        if status.generation < self._status.generation:
+            return
         if status != self._status:
             self._status = status
+            _sync_overlay(status)
             self._on_status(status)
 
     async def enable(self, settings: "Settings") -> Status:
