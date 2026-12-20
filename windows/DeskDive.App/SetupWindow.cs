@@ -310,7 +310,7 @@ public sealed class SetupWindow : Window
             ? IsOpenAi
                 ? "OpenAI also powers voice transcription. DeskDive uses GPT-6.1 Terra by default."
                 : "Gemini Live hears your voice and sees your screen in real time."
-            : $"A {ProviderName} key is already saved. Leave this empty to keep it.";
+            : $"Your {ProviderName} key is already saved. Leave this empty to keep it.";
     }
 
     private string? SavedKey(SettingsDraft draft)

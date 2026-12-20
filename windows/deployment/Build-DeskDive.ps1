@@ -93,7 +93,7 @@ try {
     # The package id names the install folder (%LOCALAPPDATA%\DeskDive.App), which uninstall deletes.
     # It must differ from %LOCALAPPDATA%\DeskDive, where settings live, so they survive.
     Invoke-BuildCommand 'vpk' @(
-        'pack', '--packId', 'DeskDive.App', '--packVersion', $Version, '--packDir', $payload,
+        'pack', '--runtime', 'win-x64', '--packId', 'DeskDive.App', '--packVersion', $Version, '--packDir', $payload,
         '--mainExe', 'DeskDive.App.exe', '--packTitle', 'DeskDive', '--packAuthors', 'DeskDive contributors',
         '--icon', (Join-Path $source 'windows\DeskDive.App\DeskDive.ico'), '--outputDir', $output
     )
