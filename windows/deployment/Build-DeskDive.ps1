@@ -33,7 +33,7 @@ function Invoke-BuildCommand {
 }
 
 $probe = "import sys, sysconfig; assert sys.version_info >= (3,12) and sysconfig.get_platform() == 'win-amd64'; print('.'.join(map(str, sys.version_info[:2])))"
-$version = ((Invoke-BuildCommand $python @('-I', '-c', $probe)) | Select-Object -Last 1).Trim()
+$pythonVersion = ((Invoke-BuildCommand $python @('-I', '-c', $probe)) | Select-Object -Last 1).Trim()
 $parent = Split-Path -Parent $output
 [void][IO.Directory]::CreateDirectory($parent)
 $staging = Join-Path $parent ('.deskdive-build-' + [Guid]::NewGuid().ToString('N'))
@@ -57,7 +57,7 @@ try {
     Expand-Archive -LiteralPath $embeddedZip -DestinationPath $runtime
     $runtimePython = Join-Path $runtime 'python.exe'
     $runtimeVersion = ((Invoke-BuildCommand $runtimePython @('-I', '-c', $probe)) | Select-Object -Last 1).Trim()
-    if ($runtimeVersion -ne $version) {
+    if ($runtimeVersion -ne $pythonVersion) {
         throw "The build and embedded interpreters need the same CPython major/minor version."
     }
 
@@ -78,7 +78,7 @@ try {
     }
     Invoke-BuildCommand $python $pipArguments
 
-    $pathFile = Join-Path $runtime ('python' + $version.Replace('.', '') + '._pth')
+    $pathFile = Join-Path $runtime ('python' + $pythonVersion.Replace('.', '') + '._pth')
     $runtimePaths = @(
         Get-Content -LiteralPath $pathFile | Where-Object { $_ -ne '#import site' -and $_ -ne 'import site' }
         'Lib\site-packages'
