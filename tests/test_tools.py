@@ -48,6 +48,36 @@ def test_click_converts_to_screen() -> None:
     assert calls == [("click", 1280, 720, "left", False)]
 
 
+def test_click_all_clicks_every_point_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools_mod, "_CLICK_GAP_S", 0)
+    ctx, calls = make_ctx()
+    result = asyncio.run(dispatch("click_all", {"points": [500, 500, 250, 0, 500, 500]}, ctx))
+    assert result == {"ok": True, "clicked": 3}
+    assert calls == [("click", 1280, 720), ("click", 640, 0), ("click", 1280, 720)]
+
+
+def test_click_all_stops_as_soon_as_the_user_interrupts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools_mod, "_CLICK_GAP_S", 0)
+    clicks: list[tuple[int, int]] = []
+
+    def click(x: int, y: int) -> None:
+        clicks.append((x, y))
+        ctx.superseded.set()
+
+    ctx, _ = make_ctx(click=click)
+    ctx.superseded.set()  # left over from an earlier interruption: must not stop this one
+    result = asyncio.run(dispatch("click_all", {"points": [0, 0, 500, 500]}, ctx))
+    assert result == {"error": "interrupted", "clicked": 1}
+    assert len(clicks) == 1
+
+
+@pytest.mark.parametrize("points", [[], [500], [1, 2, 3], "1,2"])
+def test_click_all_rejects_points_that_are_not_pairs(points: object) -> None:
+    ctx, calls = make_ctx()
+    assert asyncio.run(dispatch("click_all", {"points": points}, ctx))["error"] == "points_not_in_pairs"
+    assert calls == []
+
+
 def test_click_named_uses_the_exact_accessibility_target() -> None:
     ctx, calls = make_ctx(
         find_elements=lambda name, limit: [

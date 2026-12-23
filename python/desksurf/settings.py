@@ -8,6 +8,7 @@ DEFAULT_OPENAI_MODEL = "gpt-6.1-terra"
 DEFAULT_TRANSCRIBE_MODEL = "gpt-live-transcribe"
 DEFAULT_REASONING = "none"
 DEFAULT_RAYCAST_HOTKEY = "win+alt+space"
+_SPEEDS = {"standard", "fast"}
 _REASONING_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 
@@ -31,6 +32,7 @@ class Settings:
     openai_api_key: str | None = field(default=None, repr=False)  # enables live transcription
     transcribe_model: str = DEFAULT_TRANSCRIBE_MODEL
     reasoning: str = DEFAULT_REASONING
+    fast: bool = False  # OpenAI Fast mode: quicker replies at a higher price per token
 
     @property
     def provider(self) -> str:
@@ -74,6 +76,9 @@ class Settings:
         reasoning = read("DESKSURF_REASONING").lower() or DEFAULT_REASONING
         if reasoning not in _REASONING_LEVELS:
             raise SettingsError("DESKSURF_REASONING", f"DESKSURF_REASONING must be one of {', '.join(sorted(_REASONING_LEVELS))}.")
+        speed = read("DESKSURF_SPEED").lower() or "standard"
+        if speed not in _SPEEDS:
+            raise SettingsError("DESKSURF_SPEED", "DESKSURF_SPEED must be standard or fast.")
         default_model = DEFAULT_STANDARD_MODEL if backend == "standard" else DEFAULT_MODEL
         return cls(
             api_key=api_key,
@@ -84,4 +89,5 @@ class Settings:
             openai_api_key=openai_key,
             transcribe_model=read("DESKSURF_TRANSCRIBE_MODEL") or DEFAULT_TRANSCRIBE_MODEL,
             reasoning=reasoning,
+            fast=speed == "fast",
         )

@@ -213,6 +213,7 @@ internal sealed class WorkerClient : IAsyncDisposable
                 {
                     "DESKSURF_BACKEND" => "Select a backend compatible with the model.",
                     "DESKSURF_REASONING" => "Enter a valid reasoning level.",
+                    "DESKSURF_SPEED" => "Select standard or fast.",
                     "OPENAI_API_KEY" => "Set an OpenAI API key to use this model.",
                     "GEMINI_API_KEY" => "Set a Gemini API key to use this model.",
                     _ => "Check this setting and try again.",

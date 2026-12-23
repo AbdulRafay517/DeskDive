@@ -26,6 +26,7 @@ _SETTINGS = frozenset({
     "DESKSURF_RAYCAST_HOTKEY",
     "DESKSURF_TRANSCRIBE_MODEL",
     "DESKSURF_REASONING",
+    "DESKSURF_SPEED",
 })
 logger = logging.getLogger(__name__)
 

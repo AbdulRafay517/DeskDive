@@ -28,8 +28,9 @@ _MARK_S = 8.0
 _WAIT_MAX_S = 4.0
 _WAIT_HARD_MAX_S = 10.0
 _RAYCAST_OPEN_S = 0.35  # Raycast's window needs a moment before it takes typing
-_RAYCAST_RUN_S = 0.25
+_RAYCAST_RUN_S = 0.75  # and another to find results for what was typed
 _WAIT_POLL_S = 0.25
+_CLICK_GAP_S = 0.08  # between the clicks of click_all, so that the app takes each one in
 _THUMB = (64, 36)  # 20x20 px cells on a 1280x720 frame
 _CELL_DELTA = 24
 _CHANGED_CELLS = 6  # a spinner, caret or the cursor stays at or below this; a new button or dialog does not
@@ -122,6 +123,20 @@ TOOL_DECLARATIONS: list[dict] = [
             "double": {**_BOOL, "description": "true for a double click; default false"},
         },
         ["x", "y"],
+    ),
+    _decl(
+        "click_all",
+        "Click several points one after another, in order. Use it instead of one click per turn when every target is visible in "
+        "the latest screenshot and no click moves, covers or changes the later targets, such as several buttons, keys or "
+        "checkboxes of one window. The same point can appear more than once. The screenshot comes after the last click.",
+        {
+            "points": {
+                "type": "ARRAY",
+                "items": _INT,
+                "description": "The points as a flat list x1, y1, x2, y2, ... (0-1000), read from the latest screenshot",
+            },
+        },
+        ["points"],
     ),
     _decl(
         "click_named",
@@ -282,6 +297,22 @@ async def _click(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
     await ctx.to_thread(ctx.native.click, x, y, str(args.get("button", "left")), bool(args.get("double", False)))
     return {"ok": True}
+
+
+async def _click_all(args: Args, ctx: ToolContext) -> Result:
+    flat = args["points"]
+    if not isinstance(flat, list) or not flat or len(flat) % 2:
+        return {"error": "points_not_in_pairs"}
+    frame = _need_frame(ctx)
+    points = [frame_to_screen(float(x), float(y), frame) for x, y in zip(flat[0::2], flat[1::2])]
+    ctx.superseded.clear()
+    for i, (x, y) in enumerate(points):
+        if i:
+            await asyncio.sleep(_CLICK_GAP_S)
+            if ctx.superseded.is_set():
+                return {"error": "interrupted", "clicked": i}
+        await ctx.to_thread(ctx.native.click, x, y)
+    return {"ok": True, "clicked": len(points)}
 
 
 def _on_frame(x: int, y: int, frame: FrameLike) -> bool:
@@ -518,6 +549,7 @@ async def _raycast(args: Args, ctx: ToolContext) -> Result:
 _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
     "click": _click,
+    "click_all": _click_all,
     "click_named": _click_named,
     "scroll": _scroll,
     "press_keys": _press_keys,

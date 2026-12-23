@@ -32,6 +32,7 @@ _RESAMPLE_KERNEL = (np.sinc(_T / 3.0) * np.hanning(len(_T))).astype(np.float32)
 _RESAMPLE_KERNEL *= 3.0 / float(np.sum(_RESAMPLE_KERNEL))
 
 Sink = Callable[[Heard], None]
+OnWords = Callable[[str], None]  # the words so far, while the user is still speaking
 
 
 def to_realtime_rate(pcm: bytes) -> bytes:
@@ -63,7 +64,13 @@ def transcription_session(model: str, *, language: str | None = "en", prompt: st
     }
 
 
-async def hear_with_openai(api_key: str, model: str, sink: Sink) -> None:
+def settled_words(text: str) -> str:
+    """What was heard so far without the last word, which may still grow ("Not" -> "Notepad")."""
+    text = text.strip()
+    return text if text.endswith((".", "?", "!")) else text.rpartition(" ")[0]
+
+
+async def hear_with_openai(api_key: str, model: str, sink: Sink, on_words: OnWords | None = None) -> None:
     async with AsyncOpenAI(api_key=api_key) as client:
         while True:
             try:
@@ -72,7 +79,7 @@ async def hear_with_openai(api_key: str, model: str, sink: Sink) -> None:
                     logger.info("live transcription on", extra={"model": model})
                     async with asyncio.TaskGroup() as tg:
                         tg.create_task(_send_speech(conn))
-                        tg.create_task(_receive_transcripts(conn, sink))
+                        tg.create_task(_receive_transcripts(conn, sink, on_words))
             except* (OpenAIError, OSError, ConnectionClosed) as group:
                 logger.warning("live transcription dropped, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
             await asyncio.sleep(_RECONNECT_S)
@@ -82,6 +89,8 @@ async def _send_speech(conn) -> None:
     sent = 0
     async with aclosing(speech_events()) as events:
         async for kind, pcm in events:
+            if kind != "audio":
+                logger.info("speech started" if kind == "start" else "speech ended")
             audio = to_realtime_rate(pcm)
             if audio:
                 await conn.input_audio_buffer.append(audio=base64.b64encode(audio).decode())
@@ -94,13 +103,21 @@ async def _send_speech(conn) -> None:
                 sent = 0
 
 
-async def _receive_transcripts(conn, sink: Sink) -> None:
+async def _receive_transcripts(conn, sink: Sink, on_words: OnWords | None = None) -> None:
+    so_far: dict[str, str] = {}
     async for event in conn:
-        if event.type == "conversation.item.input_audio_transcription.completed":
+        if event.type == "conversation.item.input_audio_transcription.delta":
+            so_far[event.item_id] = so_far.get(event.item_id, "") + event.delta
+            if on_words is not None:
+                on_words(settled_words(so_far[event.item_id]))
+        elif event.type == "conversation.item.input_audio_transcription.completed":
+            so_far.pop(event.item_id, None)
             text = event.transcript.strip()
             if text:
-                logger.info("heard", extra={"text": text})
+                logger.info("heard", extra={"text": text, "words": len(text.split())})
                 sink(Heard(text=text))
+            elif on_words is not None:
+                on_words("")
         elif event.type == "error":
             logger.warning("live transcription error", extra={"error": event.error.message})
 

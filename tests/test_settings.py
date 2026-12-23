@@ -87,3 +87,14 @@ def test_browser_connection_exception_does_not_log_url(monkeypatch, caplog) -> N
 
     assert "cannot reach the Brave MCP bridge" in caplog.text
     assert sentinel not in caplog.text
+
+
+@pytest.mark.parametrize(("value", "fast"), [("", False), ("standard", False), ("Fast", True)])
+def test_speed_setting(value: str, fast: bool) -> None:
+    assert Settings.from_values({"DESKSURF_SPEED": value}, environ={}, require_credentials=False).fast is fast
+
+
+def test_invalid_speed_names_its_field() -> None:
+    with pytest.raises(SettingsError) as caught:
+        Settings.from_values({"DESKSURF_SPEED": "warp"}, environ={}, require_credentials=False)
+    assert caught.value.field == "DESKSURF_SPEED"

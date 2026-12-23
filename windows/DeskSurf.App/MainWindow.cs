@@ -16,6 +16,7 @@ public sealed class MainWindow : Window
     private const string ModelKey = "DESKSURF_MODEL";
     private const string BackendKey = "DESKSURF_BACKEND";
     private const string ReasoningKey = "DESKSURF_REASONING";
+    private const string SpeedKey = "DESKSURF_SPEED";
     private const string TranscribeKey = "DESKSURF_TRANSCRIBE_MODEL";
     private const string HotkeyKey = "DESKSURF_RAYCAST_HOTKEY";
     private const string OpenAiKey = "OPENAI_API_KEY";
@@ -52,6 +53,8 @@ public sealed class MainWindow : Window
     private readonly ComboBox _reasoning = Choices(
         new("Automatic", ""), new("None", "none"), new("Minimal", "minimal"), new("Low", "low"),
         new("Medium", "medium"), new("High", "high"), new("Extra high", "xhigh"), new("Maximum", "max"));
+    private readonly ComboBox _speed = Choices(
+        new("Automatic (standard)", ""), new("Standard", "standard"), new("Fast (higher price)", "fast"));
     private readonly ComboBox _transcribe = new() { IsEditable = true, Width = 280, PlaceholderText = "Automatic" };
     private readonly TextBox _hotkey = new() { Width = 280, PlaceholderText = "Default (Win+Alt+Space)" };
     private readonly TextBlock _modelStatus = new();
@@ -126,6 +129,7 @@ public sealed class MainWindow : Window
         _backendCard = Card("\uE968", "Connection", Caption("Live streams voice and screen; Standard works with every model."), _backend);
         form.Children.Add(_backendCard);
         form.Children.Add(Card("\uE9D9", "Reasoning", Caption("Higher levels think longer before acting."), _reasoning));
+        form.Children.Add(Card("\uEC4A", "Speed", Caption("OpenAI only. Fast mode replies sooner and costs more per token."), _speed));
 
         Section(form, "Voice and shortcuts");
         form.Children.Add(Card("\uE720", "Transcription model", Caption("Uses your OpenAI key. Leave on Automatic unless you need a specific model."), _transcribe));
@@ -164,6 +168,7 @@ public sealed class MainWindow : Window
         _fields[ModelKey] = _model;
         _fields[BackendKey] = _backend;
         _fields[ReasoningKey] = _reasoning;
+        _fields[SpeedKey] = _speed;
         _fields[TranscribeKey] = _transcribe;
         _fields[HotkeyKey] = _hotkey;
 
@@ -344,11 +349,13 @@ public sealed class MainWindow : Window
             Select(_provider, model.Length == 0 ? "" : model.StartsWith("gpt-", StringComparison.Ordinal) ? "openai" : "gemini");
             Select(_backend, Saved(BackendKey));
             Select(_reasoning, Saved(ReasoningKey));
+            Select(_speed, Saved(SpeedKey));
             _transcribe.Text = Saved(TranscribeKey);
             _hotkey.Text = Saved(HotkeyKey);
             ShowEnvironmentDefault(_provider, ModelKey);
             ShowEnvironmentDefault(_backend, BackendKey);
             ShowEnvironmentDefault(_reasoning, ReasoningKey);
+            ShowEnvironmentDefault(_speed, SpeedKey);
             if (Environment.GetEnvironmentVariable(TranscribeKey) is { Length: > 0 } transcribe)
                 _transcribe.PlaceholderText = $"Environment: {transcribe}";
             if (Environment.GetEnvironmentVariable(HotkeyKey) is { Length: > 0 } hotkey)
@@ -588,6 +595,7 @@ public sealed class MainWindow : Window
             SetOrRemove(draft, ModelKey, model);
             SetOrRemove(draft, BackendKey, provider == "gemini" ? SelectedValue(_backend) : string.Empty);
             SetOrRemove(draft, ReasoningKey, SelectedValue(_reasoning));
+            SetOrRemove(draft, SpeedKey, SelectedValue(_speed));
             SetOrRemove(draft, TranscribeKey, _transcribe.Text);
             SetOrRemove(draft, HotkeyKey, _hotkey.Text);
 

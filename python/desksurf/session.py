@@ -474,7 +474,13 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
 
     async def listen() -> None:
         if settings.openai_api_key:
-            await hear_with_openai(settings.openai_api_key, settings.transcribe_model, agent.heard)
+            await hear_with_openai(
+                settings.openai_api_key,
+                settings.transcribe_model,
+                agent.heard,
+                # Starting early costs an extra request per command, which Gemini's per-minute quotas cannot spare.
+                agent.hearing if settings.provider == "openai" else None,
+            )
         else:
             await hear_audio(agent.heard)
 
@@ -491,6 +497,7 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
                 tg.create_task(_frame_loop(None, ctx))
                 tg.create_task(listen())
                 tg.create_task(events())
+                tg.create_task(brain.warm())
                 tg.create_task(agent.run())
         except* _Cancel:
             logger.info("cancelled by user (Esc Esc)")
@@ -505,6 +512,7 @@ async def run(settings: Settings, *, control: SessionControl | None = None) -> N
         "model": settings.model,
         **({
             "reasoning": settings.reasoning,
+            "fast": settings.fast,
             "transcription": settings.transcribe_model if settings.openai_api_key else "native",
         } if settings.backend == "standard" else {}),
     })
