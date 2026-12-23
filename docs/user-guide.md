@@ -81,6 +81,7 @@ Right-click the tray icon and choose **Settings**. Changes apply to the next ses
 | Model | The model DeskSurf uses. The list comes from your provider. You can type a model name. |
 | Connection | Gemini only. **Live** streams voice and screen. **Standard** works with every model. |
 | Reasoning | How long the model thinks before acting. Higher levels are slower and cost more. |
+| Speed | OpenAI only. Fast mode replies sooner and costs more per token. The default is standard. |
 | Transcription model | The OpenAI model that turns your speech into text. Leave it on Automatic. |
 | Raycast hotkey | The shortcut DeskSurf presses to open Raycast. The default is `Win+Alt+Space`. |
 | Gemini API key, OpenAI API key | Saved encrypted for your Windows account. Use the **⋯** menu to remove a key or use an environment variable instead. |
@@ -99,6 +100,7 @@ Each setting can come from an environment variable instead. A value saved in Set
 | `DESKSURF_MODEL` | Model, for example `gpt-6.1-terra` or `gemini-4-live` |
 | `DESKSURF_BACKEND` | `live` or `standard` |
 | `DESKSURF_REASONING` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
+| `DESKSURF_SPEED` | `standard` or `fast` (OpenAI Fast mode, billed at a higher price per token) |
 | `DESKSURF_TRANSCRIBE_MODEL` | Transcription model |
 | `DESKSURF_RAYCAST_HOTKEY` | Raycast hotkey, for example `win+alt+space` |
 | `DESKSURF_BROWSER_MCP_URL` | Browser MCP URL |
@@ -135,6 +137,7 @@ Still stuck? [Open an issue](https://github.com/AbdulRafay517/DeskSurf/issues/ne
 ## Privacy
 
 - DeskSurf sends your voice and screenshots of your primary monitor to the provider you chose, only while the tray dot is red. That provider's terms and privacy policy apply.
+- DeskSurf keeps a timing log on your PC at `%LOCALAPPDATA%\DeskSurf\logs\timing.log`. It records which tools ran and how long each step took, never what you said, typed or saw. It is not sent anywhere.
 - API keys are encrypted with Windows Data Protection for your account and stored in `%LOCALAPPDATA%\DeskSurf\settings.json`.
 - DeskSurf collects no telemetry. Its only other network request is the update check against this project's GitHub releases.
 - The agent cannot see its own on-screen ink. Overlays are excluded from screen capture.

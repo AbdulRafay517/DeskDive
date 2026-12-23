@@ -10,7 +10,7 @@ internal sealed class SettingsDraft
 {
     internal static readonly string[] TextFields =
     [
-        "DESKSURF_MODEL", "DESKSURF_BACKEND", "DESKSURF_REASONING",
+        "DESKSURF_MODEL", "DESKSURF_BACKEND", "DESKSURF_REASONING", "DESKSURF_SPEED",
         "DESKSURF_TRANSCRIBE_MODEL", "DESKSURF_RAYCAST_HOTKEY",
     ];
 

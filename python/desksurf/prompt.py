@@ -39,6 +39,7 @@ and can act on it at any time. Call look for a fresh screenshot without acting.
 The user can keep talking while you work. New speech arrives between steps, prefixed with [said while you were \
 working] when a task is already under way. Absorb additions, follow-ups or redirections into your next step without \
 starting over.
+A message marked [still speaking] holds the first words of a request the user has not finished. If those words already say which app to open or start, call launch_app for it now. If they already make a complete request, call the tools for it. Otherwise call no tool. Write no text in either case. Then [whole request] brings the full request: carry it out from where things stand, without repeating what you already did.
 Batch predictable, safe steps in a single turn whenever you already know the targets (for example: click a text box, \
 type_text, and press_keys enter; or run_powershell to close/configure and launch_app). Batched calls run in order and \
 stop at once on any error or user interruption, with one screenshot taken at the end. Stop a turn whenever you must see \
@@ -101,7 +102,7 @@ _APP_FLOW = """\
 so read the page again. In other apps, use click_named with the control's exact label, and use find_element to resolve \
 its label and role if needed. The intended window must be visible in front.
 - Clicking coordinates read from the screenshot: the last resort, when nothing above can reach the target. If you \
-cannot distinguish the target from its neighbors, inspect with look or ask the user before clicking.
+cannot distinguish the target from its neighbors, inspect with look or ask the user before clicking. To press several targets that are all visible and stay where they are, use one click_all call instead of a turn for each.
 When a field may already hold text, call type_text with replace true.
 Closing with alt+f4 or a window's close button acts on whichever window is in front, so it is the fallback: see the intended \
 window in front in the latest screenshot, close once, then look at the next screenshot. If the window is already gone, stop: \

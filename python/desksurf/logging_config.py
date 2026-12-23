@@ -1,10 +1,20 @@
 import json
 import logging
 import sys
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 _STD_ATTRS = set(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
 # These log every request URL at INFO, and the browser bridge URL carries a secret.
 _URL_LOGGERS = ("httpx", "httpx2", "httpcore", "mcp")
+
+# The timing log is a file on the user's disk, so it holds only what is listed here: never words, paths or errors.
+_TIMED = frozenset({"model selected", "speech started", "speech ended", "heard", "early start", "model reply", "tool call", "step"})
+_TIMING_FIELDS = (
+    "model", "fast", "words", "first_call_ms", "total_ms", "sent_items", "input_tokens", "cached_tokens", "service_tier",
+    "tool", "ran_ms", "calls",
+)
+_TIMING_LOG_BYTES = 1_000_000
 
 
 class _JsonFormatter(logging.Formatter):
@@ -21,9 +31,28 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(entry, default=str, ensure_ascii=False)
 
 
-def setup_logging(level: int = logging.INFO) -> None:
+class _TimingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        fields = {name: vars(record)[name] for name in _TIMING_FIELDS if name in vars(record)}
+        return json.dumps({"ts": self.formatTime(record), "msg": record.msg, **fields}, default=str)
+
+
+def _timing_handler(path: Path) -> logging.Handler:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=_TIMING_LOG_BYTES, backupCount=1, encoding="utf-8")
+    handler.setFormatter(_TimingFormatter())
+    handler.addFilter(lambda record: record.msg in _TIMED)
+    return handler
+
+
+def setup_logging(level: int = logging.INFO, *, timing_log: Path | None = None) -> None:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(_JsonFormatter())
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    if timing_log is not None:
+        try:
+            logging.getLogger().addHandler(_timing_handler(timing_log))
+        except OSError as error:
+            logging.getLogger(__name__).warning("no timing log", extra={"error_type": type(error).__name__})
     for name in _URL_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)

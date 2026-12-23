@@ -55,6 +55,7 @@ fn start(py: Python<'_>) -> PyResult<()> {
 #[pyfunction]
 fn stop(py: Python<'_>) -> PyResult<()> {
     py.detach(|| {
+        input::finish_paste();
         overlay::stop_overlay()
             .and(capture::stop_capture())
             .and(hooks::stop_hooks())

@@ -1,5 +1,6 @@
 use std::mem::size_of;
-use std::thread::sleep;
+use std::sync::Mutex;
+use std::thread::{self, sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyRuntimeError;
@@ -234,6 +235,33 @@ fn click_inner(x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail> {
     Ok(())
 }
 
+// The pending restore of the user's clipboard after a paste.
+static RESTORE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+// Waits until the user's clipboard is back.
+pub fn finish_paste() {
+    let mut pending = RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(restore) = pending.take() {
+        let _ = restore.join();
+    }
+}
+
+fn uses_clipboard(vks: &[u16]) -> bool {
+    let with_modifier = vks.contains(&0x11) || vks.contains(&0x5B);
+    with_modifier && matches!(vks.last(), Some(0x43 | 0x56 | 0x58))
+}
+
+fn restore_clipboard(cb: &mut arboard::Clipboard, pasted: &str, old: Option<String>) {
+    // Something copied since the paste is newer than what we saved, so it stays.
+    if cb.get_text().ok().as_deref() != Some(pasted) {
+        return;
+    }
+    let _ = match old {
+        Some(text) => cb.set_text(text),
+        None => cb.clear(),
+    };
+}
+
 #[cfg(test)]
 fn swap_paste(text: &str, paste: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     swap_paste_guarded(text, |cb, text| cb.set_text(text).map_err(|e| e.to_string()), paste)
@@ -244,20 +272,25 @@ fn swap_paste_guarded<E: From<String>>(
     write: impl FnOnce(&mut arboard::Clipboard, &str) -> Result<(), E>,
     paste: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
+    finish_paste();
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     // ponytail: only text is preserved; an image or file list on the clipboard is cleared.
     let old = cb.get_text().ok();
     write(&mut cb, text)?;
-    let pasted = paste();
-    // ponytail: fixed settle time; a target slower than 500 ms may paste the old clipboard.
-    // Upgrade path: poll for the paste before restoring.
-    sleep(PASTE_SETTLE);
-    let restored = match old {
-        Some(t) => cb.set_text(t),
-        None => cb.clear(),
-    };
-    pasted?;
-    Ok(restored.map_err(|e| e.to_string())?)
+    if let Err(e) = paste() {
+        restore_clipboard(&mut cb, text, old);
+        return Err(e);
+    }
+    let text = text.to_owned();
+    // The agent moves on while the target app reads the clipboard.
+    let restore = thread::spawn(move || {
+        // ponytail: fixed settle time; a target slower than 500 ms may paste the old clipboard.
+        // Upgrade path: poll for the paste before restoring.
+        sleep(PASTE_SETTLE);
+        restore_clipboard(&mut cb, &text, old);
+    });
+    *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(restore);
+    Ok(())
 }
 
 #[pyfunction]
@@ -281,6 +314,9 @@ pub fn scroll(py: Python<'_>, x: i32, y: i32, notches: i32) -> PyResult<()> {
 pub fn press_keys(py: Python<'_>, combo: &str) -> PyResult<()> {
     py.detach(|| {
         let vks = parse_combo(combo)?;
+        if uses_clipboard(&vks) {
+            finish_paste();
+        }
         wait_for_user();
         press_vks(&vks)
     })
@@ -330,6 +366,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, "héllo\n😀");
+        finish_paste();
         assert_eq!(cb.get_text().unwrap(), "original");
+
+        // Text copied right after a paste survives the restore. Same test, because the clipboard is shared.
+        swap_paste("pasted", || Ok(())).unwrap();
+        cb.set_text("copied since").unwrap();
+        finish_paste();
+        assert_eq!(cb.get_text().unwrap(), "copied since");
+
+        cb.set_text("original").unwrap();
+        assert!(swap_paste("failed", || Err("blocked".into())).is_err());
+        assert_eq!(cb.get_text().unwrap(), "original");
+    }
+
+    #[test]
+    fn clipboard_combos() {
+        for combo in ["ctrl+c", "ctrl+shift+v", "ctrl+x", "win+v"] {
+            assert!(uses_clipboard(&parse_combo(combo).unwrap()), "{combo}");
+        }
+        for combo in ["ctrl+enter", "enter", "v", "ctrl+a"] {
+            assert!(!uses_clipboard(&parse_combo(combo).unwrap()), "{combo}");
+        }
     }
 }

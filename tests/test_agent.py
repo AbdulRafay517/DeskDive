@@ -1,25 +1,44 @@
 import asyncio
+import io
+import time
+from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from desksurf import agent as agent_mod
+from desksurf import brains as brains_mod
 from desksurf.agent import Agent
+from desksurf.apps import StartApp
 from desksurf.brains import (
+    CHAIN_SCREENSHOTS,
     KEEP_SCREENSHOTS,
     Call,
+    GeminiBrain,
     Heard,
     OpenAIBrain,
     Outcome,
-    Reply,
     openai_tool,
     retry_delay,
 )
 from desksurf.coords import FrameLike
-from desksurf.ear import to_realtime_rate, transcription_session
+from desksurf.ear import (
+    _receive_transcripts,
+    settled_words,
+    to_realtime_rate,
+    transcription_session,
+)
 from desksurf.settings import DEFAULT_OPENAI_MODEL, Settings
 from desksurf.tools import ToolContext
-from google.genai import errors
+from google.genai import errors, types
+from PIL import Image
+from websockets.exceptions import ConnectionClosedError
+
+
+@dataclass(frozen=True)
+class Reply:
+    text: str
+    calls: list[Call]
 
 
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
@@ -61,14 +80,19 @@ class FakeBrain:
         self.handler = handler
         self.events: list[tuple[str, Any]] = []
 
+    async def warm(self) -> None:
+        pass
+
     def hear(self, heard: list[Heard], notes: list[str], jpeg: bytes | None) -> None:
         self.events.append(("hear", ([h.text for h in heard], notes, jpeg)))
 
     def results(self, outcomes: list[Outcome]) -> None:
         self.events.append(("results", [(o.call.name, o.result, o.jpeg) for o in outcomes]))
 
-    async def think(self, on_text) -> Reply:
-        return await self.handler(self.events, on_text)
+    async def think(self, on_text, on_call) -> None:
+        reply = await self.handler(self.events, on_text)
+        for call in reply.calls:
+            on_call(call)
 
     async def close(self) -> None:
         pass
@@ -373,8 +397,8 @@ def test_agent_emits_live_status_captions_during_steps_and_waits(monkeypatch: py
     asyncio.run(scenario())
     assert native_calls["captions"] == [
         "Thinking...",
-        "Step 1/2: Running command...",
-        "Step 2/2: Waiting for screen...",
+        "Running command...",
+        "Step 2: Waiting for screen...",
         "Working...",
         "All set.",
     ]
@@ -430,3 +454,580 @@ def test_agent_anchors_status_caption_near_click_target(monkeypatch: pytest.Monk
     reply_calls = [c for c in native_calls["overlay_calls"] if c[0] == "Clicked."]
     assert len(reply_calls) == 1
     assert reply_calls[0][2] == {"kind": "reply"}
+
+
+class StreamingBrain(FakeBrain):
+    """Hands each call over while the reply is still being written; handler(step, on_call) writes it."""
+
+    async def think(self, on_text, on_call) -> None:
+        await self.handler(sum(kind == "results" for kind, _ in self.events), on_call)
+
+
+def _run_agent(brain: FakeBrain, ctx: ToolContext, script) -> None:
+    async def scenario() -> None:
+        agent = Agent(brain, ctx)
+        worker = asyncio.create_task(agent.run())
+        try:
+            await asyncio.wait_for(script(agent), timeout=2.0)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def _fake_dispatch(monkeypatch: pytest.MonkeyPatch, on_call=None) -> list[str]:
+    dispatched: list[str] = []
+
+    async def dispatch(name: str, args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
+        dispatched.append(name)
+        if on_call is not None:
+            on_call(name)
+        return {"ok": True}
+
+    monkeypatch.setattr(agent_mod, "dispatch", dispatch)
+    return dispatched
+
+
+def test_agent_acts_while_the_reply_is_still_arriving(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)
+    acted, done = asyncio.Event(), asyncio.Event()
+    dispatched = _fake_dispatch(monkeypatch, lambda name: acted.set())
+
+    async def handle(step, on_call) -> None:
+        if step == 0:
+            on_call(Call("c1", "click", {"x": 1, "y": 1}))
+            await acted.wait()  # deadlocks unless the click runs before the reply ends
+            on_call(Call("c2", "press_keys", {"combo": "enter"}))
+        else:
+            done.set()
+
+    async def script(agent: Agent) -> None:
+        agent.heard(Heard(text="go"))
+        await done.wait()
+
+    _run_agent(StreamingBrain(handle), _ctx(b"before"), script)
+    assert dispatched == ["click", "press_keys"]
+
+
+def test_stop_mid_reply_skips_later_calls_and_keeps_the_ones_that_ran(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)
+    acted = asyncio.Event()
+    dispatched = _fake_dispatch(monkeypatch, lambda name: acted.set())
+
+    async def handle(step, on_call) -> None:
+        on_call(Call("c1", "click", {"x": 1, "y": 1}))
+        await asyncio.Future()
+
+    brain = StreamingBrain(handle)
+
+    async def script(agent: Agent) -> None:
+        agent.heard(Heard(text="go"))
+        await acted.wait()
+        agent.heard(Heard(text="stop"))
+        while agent.busy:
+            await asyncio.sleep(0.01)
+
+    _run_agent(brain, _ctx(b"before"), script)
+    assert dispatched == ["click"]
+    assert brain.events[1] == ("results", [("click", {"ok": True}, b"after")])
+
+
+def test_stop_during_the_screenshot_before_an_action_prevents_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)
+    monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.35)
+    dispatched = _fake_dispatch(monkeypatch)
+    agents: list[Agent] = []
+
+    async def grab(self: Agent) -> bytes:
+        agents[0].heard(Heard(text="stop"))
+        return b""
+
+    monkeypatch.setattr(Agent, "_grab", grab)
+
+    async def handle(step, on_call) -> None:
+        on_call(Call("c1", "click", {"x": 1, "y": 1}))
+
+    async def script(agent: Agent) -> None:
+        agents.append(agent)
+        agent.heard(Heard(text="go"))
+        await asyncio.sleep(0.05)
+        assert not agent.busy
+
+    _run_agent(StreamingBrain(handle), _ctx(b"before"), script)
+    assert dispatched == []
+
+
+def test_task_goes_on_when_the_request_fails_after_a_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)
+    done = asyncio.Event()
+    dispatched = _fake_dispatch(monkeypatch)
+
+    async def handle(step, on_call) -> None:
+        if step == 0:
+            on_call(Call("c1", "click", {"x": 1, "y": 1}))
+            raise RuntimeError("dropped")
+        done.set()
+
+    async def script(agent: Agent) -> None:
+        agent.heard(Heard(text="go"))
+        await done.wait()
+
+    _run_agent(StreamingBrain(handle), _ctx(b"before"), script)
+    assert dispatched == ["click"]
+
+
+def _screen(shade: int) -> bytes:
+    out = io.BytesIO()
+    Image.new("RGB", (640, 360), (shade, shade, shade)).save(out, "JPEG")
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("screens", "early"),
+    [([200, 200], True), ([0, 0], False), ([60, 120, 180, 240], False)],
+    ids=["reacted and settled", "no reaction yet", "still changing"],
+)
+def test_settle_ends_early_only_after_a_finished_change(monkeypatch: pytest.MonkeyPatch, screens: list[int], early: bool) -> None:
+    frames = [_screen(s) for s in screens]
+    calls = 0
+
+    def capture() -> SimpleNamespace:
+        nonlocal calls
+        frame = frames[calls % len(frames)]
+        calls += 1
+        return SimpleNamespace(jpeg=frame)
+
+    monkeypatch.setattr(agent_mod, "_native", SimpleNamespace(capture_frame=capture))
+
+    async def scenario() -> float:
+        started = time.monotonic()
+        await Agent(FakeBrain(None), _ctx())._settle(_screen(0), started + 0.6)
+        return time.monotonic() - started
+
+    assert (asyncio.run(scenario()) < 0.5) is early
+
+
+class _Item(SimpleNamespace):
+    def model_dump(self, **_: Any) -> dict[str, Any]:
+        return dict(vars(self))
+
+
+def _call_item(call_id: str) -> SimpleNamespace:
+    item = _Item(type="function_call", call_id=call_id, name="look", arguments="{}", status="completed")
+    return SimpleNamespace(type="response.output_item.done", item=item)
+
+
+def _other_item(kind: str) -> SimpleNamespace:
+    return SimpleNamespace(type="response.output_item.done", item=_Item(type=kind))
+
+
+def _completed(response_id: str) -> SimpleNamespace:
+    return SimpleNamespace(type="response.completed", response=SimpleNamespace(id=response_id, usage=None, service_tier=None))
+
+
+class _FakeOpenAI:
+    """Plays one script of events per connection. An exception is raised; None waits forever."""
+
+    def __init__(self, *connections: list[Any]) -> None:
+        self.scripts = list(connections)
+        self.sent: list[dict[str, Any]] = []
+        self.closed = 0
+        self.responses = SimpleNamespace(connect=self._connect)
+
+    def _connect(self, **_: Any) -> Any:
+        script = iter(self.scripts.pop(0))
+
+        async def recv() -> Any:
+            event = next(script)
+            if event is None:
+                await asyncio.Future()
+            if isinstance(event, Exception):
+                raise event
+            return event
+
+        async def send(request: dict[str, Any]) -> None:
+            self.sent.append(request)
+
+        async def close() -> None:
+            self.closed += 1
+
+        async def enter() -> Any:
+            return SimpleNamespace(recv=recv, send=send, close=close)
+
+        return SimpleNamespace(enter=enter)
+
+
+def _openai(client: _FakeOpenAI, **kwargs: Any) -> OpenAIBrain:
+    return OpenAIBrain(cast(Any, client), "gpt-6.1-terra", "sys", [], "none", **kwargs)
+
+
+def _ignore(_: Any) -> None:
+    pass
+
+
+def test_openai_sends_only_new_items_on_an_open_connection() -> None:
+    client = _FakeOpenAI([_call_item("c1"), _completed("r1"), _completed("r2")])
+    brain = _openai(client)
+    calls: list[Call] = []
+
+    async def scenario() -> None:
+        brain.hear([Heard(text="hi")], [], b"img")
+        await brain.think(_ignore, calls.append)
+        brain.results([Outcome(calls[0], {"ok": True})])
+        await brain.think(_ignore, calls.append)
+
+    asyncio.run(scenario())
+    assert calls == [Call("c1", "look", {})]
+    first, second = client.sent
+    assert "previous_response_id" not in first and "service_tier" not in first
+    assert second["previous_response_id"] == "r1"
+    assert [item["type"] for item in second["input"]] == ["function_call_output"]
+
+
+def test_openai_fast_mode_and_compaction_are_requested() -> None:
+    client = _FakeOpenAI([_completed("r1")])
+    brain = _openai(client, fast=True)
+    brain.hear([Heard(text="hi")], [], None)
+    asyncio.run(brain.think(_ignore, _ignore))
+    assert client.sent[0]["service_tier"] == "priority"
+    assert client.sent[0]["context_management"][0]["compact_threshold"] < 250_000
+
+
+def test_openai_resends_the_history_after_a_dropped_connection() -> None:
+    client = _FakeOpenAI([_completed("r1"), ConnectionClosedError(None, None)], [_completed("r2")])
+    brain = _openai(client)
+
+    async def scenario() -> None:
+        for text in ("one", "two"):
+            brain.hear([Heard(text=text)], [], None)
+            await brain.think(_ignore, _ignore)
+
+    asyncio.run(scenario())
+    assert client.sent[1]["previous_response_id"] == "r1"
+    assert "previous_response_id" not in client.sent[2]
+    assert len(client.sent[2]["input"]) == 2
+
+
+def test_openai_does_not_retry_once_a_call_was_handed_over() -> None:
+    client = _FakeOpenAI([_other_item("reasoning"), _call_item("c1"), _other_item("reasoning"), ConnectionClosedError(None, None)])
+    brain = _openai(client)
+    brain.hear([Heard(text="hi")], [], None)
+    calls: list[Call] = []
+    with pytest.raises(ConnectionClosedError):
+        asyncio.run(brain.think(_ignore, calls.append))
+    assert len(calls) == len(client.sent) == 1
+    # The trailing reasoning item is dropped: the API rejects reasoning without the item it led to.
+    assert [item.get("type") for item in brain.items] == [None, "reasoning", "function_call"]
+
+
+def test_openai_cancel_keeps_history_valid_and_drops_the_connection() -> None:
+    client = _FakeOpenAI([_call_item("c1"), None])
+    brain = _openai(client)
+    brain.hear([Heard(text="hi")], [], None)
+
+    async def scenario() -> None:
+        handed = asyncio.Event()
+        task = asyncio.create_task(brain.think(_ignore, lambda call: handed.set()))
+        await handed.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert client.closed == 1
+    assert [item.get("type") for item in brain.items] == [None, "function_call"]
+
+
+def test_openai_compaction_replaces_older_history() -> None:
+    client = _FakeOpenAI([_other_item("compaction"), _call_item("c1"), _completed("r1")])
+    brain = _openai(client)
+    brain.hear([Heard(text="long story")], [], b"img")
+    asyncio.run(brain.think(_ignore, _ignore))
+    assert [item["type"] for item in brain.items] == ["compaction", "function_call"]
+
+
+def test_openai_starts_over_before_screenshots_pile_up() -> None:
+    client = _FakeOpenAI([_completed(f"r{i}") for i in range(CHAIN_SCREENSHOTS + 1)])
+    brain = _openai(client)
+
+    async def scenario() -> None:
+        for i in range(CHAIN_SCREENSHOTS + 1):
+            brain.hear([Heard(text=str(i))], [], b"img")
+            await brain.think(_ignore, _ignore)
+
+    asyncio.run(scenario())
+    assert all("previous_response_id" in request for request in client.sent[1:-1])
+    last = client.sent[-1]
+    assert "previous_response_id" not in last
+    images = [part for item in last["input"] for part in item["content"] if part["type"] == "input_image"]
+    assert len(images) == KEEP_SCREENSHOTS
+
+
+def test_openai_cuts_oversized_tool_results() -> None:
+    brain = _openai(_FakeOpenAI())
+    brain.results([Outcome(Call("c1", "read_page", {}), {"result": "x" * 1_000_000})])
+    assert len(brain.items[0]["output"][0]["text"]) < 61_000
+
+
+def test_openai_retries_an_overloaded_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(brains_mod, "_RETRY_AFTER_S", (0.0, 0.0))
+    error = SimpleNamespace(message="overloaded", code="server_is_overloaded")
+    overloaded = SimpleNamespace(type="error", error=error, status=503)
+    client = _FakeOpenAI([overloaded], [overloaded], [_completed("r1")])
+    brain = _openai(client)
+    brain.hear([Heard(text="hi")], [], None)
+    asyncio.run(brain.think(_ignore, _ignore))
+    assert len(client.sent) == 3
+
+
+def test_openai_does_not_retry_a_rejected_request() -> None:
+    error = SimpleNamespace(message="bad request", code="invalid_value")
+    client = _FakeOpenAI([SimpleNamespace(type="error", error=error, status=400)])
+    brain = _openai(client)
+    brain.hear([Heard(text="hi")], [], None)
+    with pytest.raises(brains_mod.ModelError):
+        asyncio.run(brain.think(_ignore, _ignore))
+    assert len(client.sent) == 1
+
+
+def test_openai_warm_opens_the_connection_the_first_request_uses() -> None:
+    client = _FakeOpenAI([_completed("r1")])
+    brain = _openai(client)
+
+    async def scenario() -> None:
+        await brain.warm()
+        assert client.scripts == []
+        brain.hear([Heard(text="hi")], [], None)
+        await brain.think(_ignore, _ignore)
+
+    asyncio.run(scenario())
+    assert len(client.sent) == 1
+
+
+def test_openai_warm_failure_is_not_fatal() -> None:
+    brain = _openai(_FakeOpenAI())  # no connection to give out
+    asyncio.run(brain.warm())
+
+
+@pytest.mark.parametrize(("heard_so_far", "settled"), [
+    ("", ""),
+    ("Open", ""),
+    ("Open Not", "Open"),  # "Not" may still become "Notepad"
+    ("Open Notepad and", "Open Notepad"),
+    ("Open Notepad.", "Open Notepad."),
+])
+def test_only_finished_words_are_used_early(heard_so_far: str, settled: str) -> None:
+    assert settled_words(heard_so_far) == settled
+
+
+def test_words_are_passed_on_while_the_user_speaks() -> None:
+    kind = "conversation.item.input_audio_transcription."
+    seen: list[str] = []
+
+    async def events():
+        for word in ("Open", " Notepad", " and", " type"):
+            yield SimpleNamespace(type=kind + "delta", item_id="a", delta=word)
+        yield SimpleNamespace(type=kind + "completed", item_id="a", transcript="Open Notepad and type hi.")
+        yield SimpleNamespace(type=kind + "delta", item_id="b", delta="Hm")
+        yield SimpleNamespace(type=kind + "completed", item_id="b", transcript=" ")
+
+    asyncio.run(_receive_transcripts(events(), lambda h: seen.append(f"final: {h.text}"), seen.append))
+    # A transcript that turns out empty clears what was heard, so nothing keeps waiting for it.
+    assert seen == ["", "Open", "Open Notepad", "Open Notepad and", "final: Open Notepad and type hi.", "", ""]
+
+
+EARLY_APPS = [StartApp("Notepad", "np"), StartApp("Visual Studio", "vs"), StartApp("Visual Studio Code", "vsc")]
+
+
+def _early(monkeypatch: pytest.MonkeyPatch, first: list[Call], script) -> tuple[list[str], FakeBrain]:
+    """Runs a script against an agent whose first reply makes the given calls and whose later replies make none."""
+    _fake_native(monkeypatch)
+    dispatched = _fake_dispatch(monkeypatch)
+
+    async def handle(events, on_text):
+        thinks = sum(kind == "think" for kind, _ in events)
+        events.append(("think", None))
+        return Reply("", [] if thinks else first)
+
+    brain = FakeBrain(handle)
+    ctx = _ctx(b"screen")
+    ctx.apps = EARLY_APPS
+    _run_agent(brain, ctx, script)
+    return dispatched, brain
+
+
+def _said_to(brain: FakeBrain) -> list[str]:
+    return [text for kind, value in brain.events if kind == "hear" for text in (*value[1], *value[0])]
+
+
+LAUNCH = Call("c1", "launch_app", {"name": "Notepad"})
+TYPE = Call("c2", "type_text", {"text": "hello"})
+
+
+def test_an_app_opens_while_the_user_is_still_talking(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def script(agent: Agent) -> None:
+        agent.hearing("Open Notepad and")
+        await asyncio.sleep(0.05)
+        assert not agent.busy  # one early action, then it waits for the rest instead of thinking again
+        agent.heard(Heard(text="Open Notepad and type hello."))
+        await asyncio.sleep(0.05)
+
+    dispatched, brain = _early(monkeypatch, [LAUNCH], script)
+    assert dispatched == ["launch_app"]
+    assert _said_to(brain) == ["[still speaking] Open Notepad and", "[whole request] Open Notepad and type hello."]
+
+
+def test_any_other_action_waits_until_the_user_has_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def script(agent: Agent) -> None:
+        agent.hearing("Type hello.")
+        await asyncio.sleep(0.05)
+        assert agent.busy
+        agent.heard(Heard(text="Type hello."))
+        await asyncio.sleep(0.05)
+
+    dispatched: list[str]
+    dispatched, brain = _early(monkeypatch, [TYPE], script)
+    assert dispatched == ["type_text"]
+    assert _said_to(brain) == ["[still speaking] Type hello.", "[the user has finished: that was the whole request]"]
+    assert [e[1][0][1] for e in brain.events if e[0] == "results"] == [{"ok": True}]
+
+
+def test_a_held_action_does_not_run_before_the_user_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran_early: list[bool] = []
+
+    async def script(agent: Agent) -> None:
+        agent.hearing("Type hello.")
+        await asyncio.sleep(0.05)
+        ran_early.append(any(kind == "results" for kind, _ in cast(FakeBrain, agent.brain).events))
+
+    dispatched, _ = _early(monkeypatch, [TYPE], script)
+    assert (dispatched, ran_early) == ([], [False])
+
+
+def test_a_held_action_is_dropped_when_more_was_said(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def script(agent: Agent) -> None:
+        agent.hearing("Type hello.")
+        await asyncio.sleep(0.05)
+        agent.heard(Heard(text="Type hello. Actually don't."))
+        await asyncio.sleep(0.05)
+
+    dispatched, brain = _early(monkeypatch, [TYPE], script)
+    assert dispatched == []
+    assert _said_to(brain)[-1] == "[whole request] Type hello. Actually don't."
+
+
+def test_a_held_action_is_dropped_when_the_speech_is_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_mod, "_SPEECH_LOST_S", 0.02)
+
+    async def script(agent: Agent) -> None:
+        agent.hearing("Type hello.")
+        await asyncio.sleep(0.1)
+        assert not agent.busy
+
+    dispatched, _ = _early(monkeypatch, [TYPE], script)
+    assert dispatched == []
+
+
+def test_a_whole_request_that_begins_like_a_correction_still_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def script(agent: Agent) -> None:
+        agent.hearing("Stop the music.")
+        await asyncio.sleep(0.05)
+        agent.heard(Heard(text="Stop the music."))
+        await asyncio.sleep(0.05)
+
+    dispatched, _ = _early(monkeypatch, [Call("c1", "run_powershell", {"command": "x"})], script)
+    assert dispatched == ["run_powershell"]
+
+
+@pytest.mark.parametrize(("so_far", "whole", "opened_early"), [
+    ("Open Visual Studio", "Open Visual Studio Code.", False),  # the name was not finished
+    ("Open Visual Studio and", "Open Visual Studio and wait.", True),
+])
+def test_an_app_opens_early_only_once_its_name_is_complete(
+    monkeypatch: pytest.MonkeyPatch, so_far: str, whole: str, opened_early: bool,
+) -> None:
+    async def script(agent: Agent) -> None:
+        agent.hearing(so_far)
+        await asyncio.sleep(0.05)
+        agent.heard(Heard(text=whole))
+        await asyncio.sleep(0.05)
+
+    dispatched, _ = _early(monkeypatch, [Call("c1", "launch_app", {"name": "Visual Studio"})], script)
+    assert dispatched == (["launch_app"] if opened_early else [])
+
+
+def test_words_heard_while_a_task_is_running_start_nothing_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)
+    release = asyncio.Event()
+
+    async def handle(step, on_call) -> None:
+        await release.wait()
+
+    brain = StreamingBrain(handle)
+
+    async def script(agent: Agent) -> None:
+        agent.heard(Heard(text="go"))
+        await asyncio.sleep(0.02)
+        agent.hearing("Open Notepad and")
+        await asyncio.sleep(0.02)
+
+    _run_agent(brain, _ctx(b"screen"), script)
+    assert _said_to(brain) == ["go"]
+
+
+def test_stop_works_while_an_early_action_is_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fake_native(monkeypatch)
+    running = asyncio.Event()
+
+    async def handle(step, on_call) -> None:
+        on_call(Call("c1", "wait", {}))
+        on_call(TYPE)
+
+    async def dispatch(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        dispatched.append(name)
+        running.set()
+        await ctx.superseded.wait()
+        return {"ok": True}
+
+    dispatched: list[str] = []
+    monkeypatch.setattr(agent_mod, "dispatch", dispatch)
+
+    async def script(agent: Agent) -> None:
+        agent.hearing("Wait, then type hello.")
+        await asyncio.sleep(0.02)
+        agent.heard(Heard(text="Wait, then type hello."))
+        await running.wait()
+        agent.heard(Heard(text="Stop."))
+        while agent.busy:
+            await asyncio.sleep(0.01)
+
+    _run_agent(StreamingBrain(handle), _ctx(b"screen"), script)
+    assert dispatched == ["wait"]
+    assert "Stopped." in calls["captions"]
+
+
+@pytest.mark.parametrize(("finish", "kept"), [
+    (types.FinishReason.STOP, ["call", "after"]),
+    (types.FinishReason.MAX_TOKENS, ["call"]),  # cut short: keep the call that ran, drop what followed it
+])
+def test_gemini_hands_over_calls_and_keeps_only_a_usable_reply(finish: types.FinishReason, kept: list[str]) -> None:
+    def chunk(part: types.Part, reason: types.FinishReason | None = None) -> types.GenerateContentResponse:
+        content = types.Content(role="model", parts=[part])
+        return types.GenerateContentResponse(candidates=[types.Candidate(content=content, finish_reason=reason)])
+
+    async def stream(**_: Any):
+        async def chunks():
+            yield types.GenerateContentResponse()
+            yield chunk(types.Part(function_call=types.FunctionCall(id="c1", name="look", args={})))
+            yield chunk(types.Part(text="after"), finish)
+
+        return chunks()
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=stream)))
+    brain = GeminiBrain(cast(Any, client), "gemini-4-hydrogen", "sys", [])
+    texts: list[str] = []
+    calls: list[Call] = []
+    asyncio.run(brain.think(texts.append, calls.append))
+    assert (texts, calls) == (["after"], [Call("c1", "look", {})])
+    assert ["call" if part.function_call else part.text for part in brain.history[-1].parts or []] == kept
