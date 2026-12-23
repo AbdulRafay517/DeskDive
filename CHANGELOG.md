@@ -6,6 +6,8 @@ All notable changes to DeskSurf are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
 ### Added
 
 - Speed setting for OpenAI models. Fast mode replies sooner at a higher price per token; standard stays the default.
@@ -41,5 +43,6 @@ The first stable release.
 - Velopack installer (`DeskSurf.App-win-Setup.exe`) with per-user install, Start menu shortcut, clean uninstall and automatic background updates from GitHub releases.
 - Stable and test (pre-release) release channels built by GitHub Actions from version tags.
 
-[Unreleased]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/AbdulRafay517/DeskSurf/releases/tag/v1.0.0
