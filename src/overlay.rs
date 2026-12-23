@@ -35,6 +35,9 @@ const WM_DISPLAY_REFRESH: u32 = WM_APP + 2;
 const DEFAULT_DPI: u32 = 96;
 const TIMER_ID: usize = 1;
 const FRAME_MS: u32 = 16; // ~60 fps while animating
+// A caption that only pulses its dot or watches for the cursor redraws this often. Every redraw repaints the whole
+// screen-sized window, and at 60 fps that slowed input and screen capture enough to hand the model stale screenshots.
+const IDLE_FRAME_MS: u32 = 100;
 
 // Typography and pill layout (base 96 DPI pixels; scaled via DpiMetrics).
 const FONT_PX: i32 = 26;
@@ -606,7 +609,7 @@ pub(crate) fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f
 
 // Draws a Skydive-style floating glass pill caption with smooth entrance/exit, spring-glided
 // dynamic positioning, soft drop shadow, subtle glass border, optional pulsing indicator dot,
-// and antialiased GDI text. Returns true if another animation frame is needed.
+// and antialiased GDI text. Returns how soon the next frame is needed, if one is.
 fn draw_caption(
     cv: &mut Canvas,
     dc: HDC,
@@ -616,7 +619,7 @@ fn draw_caption(
     avoid_point: Option<(i32, i32)>,
     origin: (i32, i32),
     m: &DpiMetrics,
-) -> bool {
+) -> Option<u32> {
     let mut buf = cap.text.clone();
     let dot_w = if cap.kind.has_dot() { m.dot_slot } else { 0 };
     let max_text_w = (cv.w * 3 / 5 - 2 * m.pad_x - dot_w).max((200.0 * m.scale).round() as i32);
@@ -697,7 +700,7 @@ fn draw_caption(
     };
     let alpha = (enter_p * exit_p).clamp(0.0, 1.0);
     if alpha <= 0.005 {
-        return rem > 0.0;
+        return (rem > 0.0).then_some(FRAME_MS);
     }
 
     // Subtle directional slide + signature Skydive bloom: expands horizontally from a circular dot
@@ -886,14 +889,15 @@ fn draw_caption(
         }
     }
 
-    // Keep 60fps timer running while entering, exiting, gliding, morphing, pulsing, or live-dodging cursor.
-    let animating = age < ENTER_S
-        || rem <= EXIT_S
-        || update_age < TEXT_POP_S
-        || moving
-        || cap.kind.has_dot()
-        || matches!(cap.anchor, Anchor::Auto | Anchor::NearCursor);
-    animating
+    // 60 fps while entering, exiting, gliding or morphing; slowly while only pulsing or watching for the cursor.
+    if age < ENTER_S || rem <= EXIT_S || update_age < TEXT_POP_S || moving {
+        Some(FRAME_MS)
+    } else if cap.kind.has_dot() || matches!(cap.anchor, Anchor::Auto | Anchor::NearCursor) {
+        // Wake in time for the exit animation to start on its first frame.
+        Some(IDLE_FRAME_MS.min((((rem - EXIT_S) * 1000.0) as u32).max(1)))
+    } else {
+        None
+    }
 }
 
 struct Surface {
@@ -963,18 +967,20 @@ fn redraw(hwnd: HWND, s: &Surface) {
     if let Some(status) = st.status_border {
         draw_status_border(&mut cv, status, &s.metrics);
     }
-    let mut need_anim = false;
+    let mut next_frame: Option<u32> = None;
     for mark in st.marks.iter_mut().chain(st.reply.as_mut()) {
-        need_anim |= mark.draw(&mut cv, now, scale);
+        if mark.draw(&mut cv, now, scale) {
+            next_frame = Some(FRAME_MS);
+        }
     }
     if let Some(cap) = st.caption.as_mut() {
-        if draw_caption(&mut cv, s.dc, cap, now, cursor, avoid_point, origin, &s.metrics) {
-            need_anim = true;
+        if let Some(ms) = draw_caption(&mut cv, s.dc, cap, now, cursor, avoid_point, origin, &s.metrics) {
+            next_frame = Some(next_frame.map_or(ms, |soonest| soonest.min(ms)));
         }
     }
 
-    let next_wake_ms: Option<u32> = if need_anim {
-        Some(FRAME_MS)
+    let next_wake_ms: Option<u32> = if next_frame.is_some() {
+        next_frame
     } else {
         let next_mark = st.marks.iter().chain(st.reply.as_ref()).map(Mark::fade_start).min();
         let next_caption = st.caption.as_ref().map(|c| {

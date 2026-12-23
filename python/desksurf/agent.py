@@ -8,8 +8,8 @@ it mid-flight. A correction ("no, ...", "wait, ...") cuts the current step short
 
 Actions start as soon as the model has written them, while the rest of its reply is still arriving.
 
-An idle agent also starts on the first words of a request, before the user has finished it. Until then it may only open
-an app, and only once the app's name is complete. Every other action is held, and runs only if the finished request turns
+An idle agent also starts on the first words of a request, before the user has finished it, once they mention an app.
+Until then it may only open an app, and only once the app's name is complete. Every other action is held, and runs only if the finished request turns
 out to be exactly what the model had heard.
 """
 
@@ -18,20 +18,30 @@ import logging
 import re
 import time
 
+from PIL.Image import Image
+
 from desksurf import _native
 from desksurf.apps import StartApp
 from desksurf.brains import Brain, Call, Heard, Outcome
 from desksurf.coords import FrameLike, frame_to_screen
-from desksurf.tools import ToolContext, dispatch, only_observes, screen_changed
+from desksurf.tools import (
+    ToolContext,
+    changed_cells,
+    dispatch,
+    is_change,
+    only_observes,
+    thumb,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_STEPS = 30  # per instruction; anything the user says resets the count
-_SETTLE_S = 0.35  # longest wait for a click, launch or typed text to render before showing the model the result
+_SETTLE_S = 0.7  # longest wait for a click, key press or typed text to show its result before the model sees the screen
 _SETTLE_POLL_S = 0.05
-_FAST_SETTLE_S = 0.12  # key presses, scrolling and shell commands settle faster
+_STILL_S = 0.2  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
+_FAST_SETTLE_S = 0.12  # a shell command answers with its output, not on screen
 _BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> type -> enter)
-_FAST_TOOLS = frozenset({"press_keys", "run_powershell", "scroll"})
+_FAST_TOOLS = frozenset({"run_powershell"})
 _NOTICE_MS = 4000
 _STATUS_MS = 15000  # long enough to stay visible during slow commands or waits; replaced on the next step
 _CAPTION_BASE_MS = 4000
@@ -118,12 +128,20 @@ def _settle_s(name: str) -> float:
     return _FAST_SETTLE_S if name in _FAST_TOOLS else _SETTLE_S
 
 
-def _has_settled(before: bytes, previous: bytes, current: bytes) -> bool:
-    return not screen_changed(previous, current) and screen_changed(before, current)
+def _has_settled(reacted: int, still_s: float) -> bool:
+    """Whether the screen has reacted and then held still for long enough."""
+    return bool(reacted) and still_s >= _STILL_S
 
 
 def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.casefold())
+
+
+def _mentions_app(said: str, apps: list[StartApp]) -> bool:
+    """Whether any word said is part of an app's name. Before a request is finished only an app can be opened."""
+    # ponytail: any shared word counts ("help" matches "Get Help"); a false match only costs the request it used to.
+    words = set(_words(said))
+    return any(not words.isdisjoint(_words(app.name)) for app in apps)
 
 
 def _named_in_full(name: str, said: str, apps: list[StartApp], *, finished: bool) -> bool:
@@ -179,7 +197,8 @@ class Agent:
         count = len(self._hearing.split())
         if self._hearing.endswith((".", "?", "!")):
             return count > self._early_words
-        return not self._early_acted and count >= (self._early_words + _EARLY_MORE_WORDS if self._early_words else _EARLY_WORDS)
+        enough = count >= (self._early_words + _EARLY_MORE_WORDS if self._early_words else _EARLY_WORDS)
+        return enough and not self._early_acted and _mentions_app(self._hearing, self.ctx.apps)
 
     def heard(self, heard: Heard) -> None:
         text = heard.text or ""
@@ -265,6 +284,7 @@ class Agent:
             outcomes = await self._step()
         finally:
             self._early = None
+        logger.info("early end", extra={"calls": len(outcomes), "matched": self._early_matched})
         if self._early_matched:
             self._heard_early = False
             self._notes.append(_FINISHED)
@@ -306,7 +326,10 @@ class Agent:
             thinking = tg.create_task(self._think(calls))
             outcomes = await self._act(calls)
         if outcomes:
-            logger.info("step", extra={"calls": len(outcomes), "total_ms": round((time.monotonic() - started) * 1000)})
+            logger.info("step", extra={
+                "calls": len(outcomes), "skipped": sum(o.result.get("error") == "skipped" for o in outcomes),
+                "total_ms": round((time.monotonic() - started) * 1000),
+            })
         elif thinking.result():
             self._working = False
         return outcomes
@@ -425,8 +448,14 @@ class Agent:
                 stop_reason = self._interrupted_batch()
 
         if last_ran is not None:
+            ended = time.monotonic()
             await self._settle(before, ready_at)
+            settled = time.monotonic()
             frame = await self._capture()
+            logger.info("screen settled", extra={
+                "tool": last_ran.name, "settle_ms": round((settled - ended) * 1000),
+                "capture_ms": round((time.monotonic() - settled) * 1000),
+            })
             if frame is not None:
                 self._seen = frame
                 # Attach the fresh screenshot to the last executed tool outcome.
@@ -444,16 +473,21 @@ class Agent:
 
     async def _settle(self, before: bytes | None, ready_at: float) -> None:
         """Wait until ready_at, or less once the screen has changed from before and then stopped changing."""
-        previous: bytes | None = None
+        if before is None:
+            await asyncio.sleep(max(0.0, ready_at - time.monotonic()))
+            return
+        first = await self.ctx.to_thread(thumb, before)
+        previous: Image | None = None
+        changed_at = time.monotonic()  # when the screen last differed from the poll before
         while (left := ready_at - time.monotonic()) > 0:
-            if before is None:
-                await asyncio.sleep(left)
-                return
             await asyncio.sleep(min(_SETTLE_POLL_S, left))
-            current = await self._grab()
-            if current is None:
+            jpeg = await self._grab() if time.monotonic() < ready_at else None  # no capture once the time is up
+            if jpeg is None:
                 continue
-            if previous is not None and await self.ctx.to_thread(_has_settled, before, previous, current):
+            current = await self.ctx.to_thread(thumb, jpeg)
+            if previous is None or is_change(changed_cells(previous, current)):
+                changed_at = time.monotonic()
+            elif _has_settled(changed_cells(first, current), time.monotonic() - changed_at):
                 return
             previous = current
 

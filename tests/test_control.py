@@ -175,6 +175,7 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
             return original_admit()
 
         monkeypatch.setattr(apps, "launch_app", launch)
+        monkeypatch.setattr(apps, "_WINDOW_WAIT_S", 0)
         monkeypatch.setattr(ownership, "admit", observe_admission)
         ctx = ToolContext(native, None, [apps.StartApp("First", "a"), apps.StartApp("Second", "b")], control=ownership)
         first = asyncio.create_task(dispatch("launch_app", {"name": "First"}, ctx))

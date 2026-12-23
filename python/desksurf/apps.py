@@ -1,3 +1,4 @@
+import ctypes
 import difflib
 import json
 import logging
@@ -5,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,6 +104,34 @@ def has_everything_app(apps: list[StartApp]) -> bool:
         return False
     pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
     return (pf / "Everything" / "Everything.exe").is_file() or (pf / "Everything 1.5a" / "Everything64.exe").is_file()
+
+
+_WINDOW_WAIT_S = 5.0  # longest a started app gets to put a window in front; the wait ends as soon as one is
+_WINDOW_POLL_S = 0.05
+
+
+def window_in_front() -> tuple[int, str]:
+    """The handle and title of the foreground window: (0, "") when there is none."""
+    if sys.platform != "win32":
+        return 0, ""
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    handle = user32.GetForegroundWindow() or 0
+    title = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(handle, title, len(title))
+    return handle, title.value
+
+
+def wait_for_new_window(before: int) -> str | None:
+    """Wait briefly for a window other than before to come to the front. Returns its title, or None if none came."""
+    end = time.monotonic() + _WINDOW_WAIT_S
+    while time.monotonic() < end:
+        handle, title = window_in_front()
+        if handle and handle != before and title:
+            return title
+        time.sleep(_WINDOW_POLL_S)
+    return None
 
 
 def launch_app(app: StartApp) -> None:

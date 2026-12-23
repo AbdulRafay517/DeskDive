@@ -10,7 +10,12 @@ from desksurf.settings import Settings
 
 def main() -> None:
     local = os.environ.get("LOCALAPPDATA")
-    setup_logging(timing_log=Path(local) / "DeskSurf" / "logs" / "timing.log" if local else None)
+    logs = Path(local) / "DeskSurf" / "logs" if local else None
+    debug = os.environ.get("DESKSURF_DEBUG_LOG", "").strip().lower() in {"1", "true", "yes", "on"}
+    setup_logging(
+        timing_log=logs / "timing.log" if logs else None,
+        debug_log=logs / "debug.log" if logs and debug else None,
+    )
     if sys.argv[1:] == ["--desktop-worker"]:
         from desksurf.desktop_worker import main as run_worker
 

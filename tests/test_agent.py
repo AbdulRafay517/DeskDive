@@ -577,10 +577,32 @@ def test_task_goes_on_when_the_request_fails_after_a_call(monkeypatch: pytest.Mo
     assert dispatched == ["click"]
 
 
-def _screen(shade: int) -> bytes:
+def _screen(shade: int, digit: bool = False) -> bytes:
     out = io.BytesIO()
-    Image.new("RGB", (640, 360), (shade, shade, shade)).save(out, "JPEG")
+    image = Image.new("RGB", (640, 360), (shade, shade, shade))
+    if digit:
+        image.paste((255, 255, 255), (100, 100, 120, 120))  # a change far below what counts as a new window
+    image.save(out, "JPEG")
     return out.getvalue()
+
+
+def test_settle_ends_early_after_a_small_change_that_holds_still(monkeypatch: pytest.MonkeyPatch) -> None:
+    grabs = 0
+
+    def capture() -> SimpleNamespace:
+        nonlocal grabs
+        grabs += 1
+        return SimpleNamespace(jpeg=_screen(0, digit=True))
+
+    monkeypatch.setattr(agent_mod, "_native", SimpleNamespace(capture_frame=capture))
+
+    async def scenario() -> float:
+        started = time.monotonic()
+        await Agent(FakeBrain(None), _ctx())._settle(_screen(0), started + 2.0)
+        return time.monotonic() - started
+
+    assert agent_mod._STILL_S <= asyncio.run(scenario()) < 1.0  # ends once the change has held still, well before the limit
+    assert grabs >= 2
 
 
 @pytest.mark.parametrize(
@@ -791,18 +813,28 @@ def test_openai_does_not_retry_a_rejected_request() -> None:
     assert len(client.sent) == 1
 
 
-def test_openai_warm_opens_the_connection_the_first_request_uses() -> None:
-    client = _FakeOpenAI([_completed("r1")])
+def test_openai_warm_up_request_stays_out_of_the_history_and_the_chain() -> None:
+    client = _FakeOpenAI([_completed("warm"), _completed("r1")])
     brain = _openai(client)
 
     async def scenario() -> None:
         await brain.warm()
-        assert client.scripts == []
+        assert client.scripts == [] and brain.items == []
         brain.hear([Heard(text="hi")], [], None)
         await brain.think(_ignore, _ignore)
 
     asyncio.run(scenario())
-    assert len(client.sent) == 1
+    warm, first = client.sent
+    assert warm["tool_choice"] == "none" and warm["instructions"] == first["instructions"]
+    assert "previous_response_id" not in first and [item["role"] for item in first["input"]] == ["user"]
+
+
+def test_openai_skips_the_warm_up_when_the_user_was_quicker() -> None:
+    client = _FakeOpenAI([_completed("r1")])
+    brain = _openai(client)
+    brain.hear([Heard(text="hi")], [], None)
+    asyncio.run(brain.warm())
+    assert client.sent == []
 
 
 def test_openai_warm_failure_is_not_fatal() -> None:
@@ -876,6 +908,17 @@ def test_an_app_opens_while_the_user_is_still_talking(monkeypatch: pytest.Monkey
     dispatched, brain = _early(monkeypatch, [LAUNCH], script)
     assert dispatched == ["launch_app"]
     assert _said_to(brain) == ["[still speaking] Open Notepad and", "[whole request] Open Notepad and type hello."]
+
+
+def test_words_that_mention_no_app_start_nothing_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def script(agent: Agent) -> None:
+        agent.hearing("Could you please scroll")
+        await asyncio.sleep(0.05)
+        agent.heard(Heard(text="Could you please scroll down."))
+        await asyncio.sleep(0.05)
+
+    _, brain = _early(monkeypatch, [], script)
+    assert _said_to(brain) == ["Could you please scroll down."]
 
 
 def test_any_other_action_waits_until_the_user_has_finished(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -6,6 +6,28 @@ All notable changes to DeskSurf are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-24
+
+### Added
+
+- An optional debug log, off by default. With `DESKSURF_DEBUG_LOG=1` DeskSurf writes what the OpenAI model was sent, what it answered and a summary of its reasoning to `%LOCALAPPDATA%\DeskSurf\logs\debug.log`, and keeps the screenshots it was sent in `debug-shots` beside it.
+
+### Fixed
+
+- Screenshots taken right after an action could still show the screen from before it, for up to about a second. The model then checked, clicked or typed again. The screen capture no longer holds frames back, and the status caption no longer repaints the whole screen 60 times a second while it only pulses.
+- With an OpenAI model, or Gemini on the standard backend, DeskSurf showed that it was listening before the microphone was on, so the first words could be lost.
+
+### Changed
+
+- After a click, key press, scroll or typed text the agent waits until the screen has reacted and then held still for 0.2 seconds, up to 0.7 seconds. A dialog that opens or closes a moment after the action is now in the screenshot the model gets. Key presses used to wait a fixed 0.12 seconds.
+- OpenAI models start early only when the first words mention an installed app, so other requests no longer wait for a wasted early reply.
+- Opening an app now waits up to five seconds for its window to come to the front and reports the title, so the model does not spend a step checking that it opened.
+- OpenAI models are warmed up when a session begins, so the first request no longer takes a second or two longer than the rest.
+- PowerShell is started and warmed up when a session begins, also in the installed app, so the first command no longer waits several seconds.
+- The OpenAI prompt asks for a sequence of keys and text aimed at the window in front to be sent in one step.
+- The OpenAI prompt no longer asks for one action per step where it also asks for batching, and it no longer invites a look straight after an action.
+- The timing log also records how long the screen took to settle and capture, skipped calls, how early starts ended and why history was resent.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added
@@ -43,6 +65,7 @@ The first stable release.
 - Velopack installer (`DeskSurf.App-win-Setup.exe`) with per-user install, Start menu shortcut, clean uninstall and automatic background updates from GitHub releases.
 - Stable and test (pre-release) release channels built by GitHub Actions from version tags.
 
-[Unreleased]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/AbdulRafay517/DeskSurf/releases/tag/v1.0.0

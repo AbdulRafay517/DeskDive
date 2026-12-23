@@ -25,3 +25,10 @@ def test_closing_by_name_is_offered_only_with_powershell() -> None:
     without = build_instruction(raycast=False, powershell=False)
     assert "CloseMainWindow" not in without and "Get-Process" not in without
     assert "alt+f4" in without
+
+
+def test_only_the_live_prompt_asks_for_one_action_at_a_time() -> None:
+    one_at_a_time = "Take one action toward a goal"
+    assert one_at_a_time in build_instruction(raycast=False, powershell=True)
+    standard = build_instruction(raycast=False, powershell=True, standard=True)
+    assert one_at_a_time not in standard and "Batch predictable" in standard

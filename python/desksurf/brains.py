@@ -15,6 +15,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from google import genai
@@ -24,9 +25,11 @@ from openai.resources.responses.responses import AsyncResponsesConnection
 from websockets.exceptions import ConnectionClosed
 
 from desksurf import _native
+from desksurf.logging_config import TRANSCRIPT
 from desksurf.settings import DEFAULT_STANDARD_MODEL, Settings
 
 logger = logging.getLogger(__name__)
+transcript = logging.getLogger(TRANSCRIPT)
 
 KEEP_SCREENSHOTS = 3
 CHAIN_SCREENSHOTS = 10  # OpenAI: once the server holds more than this, start over from the pruned history
@@ -40,6 +43,7 @@ _TEMPORARY = frozenset({
     "previous_response_not_found", "websocket_connection_limit_reached", "server_error", "server_is_overloaded", "slow_down",
 })
 _OLD_SCREENSHOT = "[older screenshot removed]"
+_WARM_INPUT = [{"role": "user", "content": [{"type": "input_text", "text": "Reply with OK."}]}]
 _TRIM_AT = 120  # history items; trimmed back to about half at the next user message
 _RATE_LIMIT_RETRIES = 3
 _RATE_LIMIT_MAX_WAIT_S = 65.0  # per-minute quotas reset within a minute; longer waits mean a daily quota
@@ -123,6 +127,50 @@ def _through_last_call(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items[: last + 1]
 
 
+def _readable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """History items for the debug log: the words, the calls and reasoning summaries, without screenshots or encrypted reasoning."""
+    lines: list[dict[str, Any]] = []
+    for item in items:
+        kind = item.get("type")
+        if kind == "function_call":
+            lines.append({"call": item.get("name"), "args": item.get("arguments")})
+            continue
+        if kind == "reasoning":
+            if summary := [part.get("text") for part in item.get("summary") or []]:
+                lines.append({"thinking": summary})
+            continue
+        parts = item.get("content") or item.get("output") or []
+        texts = [part.get("text", "[screenshot]") for part in parts if isinstance(part, dict)] if isinstance(parts, list) else [str(parts)]
+        if kind == "function_call_output":
+            lines.append({"result": texts})
+        elif item.get("role"):
+            lines.append({item["role"]: texts})
+    return lines
+
+
+_SHOTS_KEPT = 300
+
+
+def _save_shot(items: list[dict[str, Any]]) -> str | None:
+    """Debug log only: write the newest screenshot of a request beside the log. Returns the file's name."""
+    parts = [part for item in items for part in (item.get("content") or item.get("output") or []) if isinstance(part, dict)]
+    urls = [part["image_url"] for part in parts if part.get("type") == "input_image"]
+    log = next((getattr(handler, "baseFilename", None) for handler in transcript.handlers), None)
+    if not urls or log is None:
+        return None
+    folder = Path(log).with_name("debug-shots")
+    name = time.strftime("%H%M%S") + f"-{time.monotonic_ns() // 1_000_000 % 1000:03d}.jpg"
+    try:
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_bytes(base64.b64decode(urls[-1].partition(",")[2]))
+        # ponytail: the folder is listed on every request; fine for a few hundred files.
+        for old in sorted(folder.glob("*.jpg"), key=lambda path: path.stat().st_mtime)[:-_SHOTS_KEPT]:
+            old.unlink()
+    except OSError:
+        return None
+    return name
+
+
 def _openai_error(event: Any) -> ModelError:
     if event.type == "error":
         error = getattr(event, "error", None) or event
@@ -182,7 +230,8 @@ class OpenAIBrain:
             "instructions": instructions,
             "tools": [openai_tool(d) for d in declarations],
             "parallel_tool_calls": True,
-            "reasoning": {"effort": reasoning},
+            # The debug log asks for a summary of the model's reasoning; nothing else does, since it only adds output.
+            "reasoning": {"effort": reasoning} if transcript.disabled else {"effort": reasoning, "summary": "auto"},
             "store": False,
             "include": ["reasoning.encrypted_content"],
             "context_management": [{"type": "compaction", "compact_threshold": COMPACT_TOKENS}],
@@ -190,6 +239,7 @@ class OpenAIBrain:
         }
         self._connection: AsyncResponsesConnection | None = None
         self._connecting = asyncio.Lock()
+        self._replying = asyncio.Lock()  # one reply at a time on the connection
         self._previous: str | None = None  # the response to continue from; None sends the whole history
         self._sent = 0  # how many items the server already has
         self._closing: set[asyncio.Task[None]] = set()
@@ -236,6 +286,8 @@ class OpenAIBrain:
 
     def _next_request(self) -> dict[str, Any]:
         if self._previous is None or _count_screenshots(self.items) > CHAIN_SCREENSHOTS:
+            if self._sent:
+                logger.info("history resent", extra={"reason": "screenshots" if self._previous else "reset"})
             self._prune()
             self._previous = None
             self._sent = 0
@@ -251,10 +303,21 @@ class OpenAIBrain:
             return self._connection
 
     async def warm(self) -> None:
+        started = time.monotonic()
         try:
-            await self._connect()
+            connection = await self._connect()
+            async with self._replying:
+                if self.items:
+                    return  # the user was quicker: their request does the warming
+                # A throwaway request. The provider then holds the instructions and tools ready, which the first
+                # request of a session otherwise waits a second or two for. It joins neither history nor chain.
+                request: Any = {**self._request, "input": _WARM_INPUT, "tool_choice": "none"}
+                await connection.send(request)
+                await _receive_reply(connection, [], lambda text: None, lambda call: None)
+            logger.info("model warmed", extra={"total_ms": round((time.monotonic() - started) * 1000)})
         except Exception as error:  # noqa: BLE001 - the first request connects again and reports what is wrong
-            logger.warning("could not connect to the model early", extra={"error_type": type(error).__name__})
+            self._disconnect()
+            logger.warning("could not warm the model up", extra={"error_type": type(error).__name__})
 
     def _disconnect(self) -> None:
         # Closing ends a reply still being written. It waits for the server, so it must not hold up the next request.
@@ -293,7 +356,6 @@ class OpenAIBrain:
                 output.clear()
 
     async def _stream(self, output: list[dict[str, Any]], on_text: OnText, on_call: OnCall) -> None:
-        started = time.monotonic()
         first_call_ms: list[int] = []
 
         def timed(call: Call) -> None:
@@ -301,14 +363,20 @@ class OpenAIBrain:
             on_call(call)
 
         try:
-            connection = await self._connect()
-            request: Any = self._next_request()
-            await connection.send(request)
-            response = await _receive_reply(connection, output, on_text, timed)
+            async with self._replying:
+                started = time.monotonic()  # a warm-up still in flight is not part of this reply's time
+                connection = await self._connect()
+                request: Any = self._next_request()
+                await connection.send(request)
+                if not transcript.disabled:
+                    transcript.info("request", extra={"input": _readable(request["input"]), "shot": _save_shot(request["input"])})
+                response = await _receive_reply(connection, output, on_text, timed)
         except BaseException:
             self._disconnect()
             self._remember(_through_last_call(output))
             raise
+        if not transcript.disabled:
+            transcript.info("reply", extra={"output": _readable(output)})
         self._remember(output)
         self._previous = response.id
         self._sent = len(self.items)

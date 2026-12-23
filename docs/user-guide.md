@@ -138,6 +138,7 @@ Still stuck? [Open an issue](https://github.com/AbdulRafay517/DeskSurf/issues/ne
 
 - DeskSurf sends your voice and screenshots of your primary monitor to the provider you chose, only while the tray dot is red. That provider's terms and privacy policy apply.
 - DeskSurf keeps a timing log on your PC at `%LOCALAPPDATA%\DeskSurf\logs\timing.log`. It records which tools ran and how long each step took, never what you said, typed or saw. It is not sent anywhere.
+- For troubleshooting, set the environment variable `DESKSURF_DEBUG_LOG=1` and restart DeskSurf. It then also writes `debug.log` in the same folder, with what you said, what the OpenAI model was sent (without screenshots) , what it answered and a summary of its reasoning, and keeps the last 300 screenshots the model was sent in a `debug-shots` folder beside it. It stays on your PC; delete the variable to turn it off.
 - API keys are encrypted with Windows Data Protection for your account and stored in `%LOCALAPPDATA%\DeskSurf\settings.json`.
 - DeskSurf collects no telemetry. Its only other network request is the update check against this project's GitHub releases.
 - The agent cannot see its own on-screen ink. Overlays are excluded from screen capture.

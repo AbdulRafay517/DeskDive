@@ -104,7 +104,10 @@ TOOL_DECLARATIONS: list[dict] = [
         "launch_app",
         "Start an installed app by its Start menu name. For an app that is already running this can open another window of it; "
         "to show a window that is already open, bring that window to the front instead. "
-        "Returns launched with the matched name, or error not_found, or error ambiguous with candidates to ask the user about. "
+        "Returns launched with the matched name and window_in_front, the title of the window Windows reports in front once "
+        "the app has opened one: that shows the app is open and in front, with no further check. window_in_front is null "
+        "when no new window came to the front in time. "
+        "Returns error not_found, or error ambiguous with candidates to ask the user about. "
         "A window appearing afterwards does not show the app was running before.",
         {
             "name": {**_STR, "description": "App name as the Start menu shows it; part of the name works when only one app matches"},
@@ -284,13 +287,17 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
         return {"error": "not_found"}
     app = match.app
 
-    def launch() -> None:
+    def launch() -> str | None:
+        before = apps_mod.window_in_front()[0]
         admission = nullcontext() if ctx.control is None else ctx.control.admit()
         with admission:
             apps_mod.launch_app(app)
+        return apps_mod.wait_for_new_window(before)  # outside the admission, so other work is not held up
 
-    await ctx.to_thread(launch)
-    return {"ok": True, "launched": match.app.name}
+    window = await ctx.to_thread(launch)
+    if window is None:
+        return {"ok": True, "launched": match.app.name, "window_in_front": None, "next": "No new window is in front yet."}
+    return {"ok": True, "launched": match.app.name, "window_in_front": window}
 
 
 async def _click(args: Args, ctx: ToolContext) -> Result:
@@ -423,14 +430,20 @@ async def _annotate(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True}
 
 
-def _thumb(jpeg: bytes) -> Image.Image:
+def thumb(jpeg: bytes) -> Image.Image:
     return Image.open(io.BytesIO(jpeg)).convert("L").resize(_THUMB)
 
 
+def changed_cells(before: Image.Image, after: Image.Image) -> int:
+    return sum(1 for d in ImageChops.difference(before, after).tobytes() if d > _CELL_DELTA)
+
+
+def is_change(cells: int) -> bool:
+    return cells > _CHANGED_CELLS
+
+
 def screen_changed(before: bytes, after: bytes) -> bool:
-    diff = ImageChops.difference(_thumb(before), _thumb(after)).tobytes()
-    moved = sum(1 for d in diff if d > _CELL_DELTA)
-    return moved > _CHANGED_CELLS
+    return is_change(changed_cells(thumb(before), thumb(after)))
 
 
 async def _wait(args: Args, ctx: ToolContext) -> Result:

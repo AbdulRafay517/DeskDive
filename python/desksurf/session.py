@@ -470,7 +470,7 @@ async def _live_session_loop(client: genai.Client, settings: Settings, ctx: Tool
 async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
     brain = make_brain(settings, _instruction(ctx, standard=True), _declarations(ctx))
     agent = Agent(brain, ctx)
-    ctx.report("listening")
+    mic_on = asyncio.Event()
 
     async def listen() -> None:
         if settings.openai_api_key:
@@ -480,9 +480,14 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
                 agent.heard,
                 # Starting early costs an extra request per command, which Gemini's per-minute quotas cannot spare.
                 agent.hearing if settings.provider == "openai" else None,
+                mic_on.set,
             )
         else:
-            await hear_audio(agent.heard)
+            await hear_audio(agent.heard, mic_on.set)
+
+    async def act() -> None:
+        await mic_on.wait()  # the agent reports "listening", which must not show before it can hear
+        await agent.run()
 
     async def events() -> None:
         while True:
@@ -498,7 +503,7 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
                 tg.create_task(listen())
                 tg.create_task(events())
                 tg.create_task(brain.warm())
-                tg.create_task(agent.run())
+                tg.create_task(act())
         except* _Cancel:
             logger.info("cancelled by user (Esc Esc)")
     finally:
@@ -538,8 +543,8 @@ async def run(settings: Settings, *, control: SessionControl | None = None) -> N
                 logger.warning("PowerShell tool off: DeskSurf is running as administrator")
             elif not powershell:
                 logger.warning("PowerShell tool off: powershell.exe not found")
-            elif control is None:
-                asyncio.create_task(asyncio.to_thread(warm_shell))
+            else:
+                asyncio.create_task(asyncio.to_thread(warm_shell, control.admit if control else None))
             ctx = ToolContext(
                 native=_native,
                 frame=None,
