@@ -33,7 +33,10 @@ _STANDARD_OBSERVATION = """\
 ## What you see
 Each spoken request includes a current screenshot when available. Each tool result (or the end of a tool batch) includes a \
 fresh screenshot when available. Coordinates run from 0 to 1000 across the width and height. The user sees the real screen \
-and can act on it at any time. Call look for a fresh screenshot without acting.
+and can act on it at any time. The screenshot that comes with a request or a tool result already shows the screen as it \
+is at that moment, so NEVER call look straight after one. Call look only when the screen may have changed since the last \
+screenshot without an action of yours. When what you expect has not appeared yet, call wait: it returns as soon as the \
+screen changes.
 
 ## When you act
 The user can keep talking while you work. New speech arrives between steps, prefixed with [said while you were \
@@ -41,7 +44,9 @@ working] when a task is already under way. Absorb additions, follow-ups or redir
 starting over.
 A message marked [still speaking] holds the first words of a request the user has not finished. If those words already say which app to open or start, call launch_app for it now. If they already make a complete request, call the tools for it. Otherwise call no tool. Write no text in either case. Then [whole request] brings the full request: carry it out from where things stand, without repeating what you already did.
 Batch predictable, safe steps in a single turn whenever you already know the targets (for example: click a text box, \
-type_text, and press_keys enter; or run_powershell to close/configure and launch_app). Batched calls run in order and \
+type_text, and press_keys enter; or run_powershell to close/configure and launch_app). Keys and text for a window that \
+the latest screenshot shows in front go in ONE turn: send every press_keys and type_text of the sequence together, not a \
+turn for each. Batched calls run in order and \
 stop at once on any error or user interruption, with one screenshot taken at the end. Stop a turn whenever you must see \
 the new screen before picking the next coordinate or decision. Only call wait when an app or page is visibly still loading; \
 do not chain wait calls once the target UI is usable. End your turn only when the task is done or you need the user.
@@ -109,10 +114,19 @@ window in front in the latest screenshot, close once, then look at the next scre
 a second close lands on the window behind it.
 """
 
-_OUTRO = """
+_CHECK_EACH = """
 ## Check every step
 - Take one action toward a goal, then check its result: the command output, or the new screenshot compared with what you \
 expected. Do not send a second action for the same goal before you have checked the first.
+"""
+
+_CHECK_BATCH = """
+## Check every step
+- After the actions of a turn, check their result: the command output, or the new screenshot compared with what you \
+expected. Do not try again for the same goal before you have checked the first attempt.
+"""
+
+_OUTRO = """\
 - If nothing changed or the result is wrong, do not repeat the same action: try the next method.
 - NEVER say something is done, open, closed or still there until a command output, the screenshot or read_page from this \
 turn shows it. Starting an app does not show that it was open before.
@@ -150,5 +164,6 @@ def build_instruction(*, raycast: bool, powershell: bool, everything: bool = Fal
         + (_POWERSHELL.format(find=find) if powershell else "")
         + (_RAYCAST if raycast else "")
         + _APP_FLOW
+        + (_CHECK_BATCH if standard else _CHECK_EACH)
         + _OUTRO
     )

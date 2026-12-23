@@ -358,3 +358,30 @@ def test_look_touches_nothing() -> None:
     ctx, calls = make_ctx()
     assert asyncio.run(dispatch("look", {}, ctx)) == {"ok": True}
     assert calls == []
+
+
+def test_launch_reports_the_window_that_came_to_the_front(monkeypatch: pytest.MonkeyPatch) -> None:
+    from desksurf import apps as apps_mod
+
+    ctx, _ = make_ctx()
+    ctx.apps = [apps_mod.StartApp("Notepad", "np")]
+    monkeypatch.setattr(apps_mod, "launch_app", lambda app: None)
+    monkeypatch.setattr(apps_mod, "window_in_front", lambda: (1, "Editor"))
+    monkeypatch.setattr(apps_mod, "wait_for_new_window", lambda before: "Untitled - Notepad" if before == 1 else "?")
+    assert asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx)) == {
+        "ok": True, "launched": "Notepad", "window_in_front": "Untitled - Notepad",
+    }
+    monkeypatch.setattr(apps_mod, "wait_for_new_window", lambda before: None)
+    assert asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx))["window_in_front"] is None
+
+
+def test_waiting_for_a_new_window_ignores_the_old_one_and_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    from desksurf import apps as apps_mod
+
+    windows = iter([(1, "Editor"), (2, ""), (2, "Untitled - Notepad")])
+    monkeypatch.setattr(apps_mod, "window_in_front", lambda: next(windows))
+    monkeypatch.setattr(apps_mod, "_WINDOW_POLL_S", 0)
+    assert apps_mod.wait_for_new_window(1) == "Untitled - Notepad"
+    monkeypatch.setattr(apps_mod, "window_in_front", lambda: (1, "Editor"))
+    monkeypatch.setattr(apps_mod, "_WINDOW_WAIT_S", 0.05)
+    assert apps_mod.wait_for_new_window(1) is None

@@ -211,7 +211,9 @@ fn ensure_session(guard: &mut Option<Session>) -> Result<Arc<Slot>, String> {
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(Duration::from_millis(50)),
+        // No minimum interval: with one, the last frame of a burst of changes was held back until the screen
+        // changed again, so a screenshot taken after an action could still show the screen from before it.
+        MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         slot.clone(),

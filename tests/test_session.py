@@ -2,7 +2,7 @@ import asyncio
 import time
 from collections.abc import Callable
 from types import ModuleType, SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import mcp
 import pytest
@@ -447,3 +447,36 @@ def test_watch_is_disarmed_when_capture_geometry_changes(monkeypatch: pytest.Mon
     assert turn.watch_until == 0.0
     assert turn.watch_baseline is None
     assert fake.notes == []
+
+
+def test_standard_session_says_listening_only_once_the_microphone_is_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    reports: list[str] = []
+    seen_before_mic: list[str] = []
+
+    class Brain:
+        async def warm(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    async def hear(api_key, model, sink, on_words, on_ready) -> None:
+        await asyncio.sleep(0.05)  # the transcription connection is still being set up
+        seen_before_mic.extend(reports)
+        on_ready()
+        await asyncio.sleep(0.05)
+        raise sess._Cancel
+
+    async def forever(*_: object) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(sess, "make_brain", lambda *_: Brain())
+    monkeypatch.setattr(sess, "hear_with_openai", hear)
+    monkeypatch.setattr(sess, "_frame_loop", forever)
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(poll_event=lambda: None))
+    ctx = SimpleNamespace(
+        report=reports.append, apps=[], powershell=False, raycast_hotkey=None, everything=False, browser=None,
+    )
+    settings = SimpleNamespace(openai_api_key="k", transcribe_model="t", provider="openai")
+    asyncio.run(sess._run_standard(cast(Any, settings), cast(Any, ctx)))
+    assert seen_before_mic == [] and reports == ["listening"]

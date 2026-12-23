@@ -33,6 +33,7 @@ _RESAMPLE_KERNEL *= 3.0 / float(np.sum(_RESAMPLE_KERNEL))
 
 Sink = Callable[[Heard], None]
 OnWords = Callable[[str], None]  # the words so far, while the user is still speaking
+OnReady = Callable[[], None]  # the microphone is on and what it hears is being listened to
 
 
 def to_realtime_rate(pcm: bytes) -> bytes:
@@ -70,7 +71,9 @@ def settled_words(text: str) -> str:
     return text if text.endswith((".", "?", "!")) else text.rpartition(" ")[0]
 
 
-async def hear_with_openai(api_key: str, model: str, sink: Sink, on_words: OnWords | None = None) -> None:
+async def hear_with_openai(
+    api_key: str, model: str, sink: Sink, on_words: OnWords | None = None, on_ready: OnReady | None = None,
+) -> None:
     async with AsyncOpenAI(api_key=api_key) as client:
         while True:
             try:
@@ -78,16 +81,16 @@ async def hear_with_openai(api_key: str, model: str, sink: Sink, on_words: OnWor
                     await conn.session.update(session=transcription_session(model))  # type: ignore[arg-type]
                     logger.info("live transcription on", extra={"model": model})
                     async with asyncio.TaskGroup() as tg:
-                        tg.create_task(_send_speech(conn))
+                        tg.create_task(_send_speech(conn, on_ready))
                         tg.create_task(_receive_transcripts(conn, sink, on_words))
             except* (OpenAIError, OSError, ConnectionClosed) as group:
                 logger.warning("live transcription dropped, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
             await asyncio.sleep(_RECONNECT_S)
 
 
-async def _send_speech(conn) -> None:
+async def _send_speech(conn, on_ready: OnReady | None = None) -> None:
     sent = 0
-    async with aclosing(speech_events()) as events:
+    async with aclosing(speech_events(on_open=on_ready)) as events:
         async for kind, pcm in events:
             if kind != "audio":
                 logger.info("speech started" if kind == "start" else "speech ended")
@@ -122,7 +125,7 @@ async def _receive_transcripts(conn, sink: Sink, on_words: OnWords | None = None
             logger.warning("live transcription error", extra={"error": event.error.message})
 
 
-async def hear_audio(sink: Sink) -> None:
-    async with aclosing(utterances(lambda: None)) as recordings:
+async def hear_audio(sink: Sink, on_ready: OnReady | None = None) -> None:
+    async with aclosing(utterances(lambda: None, on_ready)) as recordings:
         async for audio in recordings:
             sink(Heard(audio=audio))

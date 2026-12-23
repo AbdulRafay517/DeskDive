@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 
 _TIMEOUT_S = 30.0
 _MAX_OUTPUT = 4000
@@ -196,10 +196,14 @@ def _get_worker(admit: Callable[[], AbstractContextManager] = nullcontext) -> _P
     return _WORKER
 
 
-def warm() -> None:
-    """Start the background PowerShell worker early so even the first command is fast."""
-    with _LOCK:
-        _get_worker()
+# Loads what the first commands need (process and object cmdlets, the COM shell) so that none of them waits for it.
+_WARM_COMMAND = "$null = Get-Process -Id $PID | Select-Object Id; $null = New-Object -ComObject WScript.Shell"
+
+
+def warm(admit: Callable[[], AbstractContextManager] | None = None) -> None:
+    """Start the background PowerShell worker early and run one command in it, so the first real command is fast."""
+    with suppress(RuntimeError):  # the user holds control: the first command starts the shell instead
+        run_powershell(_WARM_COMMAND, admit=admit)
 
 
 def run_powershell(command: str, *, admit: Callable[[], AbstractContextManager] | None = None) -> dict[str, object]:
