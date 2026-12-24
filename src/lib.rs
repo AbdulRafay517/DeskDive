@@ -66,11 +66,11 @@ fn stop(py: Python<'_>) -> PyResult<()> {
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::capture::{capture_frame, Frame};
+    use super::capture::{backdrop_luma, capture_frame, Frame};
     #[pymodule_export]
     use super::hooks::{await_decision, cancel_decision, poll_event, reset_gate, set_agent_control};
     #[pymodule_export]
-    use super::input::{click, paste_text, press_keys, scroll};
+    use super::input::{click, focus_window, hover, paste_text, press_keys, scroll};
     #[pymodule_export]
     use super::overlay::{overlay_clear, overlay_clear_marks, overlay_mark, overlay_status, overlay_text};
     #[pymodule_export]

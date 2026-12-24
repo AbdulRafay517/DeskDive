@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
     AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_WORDBREAK, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_SINGLELINE, DT_NOPREFIX, DT_WORDBREAK, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -40,11 +40,11 @@ const FRAME_MS: u32 = 16; // ~60 fps while animating
 const IDLE_FRAME_MS: u32 = 100;
 
 // Typography and pill layout (base 96 DPI pixels; scaled via DpiMetrics).
-const FONT_PX: i32 = 26;
+const FONT_PX: i32 = 14;
 const INK_FONT_PX: i32 = 30;
 const BADGE_FONT_PX: i32 = 15;
-const PAD_X: i32 = 22;
-const PAD_Y: i32 = 13;
+const PAD_X: i32 = 11;
+const PAD_Y: i32 = 5;
 const DOT_SLOT: i32 = 22;
 const MAX_CORNER_R: f32 = 28.0;
 const SHADOW_PAD: i32 = 16;
@@ -52,15 +52,11 @@ const SHADOW_OFFSET_Y: f32 = 5.0;
 
 // Dynamic positioning margins and avoidance (base 96 DPI pixels).
 const EDGE_MARGIN: i32 = 36;
-const TOP_MARGIN: i32 = 42;
+const TOP_MARGIN: i32 = 52;
 const BOTTOM_MARGIN: i32 = 80;
 const POINT_GAP: i32 = 36;
 const AVOID_PAD: i32 = 44;
 const FOCUS_TTL: Duration = Duration::from_secs(6);
-
-// Screen-edge status border (base 96 DPI pixels).
-const BORDER_THICKNESS: i32 = 4;
-const BORDER_GLOW: i32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DpiMetrics {
@@ -80,8 +76,6 @@ pub(crate) struct DpiMetrics {
     bottom_margin: i32,
     point_gap: i32,
     avoid_pad: i32,
-    border_thickness: i32,
-    border_glow: i32,
 }
 
 impl DpiMetrics {
@@ -110,8 +104,6 @@ impl DpiMetrics {
             bottom_margin: px(BOTTOM_MARGIN),
             point_gap: px(POINT_GAP),
             avoid_pad: px(AVOID_PAD),
-            border_thickness: px(BORDER_THICKNESS).max(2),
-            border_glow: px(BORDER_GLOW).max(4),
         }
     }
 }
@@ -221,7 +213,7 @@ impl CaptionKind {
     }
 
     fn has_dot(self) -> bool {
-        matches!(self, Self::Status | Self::Confirm)
+        matches!(self, Self::Confirm)
     }
 
     fn dot_color(self) -> (f32, f32, f32) {
@@ -233,7 +225,7 @@ impl CaptionKind {
 
     fn border_color(self) -> (f32, f32, f32, f32) {
         match self {
-            Self::Status => (56.0, 189.0, 248.0, 0.34),
+            Self::Status => (255.0, 255.0, 255.0, 0.14),
             Self::Confirm => (251.0, 146.0, 60.0, 0.58),
             Self::User => (226.0, 232.0, 240.0, 0.16),
             Self::Notice => (203.0, 213.0, 225.0, 0.18),
@@ -245,7 +237,7 @@ impl CaptionKind {
         match self {
             Self::Confirm => ((34.0, 21.0, 15.0), (18.0, 13.0, 11.0), 0.94),
             Self::User => ((20.0, 23.0, 30.0), (12.0, 14.0, 19.0), 0.88),
-            Self::Status => ((16.0, 19.0, 25.0), (10.0, 12.0, 17.0), 0.92),
+            Self::Status => ((47.0, 49.0, 55.0), (29.0, 31.0, 36.0), 0.83),
             _ => ((17.0, 18.0, 22.0), (10.0, 11.0, 14.0), 0.95),
         }
     }
@@ -305,7 +297,7 @@ struct OverlayState {
     reply: Option<Mark>,      // the agent's words, written on the desktop
     caption: Option<CaptionItem>, // status and confirmation pills
     last_focus: Option<(i32, i32, Instant)>,
-    status_border: Option<StatusKind>,
+    status: Option<(StatusKind, Vec<u16>)>,
 }
 
 impl OverlayState {
@@ -315,7 +307,7 @@ impl OverlayState {
             reply: None,
             caption: None,
             last_focus: None,
-            status_border: None,
+            status: None,
         }
     }
 }
@@ -547,53 +539,44 @@ pub(crate) fn compute_target_rect(
     }
 }
 
-fn edge_alpha(dist: i32, thickness: i32, glow: i32) -> f32 {
-    if dist < thickness {
-        0.88
-    } else if glow > 0 && dist < thickness + glow {
-        let t = (dist - thickness + 1) as f32 / (glow + 1) as f32;
-        0.30 * (1.0 - t).powi(2)
-    } else {
-        0.0
-    }
+fn indicator(status: Option<&str>, detail: Option<&str>) -> Option<(StatusKind, Vec<u16>)> {
+    let kind = StatusKind::parse(status)?;
+    let label = match status?.trim().to_ascii_lowercase().as_str() {
+        "reconnecting" => "Reconnecting…",
+        "thinking" => "Thinking",
+        "handoff" | "takeover" | "stopping" => "Returning control…",
+        _ => match kind {
+            StatusKind::Starting => "Starting voice…",
+            StatusKind::Listening => "Listening",
+            StatusKind::Working => detail.filter(|s| !s.is_empty()).unwrap_or("Working"),
+            StatusKind::Attention => "Waiting for confirmation",
+            StatusKind::Error => "Session error",
+        },
+    };
+    Some((kind, label.encode_utf16().collect()))
 }
 
-// Draws a DPI-scaled status border inside the monitor bounds over a transparent interior.
-fn draw_status_border(cv: &mut Canvas, kind: StatusKind, m: &DpiMetrics) {
-    if cv.w <= 0 || cv.h <= 0 {
-        return;
-    }
+// A shaded disc with a dark wave cut across it. Only this small area carries state color.
+fn draw_icon(cv: &mut Canvas, kind: StatusKind, scale: f32) {
     let (r, g, b) = kind.rgb();
-    let half_min = (cv.w / 2).min(cv.h / 2);
-    let thickness = m.border_thickness.min(half_min).max(1);
-    let glow = m.border_glow.min(half_min.saturating_sub(thickness)).max(0);
-    let band = (thickness + glow).min(cv.w).min(cv.h);
-    let mut paint = |x: i32, y: i32| {
-        let dist = x.min(cv.w - 1 - x).min(y).min(cv.h - 1 - y);
-        let a = edge_alpha(dist, thickness, glow);
-        if a > 0.002 {
-            let idx = (y * cv.w + x) as usize;
-            cv.px[idx] = blend_over(cv.px[idx], r, g, b, a);
-        }
-    };
-    let bottom_start = (cv.h - band).max(band);
-    for y in 0..band {
-        for x in 0..cv.w {
-            paint(x, y);
-        }
-    }
-    for y in bottom_start..cv.h {
-        for x in 0..cv.w {
-            paint(x, y);
-        }
-    }
-    let right_start = (cv.w - band).max(band);
-    for y in band..bottom_start {
-        for x in 0..band {
-            paint(x, y);
-        }
-        for x in right_start..cv.w {
-            paint(x, y);
+    let cx = cv.w as f32 * 0.5;
+    let cy = 31.0 * scale;
+    let radius = 19.0 * scale;
+    let pad = radius + 5.0 * scale;
+    for y in ((cy - pad) as i32).max(0)..((cy + pad).ceil() as i32).min(cv.h) {
+        for x in ((cx - pad) as i32).max(0)..((cx + pad).ceil() as i32).min(cv.w) {
+            let u = (x as f32 + 0.5 - cx) / radius;
+            let v = (y as f32 + 0.5 - cy) / radius;
+            let d = (u.hypot(v) - 1.0) * radius;
+            let pixel = &mut cv.px[(y * cv.w + x) as usize];
+            let shadow = (1.0 - d.max(0.0) / (5.0 * scale)).max(0.0);
+            *pixel = blend_over(*pixel, 0.0, 0.0, 0.0, 0.23 * shadow * shadow);
+            let light = (0.22 - v * 0.32 - u * 0.12 + 0.35 * (1.0 + d / scale).max(0.0)).clamp(0.0, 1.0);
+            let tint = |c: f32| c + (255.0 - c) * light;
+            *pixel = blend_over(*pixel, tint(r), tint(g), tint(b), (0.5 - d).clamp(0.0, 1.0));
+            let wave = (v + 0.16 * (u * 5.5).sin()).abs();
+            let stroke = (wave - 0.09).max(u.abs() - 0.51);
+            *pixel = blend_over(*pixel, 13.0, 25.0, 43.0, (0.5 - stroke * radius).clamp(0.0, 1.0));
         }
     }
 }
@@ -724,6 +707,65 @@ fn draw_caption(
         * ((exit_p - 0.20) / 0.80).clamp(0.0, 1.0);
     let text_alpha = text_reveal * (0.76 + 0.24 * ease_out_cubic(update_age / TEXT_POP_S));
 
+    paint_caption(cv, dc, &mut buf, fmt, m, CaptionLayout {
+        kind: cap.kind, text_rgb: cap.text_rgb, cur_cx, anim_cy, hx, hy, corner_r,
+        tw, th, dot_w, alpha, text_alpha, age,
+    });
+
+    // 60 fps while entering, exiting, gliding or morphing; slowly while only pulsing or watching for the cursor.
+    if age < ENTER_S || rem <= EXIT_S || update_age < TEXT_POP_S || moving {
+        Some(FRAME_MS)
+    } else if cap.kind.has_dot() || matches!(cap.anchor, Anchor::Auto | Anchor::NearCursor) {
+        // Wake in time for the exit animation to start on its first frame.
+        Some(IDLE_FRAME_MS.min((((rem - EXIT_S) * 1000.0) as u32).max(1)))
+    } else {
+        None
+    }
+}
+
+// Session labels switch immediately and never schedule animation frames.
+fn draw_label(cv: &mut Canvas, dc: HDC, label: &[u16], m: &DpiMetrics) {
+    let mut buf = label.to_vec();
+    // Measuring with DT_END_ELLIPSIS and an empty rect returns the truncated width.
+    let measure = DT_SINGLELINE | DT_NOPREFIX;
+    let fmt = measure | DT_CENTER | DT_END_ELLIPSIS;
+    let mut rect = RECT::default();
+    // SAFETY: the overlay owns the selected font and DC for the entire redraw.
+    unsafe { DrawTextW(dc, &mut buf, &mut rect, measure | DT_CALCRECT) };
+    let tw = rect.right.min((300.0 * m.scale) as i32).min(cv.w / 2);
+    let th = rect.bottom;
+    let hy = (th + 2 * m.pad_y) as f32 / 2.0;
+    paint_caption(cv, dc, &mut buf, fmt, m, CaptionLayout {
+        kind: CaptionKind::Status, text_rgb: None,
+        cur_cx: cv.w as f32 / 2.0, anim_cy: m.top_margin as f32 + hy,
+        hx: (tw + 2 * m.pad_x) as f32 / 2.0, hy, corner_r: hy,
+        tw, th, dot_w: 0, alpha: 1.0, text_alpha: 1.0, age: 0.0,
+    });
+}
+
+struct CaptionLayout {
+    kind: CaptionKind,
+    text_rgb: Option<(f32, f32, f32)>,
+    cur_cx: f32,
+    anim_cy: f32,
+    hx: f32,
+    hy: f32,
+    corner_r: f32,
+    tw: i32,
+    th: i32,
+    dot_w: i32,
+    alpha: f32,
+    text_alpha: f32,
+    age: f32,
+}
+
+fn paint_caption(
+    cv: &mut Canvas, dc: HDC, buf: &mut [u16], fmt: DRAW_TEXT_FORMAT,
+    m: &DpiMetrics, layout: CaptionLayout,
+) {
+    let CaptionLayout {
+        kind, text_rgb, cur_cx, anim_cy, hx, hy, corner_r, tw, th, dot_w, alpha, text_alpha, age,
+    } = layout;
     let left = ((cur_cx - hx).floor() as i32).clamp(0, cv.w - 1);
     let right = ((cur_cx + hx).ceil() as i32).clamp(left + 1, cv.w);
     let top = ((anim_cy - hy).floor() as i32).clamp(0, cv.h - 1);
@@ -752,7 +794,7 @@ fn draw_caption(
             bottom: text_bottom,
         };
         // SAFETY: dc has our DIB and font selected; rc lies inside the DIB.
-        unsafe { DrawTextW(dc, &mut buf, &mut rc, fmt) };
+        unsafe { DrawTextW(dc, buf, &mut rc, fmt) };
     }
 
     let mut glyph_cov = vec![0u8; text_w * text_h];
@@ -772,12 +814,12 @@ fn draw_caption(
     let s_bottom = (bottom + m.shadow_pad + m.shadow_offset_y.ceil() as i32).min(cv.h);
 
     let ((bg_top_r, bg_top_g, bg_top_b), (bg_bot_r, bg_bot_g, bg_bot_b), bg_max_a) =
-        cap.kind.bg_colors();
-    let (brd_r, brd_g, brd_b, brd_a) = cap.kind.border_color();
+        kind.bg_colors();
+    let (brd_r, brd_g, brd_b, brd_a) = kind.border_color();
 
     for y in s_top..s_bottom {
         let py = y as f32 + 0.5;
-        let grad_t = ((py - (anim_cy - hy)) / box_h).clamp(0.0, 1.0);
+        let grad_t = ((py - (anim_cy - hy)) / (2.0 * hy)).clamp(0.0, 1.0);
         let bg_r = bg_top_r + (bg_bot_r - bg_top_r) * grad_t;
         let bg_g = bg_top_g + (bg_bot_g - bg_top_g) * grad_t;
         let bg_b = bg_top_b + (bg_bot_b - bg_top_b) * grad_t;
@@ -830,11 +872,11 @@ fn draw_caption(
     }
 
     // 3. Optional animated pulsing Skydive status/confirm indicator dot.
-    if cap.kind.has_dot() {
+    if kind.has_dot() {
         let dot_cx = left as f32 + m.pad_x as f32 + 5.0 * m.scale;
         let dot_cy = anim_cy;
         let pulse = 0.5 + 0.5 * (age * 4.5 + PI * 0.5).sin();
-        let (dr, dg, db) = cap.kind.dot_color();
+        let (dr, dg, db) = kind.dot_color();
         let halo_r = (10.0 + 2.5 * pulse) * m.scale;
         let core_r = 4.2 * m.scale;
         let d_left = ((dot_cx - halo_r).floor() as i32).max(0);
@@ -860,7 +902,7 @@ fn draw_caption(
     }
 
     // 4. Composite crisp antialiased text onto the pill (clipped to the current blooming capsule).
-    let (tr, tg, tb) = cap.text_rgb.unwrap_or_else(|| cap.kind.text_color());
+    let (tr, tg, tb) = text_rgb.unwrap_or_else(|| kind.text_color());
     if text_alpha > 0.01 {
         for (row_idx, y) in (text_top..text_bottom).enumerate() {
             let py = y as f32 + 0.5;
@@ -889,15 +931,6 @@ fn draw_caption(
         }
     }
 
-    // 60 fps while entering, exiting, gliding or morphing; slowly while only pulsing or watching for the cursor.
-    if age < ENTER_S || rem <= EXIT_S || update_age < TEXT_POP_S || moving {
-        Some(FRAME_MS)
-    } else if cap.kind.has_dot() || matches!(cap.anchor, Anchor::Auto | Anchor::NearCursor) {
-        // Wake in time for the exit animation to start on its first frame.
-        Some(IDLE_FRAME_MS.min((((rem - EXIT_S) * 1000.0) as u32).max(1)))
-    } else {
-        None
-    }
 }
 
 struct Surface {
@@ -911,6 +944,7 @@ struct Surface {
     metrics: DpiMetrics,
     old_bmp: HGDIOBJ,
     old_font: HGDIOBJ,
+    confirm_font: windows::Win32::Graphics::Gdi::HFONT,
     fonts: ink::Fonts,
 }
 
@@ -964,18 +998,30 @@ fn redraw(hwnd: HWND, s: &Surface) {
     for mark in &st.marks {
         mark.draw_under(&mut cv, now, scale);
     }
-    if let Some(status) = st.status_border {
-        draw_status_border(&mut cv, status, &s.metrics);
-    }
     let mut next_frame: Option<u32> = None;
     for mark in st.marks.iter_mut().chain(st.reply.as_mut()) {
         if mark.draw(&mut cv, now, scale) {
             next_frame = Some(FRAME_MS);
         }
     }
+    if let Some((kind, label)) = &st.status {
+        if st.caption.is_none() {
+            draw_label(&mut cv, s.dc, label, &s.metrics);
+        }
+        draw_icon(&mut cv, *kind, scale);
+    }
     if let Some(cap) = st.caption.as_mut() {
+        // Confirmation is a safety decision and needs a comfortably readable size.
+        let previous_font = if cap.kind == CaptionKind::Confirm {
+            Some(unsafe { SelectObject(s.dc, s.confirm_font.into()) })
+        } else {
+            None
+        };
         if let Some(ms) = draw_caption(&mut cv, s.dc, cap, now, cursor, avoid_point, origin, &s.metrics) {
             next_frame = Some(next_frame.map_or(ms, |soonest| soonest.min(ms)));
+        }
+        if let Some(font) = previous_font {
+            unsafe { SelectObject(s.dc, font) };
         }
     }
 
@@ -1146,6 +1192,7 @@ unsafe fn create_surface(left: i32, top: i32, w: i32, h: i32, dpi: u32) -> Resul
         let face = |px: i32, weight: i32, name: PCWSTR| {
             CreateFontW(px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, name)
         };
+        let confirm_font = face((22.0 * metrics.scale).round() as i32, FW_SEMIBOLD.0 as i32, w!("Segoe UI"));
         let fonts = ink::Fonts {
             ink: face(metrics.ink_font_px, FW_NORMAL.0 as i32, w!("Segoe Script")),
             badge: face(metrics.badge_font_px, FW_BOLD.0 as i32, w!("Segoe UI")),
@@ -1165,6 +1212,7 @@ unsafe fn create_surface(left: i32, top: i32, w: i32, h: i32, dpi: u32) -> Resul
             metrics,
             old_bmp,
             old_font,
+            confirm_font,
             fonts,
         })
     }
@@ -1176,6 +1224,7 @@ unsafe fn destroy_surface(s: Surface) {
         let font = SelectObject(s.dc, s.old_font);
         let _ = DeleteObject(bmp);
         let _ = DeleteObject(font);
+        let _ = DeleteObject(s.confirm_font.into());
         let _ = DeleteObject(s.fonts.ink.into());
         let _ = DeleteObject(s.fonts.badge.into());
         let _ = DeleteDC(s.dc);
@@ -1288,10 +1337,13 @@ fn overlay_thread(ready: mpsc::Sender<Result<u32, String>>) {
         let _ = UnregisterClassW(CLASS, GetModuleHandleW(None).ok().map(Into::into));
     }
     let mut state = lock(&STATE);
-    state.status_border = None;
+    state.status = None;
 }
 
 pub(crate) fn start_overlay() -> Result<(), String> {
+    if std::env::var("DESKSURF_HOST_OVERLAY").as_deref() == Ok("1") {
+        return Ok(());
+    }
     let mut t = lock(&THREAD);
     if t.is_some() {
         return Ok(());
@@ -1487,22 +1539,22 @@ pub fn overlay_clear(py: Python<'_>) {
         let st = &mut *state;
         st.marks.iter_mut().chain(st.reply.as_mut()).for_each(|m| m.fade_out(now));
         st.caption = None;
-        // Keep the screen-edge status border independent of temporary caption/circle clearing.
+        // Keep the session indicator independent of temporary caption/circle clearing.
         drop(state);
         post_redraw();
     });
 }
 
 #[pyfunction]
-#[pyo3(signature = (status=None))]
-pub fn overlay_status(py: Python<'_>, status: Option<&str>) {
-    let next = StatusKind::parse(status);
+#[pyo3(signature = (status=None, detail=None))]
+pub fn overlay_status(py: Python<'_>, status: Option<&str>, detail: Option<&str>) {
+    let next = indicator(status, detail);
     py.detach(|| {
         let mut state = lock(&STATE);
-        if state.status_border == next {
+        if state.status == next {
             return;
         }
-        state.status_border = next;
+        state.status = next;
         drop(state);
         post_redraw();
     });
@@ -1600,25 +1652,69 @@ mod tests {
         let m150 = DpiMetrics::for_dpi(144);
         let m200 = DpiMetrics::for_dpi(192);
         assert_eq!(m100.font_px, FONT_PX);
-        assert_eq!(m100.border_thickness, BORDER_THICKNESS);
         assert!(m150.font_px > m100.font_px);
         assert_eq!(m200.font_px, FONT_PX * 2);
-        assert_eq!(m200.border_thickness, BORDER_THICKNESS * 2);
         assert_eq!(DpiMetrics::for_dpi(0).dpi, DEFAULT_DPI);
     }
 
     #[test]
-    fn status_border_paints_edges_and_keeps_interior_transparent() {
-        let m = DpiMetrics::for_dpi(96);
-        let (w, h) = (120, 80);
-        let mut px = vec![0u32; (w * h) as usize];
-        let mut cv = Canvas { px: &mut px, w, h };
-        draw_status_border(&mut cv, StatusKind::Listening, &m);
-        // Outer edge pixels have non-zero alpha.
-        assert!((cv.px[0] >> 24) > 200);
-        assert!((cv.px[(h - 1) as usize * w as usize + (w - 1) as usize] >> 24) > 200);
-        // Center interior remains completely transparent.
-        assert_eq!(cv.px[(h / 2) as usize * w as usize + (w / 2) as usize], 0);
+    fn session_label_renders_text_in_one_bounded_row() {
+        for dpi in [96, 144, 192] {
+            let (w, h) = (1280, 240);
+            // SAFETY: this test owns the DIB and uses it only on this thread.
+            unsafe {
+                let surface = create_surface(0, 0, w, h, dpi).unwrap();
+                let px = std::slice::from_raw_parts_mut(surface.px, (w * h) as usize);
+                let mut cv = Canvas { px, w, h };
+                for text in ["Listening", &"Opening a long app name ".repeat(10)] {
+                    cv.px.fill(0);
+                    draw_label(&mut cv, surface.dc, &text.encode_utf16().collect::<Vec<_>>(), &surface.metrics);
+                    let scale = surface.metrics.scale;
+                    let mut bright = 0;
+                    let mut left = w;
+                    let mut right = 0;
+                    for (i, pixel) in cv.px.iter().enumerate() {
+                        if *pixel != 0 {
+                            assert!(((i as i32 % w - w / 2).abs() as f32) < 180.0 * scale);
+                            assert!((35.0..105.0).contains(&((i as i32 / w) as f32 / scale)));
+                            if pixel & 255 > 160 {
+                                bright += 1;
+                                left = left.min(i as i32 % w);
+                                right = right.max(i as i32 % w);
+                            }
+                        }
+                    }
+                    assert!(bright > 20);
+                    // A single letter followed by an ellipsis also produces bright pixels.
+                    assert!((right - left) as f32 > 35.0 * scale, "truncated label at {dpi} DPI");
+                }
+                destroy_surface(surface);
+            }
+        }
+    }
+
+    #[test]
+    fn icon_is_local_and_uses_activity_color() {
+        let mut px = vec![0; 320 * 180];
+        let mut cv = Canvas { px: &mut px, w: 320, h: 180 };
+        draw_icon(&mut cv, StatusKind::Listening, 1.0);
+        let sample = 40 * 320 + 160;
+        let teal = cv.px[sample];
+        assert_ne!(teal, 0);
+        assert!(cv.px.iter().enumerate().all(|(i, p)| *p == 0 ||
+            ((136..184).contains(&(i % 320)) && (7..55).contains(&(i / 320)))));
+        cv.px.fill(0);
+        draw_icon(&mut cv, StatusKind::Working, 1.0);
+        assert_ne!(teal, cv.px[sample]);
+    }
+
+    #[test]
+    fn detail_only_replaces_working_text() {
+        for (phase, expected) in [("acting", "Opening Notepad"), ("listening", "Listening"),
+            ("thinking", "Thinking"), ("reconnecting", "Reconnecting…")] {
+            let (_, text) = indicator(Some(phase), Some("Opening Notepad")).unwrap();
+            assert_eq!(String::from_utf16_lossy(&text), expected);
+        }
     }
 
     #[test]

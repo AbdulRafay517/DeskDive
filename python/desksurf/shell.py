@@ -46,14 +46,15 @@ while ($true) {
     $err = New-Object System.Text.StringBuilder
     try {
         $sb = [scriptblock]::Create($cmd)
-        & $sb 2>&1 | ForEach-Object {
+        & $sb 2>&1 3>&1 6>&1 | ForEach-Object {
             if ($_ -is [System.Management.Automation.ErrorRecord]) {
                 [void]$err.AppendLine($_.ToString())
                 $ok = $false
             } else {
-                $s = if ($_ -is [string]) { $_ } else { ($_ | Out-String).TrimEnd("`r", "`n") }
-                [void]$out.AppendLine($s)
+                $_
             }
+        } | Out-String -Stream | ForEach-Object {
+            [void]$out.AppendLine($_)
         }
         if (-not $?) { $ok = $false }
     } catch {

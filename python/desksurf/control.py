@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from desksurf import _native, shell
+from desksurf import _native, overlay, shell
 
 if TYPE_CHECKING:
     from desksurf.settings import Settings
@@ -23,10 +23,11 @@ class Status:
     phase: str = "stopped"
     activity: str | None = None
     error: str | None = None
+    detail: str | None = None
 
 
 def overlay_status_name(status: Status) -> str | None:
-    """Map authoritative controller status to the native screen-edge border state."""
+    """Map authoritative controller status to the native session indicator."""
     if status.phase == "error":
         return "error"
     if status.phase == "stopping":
@@ -39,9 +40,11 @@ def overlay_status_name(status: Status) -> str | None:
 
 
 def _sync_overlay(status: Status) -> None:
+    if overlay.host_overlay_enabled():
+        return
     update = getattr(_native, "overlay_status", None)
     if callable(update):
-        update(overlay_status_name(status))
+        update(overlay_status_name(status), status.detail)
 
 
 class SessionControl:
@@ -51,7 +54,8 @@ class SessionControl:
         self._threads: set[asyncio.Future] = set()
         self._notify = notify
         self._activity = "starting"
-        self._operations: dict[str, int] = {}
+        self._operations: dict[object, tuple[str, str | None]] = {}
+        self.detail: str | None = None
         self._external_calls = 0
 
     @property
@@ -86,21 +90,24 @@ class SessionControl:
 
     def _emit(self) -> None:
         if self.allowed:
-            visible = next(
-                (name for name in ("confirmation", "acting") if self._operations.get(name)),
-                self._activity,
+            # Confirmation wins, then the newest active tool. Calls can finish out of order.
+            active = list(self._operations.values())
+            visible, self.detail = next(
+                (item for item in reversed(active) if item[0] == "confirmation"),
+                active[-1] if active else (self._activity, None),
             )
             self._notify(visible)
 
     @contextmanager
-    def operation(self, activity: str, *, external: bool = False) -> Iterator[None]:
-        self._operations[activity] = self._operations.get(activity, 0) + 1
+    def operation(self, activity: str, *, detail: str | None = None, external: bool = False) -> Iterator[None]:
+        token = object()
+        self._operations[token] = (activity, detail)
         self._external_calls += external
-        self._emit()
         try:
+            self._emit()
             yield
         finally:
-            self._operations[activity] -= 1
+            del self._operations[token]
             self._external_calls -= external
             self._emit()
 
@@ -145,8 +152,8 @@ class Controller:
         if status.generation < self._status.generation:
             return
         if status != self._status:
-            self._status = status
             _sync_overlay(status)
+            self._status = status
             self._on_status(status)
 
     async def enable(self, settings: "Settings") -> Status:
@@ -158,7 +165,7 @@ class Controller:
             status = self.status
             if status.generation == generation and status.mode == "agent":
                 phase = "starting" if activity == "starting" else "active"
-                self._publish(replace(status, activity=activity, phase=phase))
+                self._publish(replace(status, activity=activity, phase=phase, detail=control.detail))
 
         control = SessionControl(notify)
         _native.set_agent_control(True)

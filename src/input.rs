@@ -12,8 +12,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, IsIconic, ShowWindowAsync, SwitchToThisWindow,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
 };
 
 use crate::gate::BlockReason;
@@ -25,6 +27,8 @@ const WHEEL_DELTA: i32 = 120;
 const PASTE_SETTLE: Duration = Duration::from_millis(500);
 // ponytail: a user who never goes idle gets user_active after this, so the agent looks again instead of hanging.
 const USER_WAIT: Duration = Duration::from_secs(5);
+// How long a window gets to come to the front.
+const FOCUS_WAIT: Duration = Duration::from_secs(1);
 
 enum Fail {
     Blocked(&'static str),
@@ -297,6 +301,46 @@ fn swap_paste_guarded<E: From<String>>(
 #[pyo3(signature = (x, y, button = "left", double = false))]
 pub fn click(py: Python<'_>, x: i32, y: i32, button: &str, double: bool) -> PyResult<()> {
     py.detach(|| click_inner(x, y, button, double)).map_err(to_py)
+}
+
+#[pyfunction]
+pub fn hover(py: Python<'_>, x: i32, y: i32) -> PyResult<()> {
+    py.detach(|| {
+        wait_for_user();
+        admit(|| move_to(x, y))
+    })
+    .map_err(to_py)
+}
+
+/// Brings a window to the front, restoring it if minimized. Returns whether Windows reports it in front.
+#[pyfunction]
+pub fn focus_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
+    py.detach(|| {
+        let hwnd = HWND(handle as *mut _);
+        wait_for_user();
+        admit(|| {
+            // SAFETY: both calls accept any handle value; a stale one is ignored.
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                }
+                SwitchToThisWindow(hwnd, true);
+            }
+            Ok(())
+        })?;
+        let deadline = Instant::now() + FOCUS_WAIT;
+        loop {
+            // SAFETY: GetForegroundWindow has no preconditions.
+            if unsafe { GetForegroundWindow() } == hwnd {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(20));
+        }
+    })
+    .map_err(to_py)
 }
 
 #[pyfunction]

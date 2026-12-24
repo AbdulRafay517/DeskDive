@@ -8,6 +8,7 @@ from typing import Any, cast
 import pytest
 from desksurf import agent as agent_mod
 from desksurf import brains as brains_mod
+from desksurf import tools as tools_mod
 from desksurf.agent import Agent
 from desksurf.apps import StartApp
 from desksurf.brains import (
@@ -365,14 +366,18 @@ def test_agent_emits_live_status_captions_during_steps_and_waits(monkeypatch: py
     native_calls = _fake_native(monkeypatch, b"after")
     ctx = _ctx(b"before")
 
+    events = []
+    ctx.native.overlay_status = lambda phase, detail: events.append((phase, detail))
+
     async def scenario() -> None:
         step = 0
         done = asyncio.Event()
 
-        async def fake_dispatch(name: str, args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        async def fake_handler(args, context):
             return {"ok": True}
 
-        monkeypatch.setattr(agent_mod, "dispatch", fake_dispatch)
+        for name in ("run_powershell", "wait"):
+            monkeypatch.setitem(tools_mod._HANDLERS, name, fake_handler)
 
         async def handle(events, on_text):
             nonlocal step
@@ -395,13 +400,9 @@ def test_agent_emits_live_status_captions_during_steps_and_waits(monkeypatch: py
             await worker
 
     asyncio.run(scenario())
-    assert native_calls["captions"] == [
-        "Thinking...",
-        "Running command...",
-        "Step 2: Waiting for screen...",
-        "Working...",
-        "All set.",
-    ]
+    assert native_calls["captions"] == ["All set."]
+    assert [detail for _, detail in events if detail] == ["Running command", "Waiting for screen"]
+    assert ("thinking", None) in events
 
 
 def test_ear_resample_and_session_config() -> None:
@@ -416,7 +417,7 @@ def test_ear_resample_and_session_config() -> None:
     assert "Spotify" in cfg["audio"]["input"]["transcription"]["prompt"]
 
 
-def test_agent_anchors_status_caption_near_click_target(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agent_keeps_status_off_click_target(monkeypatch: pytest.MonkeyPatch) -> None:
     native_calls = _fake_native(monkeypatch)
     frame = SimpleNamespace(jpeg=b"before", width=1280, height=720, screen_left=0, screen_top=0, screen_width=2560, screen_height=1440)
     ctx = ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike, frame), [])
@@ -448,9 +449,8 @@ def test_agent_anchors_status_caption_near_click_target(monkeypatch: pytest.Monk
             await worker
 
     asyncio.run(scenario())
-    click_calls = [c for c in native_calls["overlay_calls"] if c[0] == "Clicking..."]
-    assert len(click_calls) == 1
-    assert click_calls[0][2] == {"x": 1280, "y": 360, "kind": "status"}
+    click_calls = [c for c in native_calls["overlay_calls"] if c[2].get("kind") == "status"]
+    assert not click_calls
     reply_calls = [c for c in native_calls["overlay_calls"] if c[0] == "Clicked."]
     assert len(reply_calls) == 1
     assert reply_calls[0][2] == {"kind": "reply"}

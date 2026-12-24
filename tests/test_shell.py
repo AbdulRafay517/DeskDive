@@ -86,3 +86,23 @@ def test_runs_hidden_without_a_window(monkeypatch: pytest.MonkeyPatch) -> None:
     worker = shell._PowerShellWorker()
     worker.close()
     assert isinstance(seen["creationflags"], int) and seen["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+
+def test_formatted_window_listing_survives_pipeline() -> None:
+    result = shell.run_powershell(
+        "Get-Process -Id $PID | Select-Object Id,ProcessName | Format-Table -AutoSize"
+    )
+    assert result["exit_code"] == 0
+    assert "ProcessName" in result["output"]
+
+
+def test_write_host_and_warnings_reach_the_output_in_order() -> None:
+    result = shell.run_powershell("Write-Host 'one'; Write-Output 'two'; Write-Warning 'three'")
+    assert result["exit_code"] == 0
+    assert [line.strip() for line in str(result["output"]).splitlines()] == ["one", "two", "three"]
+
+
+def test_errors_stay_out_of_the_output() -> None:
+    result = shell.run_powershell("Write-Host 'shown'; Write-Error 'broken'")
+    assert result["exit_code"] == 1
+    assert str(result["output"]).strip() == "shown" and "broken" in str(result["errors"])

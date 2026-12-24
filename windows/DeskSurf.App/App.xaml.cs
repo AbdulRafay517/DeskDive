@@ -13,6 +13,9 @@ public partial class App : Application
     private readonly SettingsStore _store = new();
     private readonly AppInstance _instance;
     private MainWindow? _window;
+    private StatusOverlay? _overlay;
+    private DesktopOverlay? _desktopOverlay;
+    private GlobalHotkey? _hotkey;
     private SetupWindow? _setup;
     private UpdateInfo? _update;
     private TrayIcon? _tray;
@@ -42,6 +45,28 @@ public partial class App : Application
             ShowSettings();
             _window?.SetRuntimeState("DeskSurf could not create its tray icon.");
             return;
+        }
+        try
+        {
+            _overlay = new StatusOverlay();
+            _desktopOverlay = new DesktopOverlay();
+        }
+        catch (Exception exc) when (exc is InvalidOperationException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+        {
+            // Keep the native overlay renderer if the host cannot create protected overlay windows.
+            _desktopOverlay?.Close();
+            _desktopOverlay = null;
+            _overlay?.Close();
+            _overlay = null;
+        }
+        try
+        {
+            _hotkey = new GlobalHotkey(StartAgentControlFromHotkey);
+            RegisterSavedStartHotkey();
+        }
+        catch (IOException)
+        {
+            _hotkey = null;
         }
         StartWorker();
         if (FirstRun.Needed)
@@ -101,7 +126,11 @@ public partial class App : Application
         try
         {
             int generation = ++_workerGeneration;
-            _worker = new WorkerClient(state => _dispatcher.TryEnqueue(() => ApplyState(generation, state)));
+            bool hostOverlay = _overlay is not null && _desktopOverlay is not null;
+            _worker = new WorkerClient(
+                state => _dispatcher.TryEnqueue(() => ApplyState(generation, state)),
+                hostOverlay,
+                hostOverlay ? command => _dispatcher.TryEnqueue(() => _desktopOverlay?.Apply(command)) : null);
             _state = new(0, "user", "starting", null, null);
             UpdateControls();
         }
@@ -120,12 +149,20 @@ public partial class App : Application
         {
             if (!ReferenceEquals(state, WorkerState.Offline) && state.Generation < _state.Generation)
                 return;
+            // Tool labels can change many times during a single tray state.
+            bool detailOnly = (_state with { Detail = state.Detail }) == state;
             _state = state;
-            UpdateControls();
+            if (ReferenceEquals(state, WorkerState.Offline) || state.Phase == "error")
+                _desktopOverlay?.ClearAll();
+            if (detailOnly)
+                _overlay?.Update(state);
+            else
+                UpdateControls();
             return;
         }
 
         _recovering = true;
+        _desktopOverlay?.ClearAll();
         _state = new(state.Generation, "user", "stopping", null, null);
         UpdateControls();
         WorkerClient worker = _worker;
@@ -145,6 +182,7 @@ public partial class App : Application
 
     private void UpdateControls()
     {
+        _overlay?.Update(_state);
         _tray?.SetState(_state);
         _window?.SetUserControl(_sessionAvailable && !_enablePending && _state.HasUserControl);
         _window?.SetRuntimeState(_state.Label);
@@ -165,7 +203,14 @@ public partial class App : Application
             return;
         if (_window is null)
         {
-            _window = new MainWindow(_store, ValidateAsync, ShowSetup, ApplyUpdate);
+            _window = new MainWindow(
+                _store,
+                ValidateAsync,
+                ShowSetup,
+                ApplyUpdate,
+                ApplyStartHotkey,
+                SetHotkeyRecording,
+                GetHotkeyStatus);
             if (_update is not null)
                 _window.ShowUpdate(_update.TargetFullRelease.Version.ToString());
             _window.AppWindow.Closing += (_, args) =>
@@ -184,6 +229,50 @@ public partial class App : Application
         _window.Activate();
     }
 
+    private void RegisterSavedStartHotkey()
+    {
+        if (_hotkey is null)
+            return;
+        string? savedStart = null;
+        string? savedRaycast = null;
+        try
+        {
+            SettingsDraft draft = _store.Load();
+            savedStart = draft.Text.GetValueOrDefault(GlobalHotkey.SettingKey);
+            savedRaycast = draft.Text.GetValueOrDefault("DESKSURF_RAYCAST_HOTKEY");
+        }
+        catch (Exception exc) when (exc is IOException or InvalidDataException or JsonException or UnauthorizedAccessException)
+        {
+            // Fall back to environment or default shortcut when saved settings cannot be read.
+        }
+        string startText = GlobalHotkey.EffectiveStartText(savedStart, Environment.GetEnvironmentVariable(GlobalHotkey.SettingKey));
+        string raycastText = GlobalHotkey.EffectiveRaycastText(savedRaycast, Environment.GetEnvironmentVariable("DESKSURF_RAYCAST_HOTKEY"));
+        _hotkey.Apply(startText, raycastText, rollbackOnFailure: false);
+    }
+
+    private string? ApplyStartHotkey(string? rawStart, string? rawRaycast)
+    {
+        string startText = GlobalHotkey.EffectiveStartText(rawStart, Environment.GetEnvironmentVariable(GlobalHotkey.SettingKey));
+        string raycastText = GlobalHotkey.EffectiveRaycastText(rawRaycast, Environment.GetEnvironmentVariable("DESKSURF_RAYCAST_HOTKEY"));
+        if (_hotkey is null)
+        {
+            HotkeyRegistrationResult check = GlobalHotkey.ValidateConfiguration(startText, raycastText);
+            return check.Kind == HotkeyStatusKind.Conflict ? check.Message : "DeskSurf could not register global shortcuts in this session.";
+        }
+        HotkeyRegistrationResult result = _hotkey.Apply(startText, raycastText, rollbackOnFailure: true);
+        return result.Kind == HotkeyStatusKind.Conflict ? result.Message : null;
+    }
+
+    private void SetHotkeyRecording(bool recording) => _hotkey?.SetSuspended(recording);
+
+    private (string? ActiveDisplay, string? ConflictMessage) GetHotkeyStatus() =>
+        _hotkey is null
+            ? (null, "DeskSurf could not register global shortcuts in this session.")
+            : (_hotkey.Active?.Display, _hotkey.ConflictMessage);
+
+    // Global shortcut strictly starts agent control; stopping remains double-Esc (or tray click).
+    private async void StartAgentControlFromHotkey() => await StartAgentControlAsync();
+
     private async void Toggle()
     {
         if (_quitting || !_sessionAvailable || _tray?.IsAvailable != true)
@@ -193,7 +282,14 @@ public partial class App : Application
             await RequestUserControlAsync();
             return;
         }
-        if (_state.Phase is "stopping" or "starting")
+        await StartAgentControlAsync();
+    }
+
+    private async Task StartAgentControlAsync()
+    {
+        if (_quitting || !_sessionAvailable || _tray?.IsAvailable != true)
+            return;
+        if (_enablePending || _state.Mode == "agent" || _state.Phase is "stopping" or "starting")
             return;
         if (_worker is null)
         {
@@ -260,6 +356,12 @@ public partial class App : Application
             return;
         _quitting = true;
         _window?.SetUserControl(false);
+        _hotkey?.Dispose();
+        _hotkey = null;
+        _desktopOverlay?.Close();
+        _desktopOverlay = null;
+        _overlay?.Close();
+        _overlay = null;
         _tray?.Dispose();
         _setup?.Close();
         try

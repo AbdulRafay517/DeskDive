@@ -13,7 +13,7 @@
     <ApplicationIcon>DeskSurf.ico</ApplicationIcon>
     <Nullable>enable</Nullable>
     <!-- Release builds override this from the git tag: -p:Version=1.2.3 or 1.2.3-rc.1 -->
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>

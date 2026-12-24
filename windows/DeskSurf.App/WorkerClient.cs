@@ -5,7 +5,7 @@ using System.Collections.Concurrent;
 
 namespace DeskSurf.Windows;
 
-internal sealed record WorkerState(int Generation, string Mode, string Phase, string? Activity, string? Error)
+internal sealed record WorkerState(int Generation, string Mode, string Phase, string? Activity, string? Error, string? Detail = null)
 {
     internal static readonly WorkerState Offline = new(0, "user", "error", null, "DeskSurf worker is unavailable.");
     internal bool HasUserControl => Mode == "user" && Phase is "stopped" or "error";
@@ -32,6 +32,7 @@ internal sealed class WorkerClient : IAsyncDisposable
     private readonly TaskCompletionSource _hello = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Process _process;
     private readonly Action<WorkerState> _onState;
+    private readonly Action<OverlayCommand>? _onOverlay;
     private readonly Task _reader;
     private readonly Task _diagnostics;
     private int _sequence;
@@ -41,9 +42,10 @@ internal sealed class WorkerClient : IAsyncDisposable
 
     internal bool ExitConfirmed { get; private set; }
 
-    internal WorkerClient(Action<WorkerState> onState)
+    internal WorkerClient(Action<WorkerState> onState, bool hostOverlay, Action<OverlayCommand>? onOverlay = null)
     {
         _onState = onState;
+        _onOverlay = onOverlay;
         string root = AppContext.BaseDirectory;
         ProcessStartInfo start = new(Path.Combine(root, "runtime", "python.exe"))
         {
@@ -56,6 +58,7 @@ internal sealed class WorkerClient : IAsyncDisposable
             StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = new UTF8Encoding(false, true),
         };
+        start.Environment["DESKSURF_HOST_OVERLAY"] = hostOverlay ? "1" : "0";
         start.ArgumentList.Add("-u");
         start.ArgumentList.Add("-m");
         start.ArgumentList.Add("desksurf");
@@ -94,6 +97,13 @@ internal sealed class WorkerClient : IAsyncDisposable
                     case "reply":
                         if (_pending.TryRemove(body.GetProperty("id").GetInt32(), out var request))
                             request.TrySetResult(body.Clone());
+                        break;
+                    case "overlay":
+                        OverlayCommand command = body.GetProperty("overlay").Deserialize<OverlayCommand>(Json)
+                            ?? throw new InvalidDataException();
+                        if (command.Action is not ("text" or "mark" or "clear_marks" or "clear"))
+                            throw new InvalidDataException();
+                        _onOverlay?.Invoke(command);
                         break;
                     default:
                         throw new InvalidDataException();

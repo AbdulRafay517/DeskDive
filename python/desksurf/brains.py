@@ -24,7 +24,7 @@ from openai import AsyncOpenAI
 from openai.resources.responses.responses import AsyncResponsesConnection
 from websockets.exceptions import ConnectionClosed
 
-from desksurf import _native
+from desksurf import _native, overlay
 from desksurf.logging_config import TRANSCRIPT
 from desksurf.settings import DEFAULT_STANDARD_MODEL, Settings
 
@@ -493,7 +493,8 @@ class GeminiBrain:
                 if delay is None or attempt == _RATE_LIMIT_RETRIES:
                     raise
                 logger.warning("model rate limited", extra={"model": self.model, "retry_in_s": round(delay)})
-                _native.overlay_text(
+                overlay.text(
+                    _native,
                     f"Gemini rate limit reached. Continuing in {round(delay)} s.",
                     round(delay * 1000),
                     kind="notice",

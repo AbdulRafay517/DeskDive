@@ -5,7 +5,7 @@ from typing import cast
 
 import pytest
 from desksurf import tools as tools_mod
-from desksurf.apps import StartApp
+from desksurf.apps import OpenWindow, StartApp
 from desksurf.browser import Browser, to_declarations
 from desksurf.coords import FrameLike
 from desksurf.tools import (
@@ -46,6 +46,26 @@ def test_click_converts_to_screen() -> None:
     ctx, calls = make_ctx()
     assert asyncio.run(dispatch("click", {"x": 500, "y": 500}, ctx)) == {"ok": True}
     assert calls == [("click", 1280, 720, "left", False)]
+
+
+def test_hover_moves_to_the_same_point_as_click_without_clicking() -> None:
+    moves: list[tuple[int, int]] = []
+    ctx, calls = make_ctx(hover=lambda x, y: moves.append((x, y)))
+    assert asyncio.run(dispatch("hover", {"x": 500, "y": 500}, ctx)) == {"ok": True}
+    assert moves == [(1280, 720)] and calls == []
+
+
+def test_two_windows_of_one_app_are_listed_and_the_minimized_one_can_be_focused(monkeypatch: pytest.MonkeyPatch) -> None:
+    windows = [OpenWindow(11, "brave", "First", False, True), OpenWindow(22, "brave", "Second", True, False)]
+    monkeypatch.setattr(tools_mod.apps_mod, "list_windows", lambda: windows)
+    focused: list[int] = []
+    ctx, _ = make_ctx(focus_window=lambda handle: focused.append(handle) or handle == 22)
+    listed = asyncio.run(dispatch("list_windows", {}, ctx))["windows"]
+    assert listed[1] == {"id": 22, "app": "brave", "title": "Second", "minimized": True, "in_front": False}
+    assert asyncio.run(dispatch("focus_window", {"id": 22}, ctx)) == {"ok": True, "window_in_front": "Second"}
+    assert asyncio.run(dispatch("focus_window", {"id": 11}, ctx))["error"] == "not_in_front"
+    assert asyncio.run(dispatch("focus_window", {"id": 99}, ctx)) == {"error": "window_not_found"}
+    assert focused == [22, 11]
 
 
 def test_click_all_clicks_every_point_in_order(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -6,6 +6,23 @@ All notable changes to DeskSurf are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-24
+
+### Added
+
+- A configurable global shortcut (`Ctrl+Alt+Space` by default) in **Settings → Voice and shortcuts** to start agent control from anywhere. It only starts agent control (pressing <kbd>Esc</kbd> twice continues to stop it), checks for conflicts with Windows, other apps, and the Raycast hotkey, and can be customized or disabled.
+- DeskSurf can list every open window, including minimized ones and several windows of one app, bring a chosen one to the front, and hover the mouse without clicking.
+
+### Fixed
+
+- PowerShell commands that ended in `Format-Table` or `Format-List` failed with "Object reference not set to an instance of an object", and text from `Write-Host` and warnings never reached the model.
+
+### Changed
+
+- All desktop overlay presentation in the Windows app — activity indicator, freehand replies and notices, screen annotations, and enlarged confirmation prompts — now renders in WinUI 3 while remaining click-through and excluded from screen capture. CLI sessions and environments without a protected WinUI overlay keep the native renderer as a fallback.
+- DeskSurf now shows a small color-coded icon and a single activity label at the top of the screen in Segoe UI Variable, naming the current action and disappearing when you take back control. The screen border is gone.
+- When a step fails, DeskSurf tries other approaches before reporting back, with at most three attempts at the same error.
+
 ## [1.1.1] - 2026-12-24
 
 ### Added
@@ -65,7 +82,8 @@ The first stable release.
 - Velopack installer (`DeskSurf.App-win-Setup.exe`) with per-user install, Start menu shortcut, clean uninstall and automatic background updates from GitHub releases.
 - Stable and test (pre-release) release channels built by GitHub Actions from version tags.
 
-[Unreleased]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/AbdulRafay517/DeskSurf/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/AbdulRafay517/DeskSurf/releases/tag/v1.0.0

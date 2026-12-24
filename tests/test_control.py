@@ -257,3 +257,33 @@ def test_live_client_scopes_close_on_session_cancellation(monkeypatch: pytest.Mo
 
     asyncio.run(scenario())
     assert events == ["sync enter", "async enter", "async exit", "sync exit"]
+
+
+def test_overlapping_activity_restores_current_label_and_respects_takeover(monkeypatch):
+    _native(monkeypatch)
+    events = []
+    owner = control.SessionControl(lambda phase: events.append((phase, owner.detail)))
+    owner.report("listening")
+    with owner.operation("acting", detail="Opening Notepad"):
+        with owner.operation("confirmation"), owner.operation("acting", detail="Checking screen"):
+            assert events[-1] == ("confirmation", None)
+        assert events[-1] == ("acting", "Opening Notepad")
+    assert events[-1] == ("listening", None)
+    with owner.operation("acting", detail="Typing"):
+        owner.revoke()
+        count = len(events)
+    assert len(events) == count
+
+
+def test_host_overlay_receives_detail_changes_without_duplicate_native_labels(monkeypatch):
+    native, _ = _native(monkeypatch)
+    calls = []
+    native.overlay_status = lambda *args: calls.append(args)
+    monkeypatch.setenv("DESKSURF_HOST_OVERLAY", "1")
+    states = []
+    controller = control.Controller(states.append)
+    controller._publish(control.Status(1, "agent", "active", "acting", detail="Opening Notepad"))
+    controller._publish(control.Status(1, "agent", "active", "acting", detail="Typing"))
+    controller._publish(control.Status(1))
+    assert [state.detail for state in states] == ["Opening Notepad", "Typing", None]
+    assert not calls
