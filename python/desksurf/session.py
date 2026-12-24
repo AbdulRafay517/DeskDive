@@ -52,6 +52,7 @@ _RECONNECT_WINDOW_S = 60.0
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
+_LOOK_DELAY_S = 0.4  # a look sent along with an action waits this long, for the action to show
 _SETTLE_MS = 700  # longest wait for an action to show its result before the model sees the screen
 _WATCH_WINDOW_S = 30.0  # cold app launches can take 20 s+
 _WATCH_POLL_S = 1.0
@@ -337,27 +338,37 @@ async def _screen_before(name: str, ctx: ToolContext) -> FrameLike | None:
         return None
 
 
-async def _screen_after(ctx: ToolContext, before: FrameLike | None, sent_ms: float) -> tuple[FrameLike | None, bool]:
-    """The screen once it has reacted to a call and held still, and whether it changed (True when that is not known)."""
+async def _screen_after(ctx: ToolContext, before: FrameLike | None, sent_ms: float) -> FrameLike | None:
+    """The screen once it has reacted to a call and held still."""
     # Measured on gemini-4-live: frames streamed while a call is pending do reach the model, but at one frame a second
     # the newest can predate the action. This one is taken after the action has settled, so the model judges the step
     # from its result and not from the screen as it was before.
     try:
         if before is None:
-            frame, changed = await ctx.to_thread(_native.capture_frame), True
+            frame = await ctx.to_thread(_native.capture_frame)
         else:
-            frame, changed = await ctx.to_thread(_native.await_screen, sent_ms, before, STILL_MS, _SETTLE_MS)
+            frame, _ = await ctx.to_thread(_native.await_screen, sent_ms, before, STILL_MS, _SETTLE_MS)
     except RuntimeError:
         logger.warning("frame capture after tool failed", exc_info=True)
-        return None, True
-    ctx.update_frame(frame)
-    return frame, changed
-
-
-def _image_parts(frame: FrameLike | None) -> list[types.FunctionResponsePart] | None:
-    if frame is None:
         return None
-    return [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg"))]
+    ctx.update_frame(frame)
+    return frame
+
+
+async def _let_action_show(lane: _Lane, tools: _Tools) -> None:
+    if lane is tools.observing and tools.acting.busy:
+        await asyncio.sleep(_LOOK_DELAY_S)
+
+
+async def _with_screen(
+    name: str, result: dict[str, object], ctx: ToolContext, before: FrameLike | None, sent_ms: float,
+) -> tuple[dict[str, object], list[types.FunctionResponsePart] | None]:
+    """A call's result and the screenshot to send with it."""
+    frame = await _screen_after(ctx, before, sent_ms)
+    if frame is None:
+        return result, None
+    image = types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg")
+    return label_unchanged(name, result, before, frame), [types.FunctionResponsePart(inline_data=image)]
 
 
 def _scheduling(name: str, result: dict[str, object], ctx: ToolContext) -> types.FunctionResponseScheduling | None:
@@ -398,8 +409,8 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
             },
         )
         if call.id not in tools.cancelled:
-            frame, changed = await _screen_after(ctx, before, sent_ms)
-            result = label_unchanged(name, result, changed)
+            await _let_action_show(lane, tools)
+            result, parts = await _with_screen(name, result, ctx, before, sent_ms)
             if call.id in tools.cancelled:
                 lane.running = None
                 continue
@@ -408,7 +419,7 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
             scheduling = _scheduling(name, result, ctx)
             await session.send_tool_response(
                 function_responses=types.FunctionResponse(
-                    id=call.id, name=name, response=result, parts=_image_parts(frame), scheduling=scheduling
+                    id=call.id, name=name, response=result, parts=parts, scheduling=scheduling
                 )
             )
             tools.replied_at = time.monotonic()

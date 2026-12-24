@@ -597,7 +597,7 @@ impl Settle {
         composed_ms > self.after_ms && vs_baseline > CHANGED_CELLS
     }
 
-    // Takes the newest frame, with how many cells differ from the baseline and from the frame before it.
+    // Takes the newest frame, with how many cells differ from the baseline and from the screen as it last moved.
     fn observe(&mut self, composed_ms: f64, vs_baseline: usize, vs_previous: usize, now_ms: f64) -> bool {
         if vs_previous > CHANGED_CELLS {
             self.still_since = now_ms;
@@ -606,16 +606,36 @@ impl Settle {
     }
 }
 
+// Measures movement against the screen as it was when it last moved, not against the frame before: from one frame to
+// the next a slow fade changes too little to count.
+struct Motion {
+    grid: Vec<u8>,
+}
+
+impl Motion {
+    fn new(grid: &[u8]) -> Self {
+        Self { grid: grid.to_vec() }
+    }
+
+    fn cells_moved(&mut self, grid: &[u8]) -> usize {
+        let moved = count_changed(&self.grid, grid);
+        if moved > CHANGED_CELLS {
+            self.grid = grid.to_vec();
+        }
+        moved
+    }
+}
+
 fn wait_for_reaction(after_ms: f64, baseline: &[u8], still_ms: f64, timeout_ms: f64) -> Result<(Arc<Shot>, bool), String> {
     let started = qpc_ms();
     let deadline = started + timeout_ms;
     let mut settle = Settle::new(after_ms, still_ms, started);
-    let mut newest: Option<Arc<Shot>> = None;
+    let mut motion = Motion::new(baseline);
+    let mut seen = 0;
     let mut vs_baseline = 0;
     loop {
         let slot = ensure_session(&mut lock(&SESSION))?;
         let delivered = lock(&slot.raw).stamp.seq;
-        let seen = newest.as_ref().map_or(0, |s| s.stamp.seq);
         let poll = Duration::from_secs_f64((deadline - qpc_ms()).max(1.0) / 1000.0).min(SCREEN_POLL);
         let (guard, _) = slot
             .shot_ready
@@ -637,7 +657,7 @@ fn wait_for_reaction(after_ms: f64, baseline: &[u8], still_ms: f64, timeout_ms: 
         };
         let mut vs_previous = 0;
         if shot.stamp.seq != seen {
-            vs_previous = count_changed(newest.as_ref().map_or(baseline, |s| &s.grid), &shot.grid);
+            vs_previous = motion.cells_moved(&shot.grid);
             vs_baseline = count_changed(baseline, &shot.grid);
         }
         if settle.observe(shot.stamp.composed_ms, vs_baseline, vs_previous, now) {
@@ -648,7 +668,7 @@ fn wait_for_reaction(after_ms: f64, baseline: &[u8], still_ms: f64, timeout_ms: 
             let changed = settle.has_reacted(shot.stamp.composed_ms, vs_baseline);
             return Ok((shot, changed));
         }
-        newest = Some(shot);
+        seen = shot.stamp.seq;
     }
 }
 
@@ -755,5 +775,14 @@ mod tests {
             });
             assert_eq!(sizes[0], sizes[1], "{screen:?}");
         }
+    }
+
+    #[test]
+    fn a_slow_fade_counts_as_movement() {
+        let mut motion = Motion::new(&[0; 100]);
+        // 15 a frame: too little to see from one frame to the next, plain to see over two.
+        let moved: Vec<bool> = (1u8..=6).map(|i| motion.cells_moved(&[i * 15; 100]) > CHANGED_CELLS).collect();
+        assert_eq!(moved, [false, true, false, true, false, true]);
+        assert_eq!(motion.cells_moved(&[90; 100]), 0);
     }
 }

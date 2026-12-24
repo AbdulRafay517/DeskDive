@@ -85,7 +85,7 @@ def _fake_capture(monkeypatch: pytest.MonkeyPatch, jpeg: bytes, *, changed: bool
 
     def await_screen(after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int) -> tuple[FrameLike, bool]:
         awaited.append((after_ms, baseline.jpeg, still_ms, timeout_ms))
-        return fake_frame(jpeg), changed
+        return fake_frame(jpeg, cells=40 if changed else 0), changed
 
     native = SimpleNamespace(capture_frame=lambda: fake_frame(b"baseline"), await_screen=await_screen, now_ms=lambda: 5.0)
     monkeypatch.setattr(sess, "_native", native)
@@ -264,6 +264,34 @@ def test_look_is_answered_with_the_screen_as_it_is_now(monkeypatch: pytest.Monke
     awaited = _fake_capture(monkeypatch, b"after")
     assert _image(_respond(monkeypatch, "look", {"ok": True})) == b"baseline"
     assert awaited == []
+
+
+def test_look_sent_with_an_action_shows_the_screen_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_capture(monkeypatch, b"after")
+    order: list[str] = []
+
+    async def dispatch(name: str, *_: object) -> dict[str, object]:
+        await asyncio.sleep(0.1 if name == "click" else 0)
+        order.append(name)
+        return {"ok": True}
+
+    def capture() -> FrameLike:
+        return fake_frame(b"clicked" if "click" in order else b"before the click")
+
+    monkeypatch.setattr(sess, "dispatch", dispatch)
+    monkeypatch.setattr(sess._native, "capture_frame", capture)
+    fake, tools, ctx = FakeSession(), sess._Tools(), _ctx()
+
+    async def scenario() -> None:
+        workers = [asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), lane, tools, ctx)) for lane in tools.lanes]
+        tools.acting.queue.put_nowait(types.FunctionCall(id="c", name="click", args={}))
+        tools.observing.queue.put_nowait(types.FunctionCall(id="l", name="look", args={}))
+        await _until(lambda: len(fake.full) == 2)
+        for worker in workers:
+            worker.cancel()
+
+    asyncio.run(scenario())
+    assert _image(next(r for r in fake.full if r.id == "l")) == b"clicked"
 
 
 def test_user_speech_acknowledged_and_leaves_a_running_wait_alone(monkeypatch: pytest.MonkeyPatch) -> None:

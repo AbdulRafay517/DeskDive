@@ -144,15 +144,18 @@ fn open(app_id: &str) -> Result<(), String> {
     }
 }
 
-/// Starts an installed app by its Start menu id.
+/// Starts an installed app by its Start menu id. Returns the window that was in front just before, read only once the
+/// user has paused, so that a window they switch to meanwhile is not taken for the app's.
 #[pyfunction]
-pub fn launch_app(py: Python<'_>, app_id: &str) -> PyResult<()> {
+pub fn launch_app(py: Python<'_>, app_id: &str) -> PyResult<isize> {
     py.detach(|| {
         wait_for_user();
         // Only checked, not held: Windows can take a while to start an app, and holding it would delay the user
         // taking control back.
         admit(|| Ok(()))?;
-        open(app_id).map_err(Fail::Os)
+        let before = foreground().0 as isize;
+        open(app_id).map_err(Fail::Os)?;
+        Ok(before)
     })
     .map_err(to_py)
 }

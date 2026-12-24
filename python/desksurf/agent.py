@@ -39,6 +39,7 @@ _SETTLE_S = 0.7  # longest wait for a click, key press or typed text to show its
 _FAST_SETTLE_S = 0.12  # a shell command answers with its output, not on screen
 _BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> type -> enter)
 _FAST_TOOLS = frozenset({"run_powershell"})
+_NAMES_ITS_TARGET = frozenset({"launch_app", "focus_window"})  # right whatever is on the screen
 _STALE_RECHECKS = 1  # in a row; after that the agent acts anyway, or a playing video would keep it from ever acting
 _STALE_REASON = "screen changed since you looked"
 _NOTICE_MS = 4000
@@ -69,9 +70,14 @@ def _settle_s(name: str) -> float:
     return _SETTLE_S if shows_on_screen(name) else 0.0
 
 
+def _needs_screen_before(name: str) -> bool:
+    """Whether the screen just before a call matters: to check it is still current, or to see what the call changed."""
+    return not only_observes(name) and name != "wait" and name not in _FAST_TOOLS
+
+
 def _screen_bound(name: str) -> bool:
     """Whether a call depends on the screen the model saw when it made it."""
-    return not only_observes(name) and name != "wait" and name not in _FAST_TOOLS
+    return _needs_screen_before(name) and name not in _NAMES_ITS_TARGET
 
 
 def _words(text: str) -> list[str]:
@@ -321,13 +327,13 @@ class Agent:
         outcomes: list[Outcome] = []
         stop_reason: str | None = None
         last_ran: Call | None = None
+        acted = False  # whether a call of this step may already have changed the screen
         # The last action that can show on screen: the screen just before it, when it was sent, and when it has had
         # long enough to show. Calls that show nothing leave these alone, so the action before them is still awaited.
         before: FrameLike | None = None
         sent_ms = ready_at = 0.0
         while (call := await calls.get()) is not None:
-            i = len(outcomes)
-            if i == 0:
+            if not outcomes:
                 self._working = True
                 self.ctx.report("acting")
             settle_s = _settle_s(call.name)
@@ -340,12 +346,12 @@ class Agent:
                         await self._await_screen(before, sent_ms, ready_at)  # suggestions and search results follow the text
                     else:
                         await asyncio.sleep(_BATCH_STEP_S)
-                if _screen_bound(call.name):
+                if _needs_screen_before(call.name):
                     current = await self._capture()
                 # Checked last: nothing below waits before the action starts, so a "stop" cannot slip in between.
                 stop_reason = self._interrupted_batch()
             fresh_jpeg = None
-            if stop_reason is None and i == 0 and current is not None and self._is_stale(current):
+            if stop_reason is None and not acted and current is not None and self._is_stale(call.name, current):
                 stop_reason = _STALE_REASON
                 self._stale_left -= 1
                 self._seen = current
@@ -354,6 +360,7 @@ class Agent:
                 outcomes.append(Outcome(call, {"error": "skipped", "reason": stop_reason}, fresh_jpeg))
                 continue
             if not only_observes(call.name):
+                acted = True
                 self._stale_left = _STALE_RECHECKS
             if call.name != "wait" and self._seen is not None:
                 if self.ctx.frame is not None and self.ctx.frame.geometry != self._seen.geometry:
@@ -402,13 +409,12 @@ class Agent:
             return
         self._seen = frame
         idx = next(i for i, outcome in enumerate(outcomes) if outcome.call is last_ran)
-        # Without a screenshot from before the action there is nothing to say about a change.
-        result = label_unchanged(last_ran.name, outcomes[idx].result, changed or before is None)
+        result = label_unchanged(last_ran.name, outcomes[idx].result, before, frame)
         outcomes[idx] = Outcome(last_ran, result, frame.jpeg)
 
-    def _is_stale(self, current: FrameLike) -> bool:
-        """Whether the screen has changed since the model decided what to do on it."""
-        if self._seen is None or self._stale_left <= 0 or current.seq == self._seen.seq:
+    def _is_stale(self, name: str, current: FrameLike) -> bool:
+        """Whether the screen a call depends on has changed since the model decided on it."""
+        if not _screen_bound(name) or self._seen is None or self._stale_left <= 0 or current.seq == self._seen.seq:
             return False
         cells = current.changed_cells(self._seen)
         if cells > CHANGED_CELLS:

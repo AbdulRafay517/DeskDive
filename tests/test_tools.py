@@ -353,7 +353,8 @@ def test_raycast_waits_for_the_screen_instead_of_sleeping(monkeypatch: pytest.Mo
     ctx, _, awaited = _raycast_ctx()
     assert asyncio.run(dispatch("raycast", {"query": "calculator", "run": True}, ctx)) == {"ok": True}
     # Never longer than the fixed waits these replaced: 0.35 s to open, 0.75 s for the results.
-    assert awaited == [(5.0, 1, 200, 350), (5.0, 2, 200, 750)]
+    # The results get longer to hold still: Enter on a half-filled list would run the wrong one.
+    assert awaited == [(5.0, 1, 200, 350), (5.0, 2, 500, 750)]
 
     ctx, _, awaited = _raycast_ctx()
     asyncio.run(dispatch("raycast", {"query": "calculator"}, ctx))
@@ -398,8 +399,7 @@ def test_look_touches_nothing() -> None:
 def test_launch_reports_the_window_that_came_to_the_front(title: str | None) -> None:
     launched: list[str] = []
     ctx, _ = make_ctx(
-        window_in_front=lambda: (1, "Editor"),
-        launch_app=launched.append,
+        launch_app=lambda app_id: launched.append(app_id) or 1,  # the window that was in front just before
         wait_for_new_window=lambda before: title if before == 1 else "?",
     )
     result = asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx))
@@ -411,7 +411,7 @@ def test_launch_reports_when_the_user_is_in_control() -> None:
     def blocked(app_id: str) -> None:
         raise Blocked("user_active")
 
-    ctx, _ = make_ctx(window_in_front=lambda: (1, "Editor"), launch_app=blocked)
+    ctx, _ = make_ctx(launch_app=blocked)
     assert asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx)) == {"error": "blocked", "reason": "user_active"}
 
 

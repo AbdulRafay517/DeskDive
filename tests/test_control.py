@@ -176,7 +176,6 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
             return original_admit()
 
         native.launch_app = launch
-        native.window_in_front = lambda: (0, "")
         native.wait_for_new_window = lambda before: None
         monkeypatch.setattr(ownership, "admit", observe_admission)
         ctx = ToolContext(native, None, [apps.StartApp("First", "a"), apps.StartApp("Second", "b")], control=ownership)

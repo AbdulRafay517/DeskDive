@@ -23,6 +23,7 @@ _WAIT_HARD_MAX_S = 10.0
 STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
 _RAYCAST_OPEN_MS = 350  # longest wait for Raycast's window, which must be there before it takes typing
 _RAYCAST_RESULTS_MS = 750  # and for the results of what was typed
+_RAYCAST_STILL_MS = 500  # they arrive in parts, and Enter runs whatever is on top
 _WAIT_POLL_S = 0.25
 _CLICK_GAP_S = 0.08  # between the clicks of click_all, so that the app takes each one in
 CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret or the cursor stays at or below this; a new button or dialog does not
@@ -298,10 +299,9 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
     app = match.app
 
     def launch() -> str | None:
-        before = ctx.native.window_in_front()[0]
         admission = nullcontext() if ctx.control is None else ctx.control.admit()
         with admission:
-            ctx.native.launch_app(app.app_id)
+            before = ctx.native.launch_app(app.app_id)
         return ctx.native.wait_for_new_window(before)  # outside the admission, so other work is not held up
 
     window = await ctx.to_thread(launch)
@@ -567,9 +567,13 @@ def shows_on_screen(name: str) -> bool:
     return name not in _OBSERVES | _DRAWS | {"wait", "run_powershell", "request_confirmation"}
 
 
-def label_unchanged(name: str, result: Result, changed: bool) -> Result:
-    """The result, saying so if the action worked as far as its tool knows but the screen has not changed."""
-    if changed or result.get("error") or not shows_on_screen(name):
+def label_unchanged(name: str, result: Result, before: FrameLike | None, after: FrameLike) -> Result:
+    """The result, saying so if the action worked as far as its tool knows but no part of the screen has changed."""
+    # A single cell is enough here: a ticked box or a short word is an effect, though too small to be a new screen.
+    # Browser tools answer from the page itself.
+    if before is None or name not in _HANDLERS or not shows_on_screen(name) or result.get("error"):
+        return result
+    if after.changed_cells(before):
         return result
     return {**result, "screen": "unchanged"}
 
@@ -602,7 +606,7 @@ async def _raycast(args: Args, ctx: ToolContext) -> Result:
     sent_ms = ctx.native.now_ms()
     await ctx.to_thread(ctx.native.paste_text, str(args["query"]), True)
     if args.get("run"):
-        await ctx.to_thread(ctx.native.await_screen, sent_ms, opened, STILL_MS, _RAYCAST_RESULTS_MS)
+        await ctx.to_thread(ctx.native.await_screen, sent_ms, opened, _RAYCAST_STILL_MS, _RAYCAST_RESULTS_MS)
         await ctx.to_thread(ctx.native.press_keys, "enter")
     return {"ok": True}
 

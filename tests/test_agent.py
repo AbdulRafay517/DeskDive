@@ -63,7 +63,8 @@ def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dic
 
     def await_screen(after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int) -> tuple[FrameLike, bool]:
         calls["awaited"].append((after_ms, baseline.seq, still_ms, timeout_ms))
-        return capture_frame(), calls["changed"]
+        after = fake_frame(jpeg, seq=next(seqs), cells=40 if calls["changed"] else calls["cells"])
+        return after, calls["changed"]
 
     native = SimpleNamespace(
         capture_frame=capture_frame,
@@ -747,6 +748,33 @@ def test_only_the_first_call_of_a_step_is_checked(monkeypatch: pytest.MonkeyPatc
 
     _act(agent, CLICK, ENTER)
     assert dispatched == ["click", "press_keys"]
+
+
+def test_an_action_after_a_lookup_is_still_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Looking something up changes nothing, so the click after it is still the first action on that screen.
+    _fake_native(monkeypatch)["cells"] = 40
+    dispatched = _fake_dispatch(monkeypatch)
+    agent = Agent(FakeBrain(None), _ctx())
+    agent._seen = fake_frame(b"old", seq=0)
+    outcomes = _act(agent, Call("c1", "find_element", {"name": "OK"}), CLICK)
+    assert dispatched == ["find_element"]
+    assert outcomes[1].result == SKIPPED_AS_STALE
+
+
+@pytest.mark.parametrize("name", ["launch_app", "focus_window"])
+def test_calls_that_name_their_target_run_on_a_changed_screen(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    _fake_native(monkeypatch)["cells"] = 40
+    _, dispatched = _run_steps(monkeypatch, [[Call("c1", name, {})]], _ctx())
+    assert dispatched == [name]
+
+
+@pytest.mark.parametrize(("call", "cells"), [("click", 1), ("read_page", 0)], ids=["small change", "browser tool"])
+def test_unchanged_is_only_said_when_it_is_true(monkeypatch: pytest.MonkeyPatch, call: str, cells: int) -> None:
+    # A ticked box is below what counts as a new screen, but it is an effect. A page that was read answers for itself.
+    native = _fake_native(monkeypatch)
+    native["changed"], native["cells"] = False, cells
+    brain, _ = _run_steps(monkeypatch, [[Call("c1", call, {"x": 1, "y": 1})]], _ctx())
+    assert _results(brain) == [[(call, {"ok": True}, b"after")]]
 
 
 def test_stop_wins_over_a_stale_skip(monkeypatch: pytest.MonkeyPatch) -> None:
