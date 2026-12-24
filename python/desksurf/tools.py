@@ -583,6 +583,12 @@ def only_observes(name: str) -> bool:
     return name in _OBSERVES
 
 
+def shows_on_screen(name: str) -> bool:
+    """Whether a tool's effect is expected on the desktop, so that an unchanged screen says something about it."""
+    # The overlay is left out of screen captures. A command answers with its output, and wait reports on its own.
+    return name not in _OBSERVES | _DRAWS | {"wait", "run_powershell", "request_confirmation"}
+
+
 def runs_in_background(name: str, ctx: ToolContext | None) -> bool:
     browser = ctx.browser if ctx else None
     return name in _BACKGROUND or (browser is not None and name in browser.names)

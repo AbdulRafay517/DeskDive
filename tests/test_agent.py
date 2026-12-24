@@ -1,6 +1,5 @@
 import asyncio
-import io
-import time
+import itertools
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -22,6 +21,7 @@ from desksurf.brains import (
     openai_tool,
     retry_delay,
 )
+from desksurf.coords import FrameLike
 from desksurf.ear import (
     _receive_transcripts,
     settled_words,
@@ -32,7 +32,6 @@ from desksurf.settings import DEFAULT_OPENAI_MODEL, Settings
 from desksurf.tools import ToolContext
 from fakes import fake_frame
 from google.genai import errors, types
-from PIL import Image
 from websockets.exceptions import ConnectionClosedError
 
 
@@ -48,15 +47,28 @@ def _ctx(jpeg: bytes | None = None) -> ToolContext:
 
 
 def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dict[str, Any]:
-    calls: dict[str, Any] = {"cancel": 0, "clear": 0, "overlay": 0, "captions": [], "overlay_calls": []}
+    # cells: how far every captured frame differs from any other; changed: what await_screen reports.
+    calls: dict[str, Any] = {
+        "cancel": 0, "clear": 0, "overlay": 0, "captions": [], "overlay_calls": [], "awaited": [], "cells": 0, "changed": True,
+    }
+    seqs = itertools.count(1)
 
     def overlay_text(text: str, ms: int, **kwargs: Any) -> None:
         calls["overlay"] += 1
         calls["captions"].append(text)
         calls["overlay_calls"].append((text, ms, kwargs))
 
+    def capture_frame() -> FrameLike:
+        return fake_frame(jpeg, seq=next(seqs), cells=calls["cells"])
+
+    def await_screen(after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int) -> tuple[FrameLike, bool]:
+        calls["awaited"].append((after_ms, baseline.seq, still_ms, timeout_ms))
+        return capture_frame(), calls["changed"]
+
     native = SimpleNamespace(
-        capture_frame=lambda: fake_frame(jpeg),
+        capture_frame=capture_frame,
+        await_screen=await_screen,
+        now_ms=lambda: 0.0,
         cancel_decision=lambda: calls.__setitem__("cancel", calls["cancel"] + 1),
         overlay_clear=lambda: calls.__setitem__("clear", calls["clear"] + 1),
         overlay_text=overlay_text,
@@ -197,7 +209,7 @@ def test_agent_continues_working_while_user_adds_speech(monkeypatch: pytest.Monk
 
         assert dispatched == ["launch_app"]
         assert brain.events == [
-            ("hear", (["open notepad"], [], b"before")),
+            ("hear", (["open notepad"], [], b"after")),
             ("results", [("launch_app", {"ok": True}, b"after")]),
             ("hear", (["[said while you were working] and type hello"], [], None)),
         ]
@@ -528,19 +540,19 @@ def test_stop_during_the_screenshot_before_an_action_prevents_it(monkeypatch: py
     _fake_native(monkeypatch)
     monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.35)
     dispatched = _fake_dispatch(monkeypatch)
-    agents: list[Agent] = []
-
-    async def grab(self: Agent) -> bytes:
-        agents[0].heard(Heard(text="stop"))
-        return b""
-
-    monkeypatch.setattr(Agent, "_grab", grab)
 
     async def handle(step, on_call) -> None:
         on_call(Call("c1", "click", {"x": 1, "y": 1}))
 
     async def script(agent: Agent) -> None:
-        agents.append(agent)
+        capture = agent_mod._native.capture_frame
+
+        def capture_and_stop() -> FrameLike:
+            if agent.busy:  # the screenshot just before the click, not the one sent with the request
+                agent.heard(Heard(text="stop"))
+            return capture()
+
+        monkeypatch.setattr(agent_mod._native, "capture_frame", capture_and_stop)
         agent.heard(Heard(text="go"))
         await asyncio.sleep(0.05)
         assert not agent.busy
@@ -568,57 +580,128 @@ def test_task_goes_on_when_the_request_fails_after_a_call(monkeypatch: pytest.Mo
     assert dispatched == ["click"]
 
 
-def _screen(shade: int, digit: bool = False) -> bytes:
-    out = io.BytesIO()
-    image = Image.new("RGB", (640, 360), (shade, shade, shade))
-    if digit:
-        image.paste((255, 255, 255), (100, 100, 120, 120))  # a change far below what counts as a new window
-    image.save(out, "JPEG")
-    return out.getvalue()
+def _run_steps(monkeypatch: pytest.MonkeyPatch, steps: list[list[Call]], ctx: ToolContext) -> tuple[FakeBrain, list[str]]:
+    """Runs one request in which the model makes the calls of each step in turn, with the real settle times."""
+    monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.7)
+    dispatched = _fake_dispatch(monkeypatch)
+    done = asyncio.Event()
+
+    async def handle(step, on_call) -> None:
+        if step == len(steps):
+            done.set()
+            return
+        for call in steps[step]:
+            on_call(call)
+
+    async def script(agent: Agent) -> None:
+        agent.heard(Heard(text="go"))
+        await done.wait()
+
+    brain = StreamingBrain(handle)
+    _run_agent(brain, ctx, script)
+    return brain, dispatched
 
 
-def test_settle_ends_early_after_a_small_change_that_holds_still(monkeypatch: pytest.MonkeyPatch) -> None:
-    grabs = 0
-
-    def capture() -> SimpleNamespace:
-        nonlocal grabs
-        grabs += 1
-        return SimpleNamespace(jpeg=_screen(0, digit=True))
-
-    monkeypatch.setattr(agent_mod, "_native", SimpleNamespace(capture_frame=capture))
-
-    async def scenario() -> float:
-        started = time.monotonic()
-        await Agent(FakeBrain(None), _ctx())._settle(_screen(0), started + 2.0)
-        return time.monotonic() - started
-
-    assert agent_mod._STILL_S <= asyncio.run(scenario()) < 1.0  # ends once the change has held still, well before the limit
-    assert grabs >= 2
+def _results(brain: FakeBrain) -> list[list[tuple[str, dict[str, Any], bytes | None]]]:
+    return [value for kind, value in brain.events if kind == "results"]
 
 
-@pytest.mark.parametrize(
-    ("screens", "early"),
-    [([200, 200], True), ([0, 0], False), ([60, 120, 180, 240], False)],
-    ids=["reacted and settled", "no reaction yet", "still changing"],
-)
-def test_settle_ends_early_only_after_a_finished_change(monkeypatch: pytest.MonkeyPatch, screens: list[int], early: bool) -> None:
-    frames = [_screen(s) for s in screens]
-    calls = 0
+CLICK = Call("c1", "click", {"x": 1, "y": 1})
 
-    def capture() -> SimpleNamespace:
-        nonlocal calls
-        frame = frames[calls % len(frames)]
-        calls += 1
-        return SimpleNamespace(jpeg=frame)
 
-    monkeypatch.setattr(agent_mod, "_native", SimpleNamespace(capture_frame=capture))
+def test_unchanged_screen_is_reported_to_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = _fake_native(monkeypatch)
+    native["changed"] = False
+    brain, _ = _run_steps(monkeypatch, [[CLICK]], _ctx())
+    assert _results(brain) == [[("click", {"ok": True, "screen": "unchanged"}, b"after")]]
+    [(_, baseline, still_ms, timeout_ms)] = native["awaited"]
+    assert baseline == 2  # the frame captured just before the click, after the one sent with the request
+    assert still_ms == 200 and 600 <= timeout_ms <= 700
 
-    async def scenario() -> float:
-        started = time.monotonic()
-        await Agent(FakeBrain(None), _ctx())._settle(_screen(0), started + 0.6)
-        return time.monotonic() - started
 
-    assert (asyncio.run(scenario()) < 0.5) is early
+def test_changed_screen_result_is_not_labelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)
+    brain, _ = _run_steps(monkeypatch, [[CLICK]], _ctx())
+    assert _results(brain) == [[("click", {"ok": True}, b"after")]]
+
+
+@pytest.mark.parametrize("name", ["run_powershell", "look", "wait", "show_text", "annotate", "request_confirmation"])
+def test_calls_that_show_nothing_on_the_desktop_are_never_labelled(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    # DeskSurf's own notes and marks are left out of its captures, so an unchanged screen says nothing about them.
+    _fake_native(monkeypatch)["changed"] = False
+    brain, _ = _run_steps(monkeypatch, [[Call("c1", name, {})]], _ctx())
+    assert _results(brain) == [[(name, {"ok": True}, b"after")]]
+
+
+def test_shell_result_does_not_wait_for_the_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = _fake_native(monkeypatch)
+    _run_steps(monkeypatch, [[Call("c1", "run_powershell", {"command": "x"})]], _ctx())
+    assert native["awaited"] == []
+
+
+def test_a_failed_action_is_not_labelled_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)["changed"] = False
+
+    async def handle(events, on_text) -> Reply:
+        return Reply("", [])
+
+    async def scenario() -> list[Outcome]:
+        async def dispatch(*_: Any) -> dict[str, Any]:
+            return {"error": "blocked"}
+
+        monkeypatch.setattr(agent_mod, "dispatch", dispatch)
+        calls: asyncio.Queue[Call | None] = asyncio.Queue()
+        calls.put_nowait(CLICK)
+        calls.put_nowait(None)
+        return await Agent(FakeBrain(handle), _ctx())._act(calls)
+
+    assert asyncio.run(scenario())[0].result == {"error": "blocked"}
+
+
+def test_a_skipped_call_does_not_move_the_baseline_of_the_action_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = _fake_native(monkeypatch)
+    agents: list[Agent] = []
+    capture = agent_mod._native.capture_frame
+
+    def correct_before_the_second_action() -> FrameLike:
+        frame = capture()
+        if frame.seq == 2:
+            agents[0].heard(Heard(text="no, the other one"))
+        return frame
+
+    monkeypatch.setattr(agent_mod._native, "capture_frame", correct_before_the_second_action)
+    monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.7)
+    dispatched = _fake_dispatch(monkeypatch)
+
+    async def scenario() -> None:
+        agents.append(Agent(FakeBrain(None), _ctx()))
+        calls: asyncio.Queue[Call | None] = asyncio.Queue()
+        for call in (CLICK, Call("c2", "press_keys", {"combo": "enter"}), None):
+            calls.put_nowait(call)
+        await agents[0]._act(calls)
+
+    asyncio.run(scenario())
+    assert dispatched == ["click"]
+    assert [baseline for _, baseline, _, _ in native["awaited"]] == [1]
+
+
+def test_a_new_request_is_sent_with_a_fresh_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch, b"fresh")
+    ctx = _ctx(b"up to a second old")
+    brain, _ = _run_steps(monkeypatch, [], ctx)
+    assert brain.events[0] == ("hear", (["go"], [], b"fresh"))
+    assert ctx.frame is not None and ctx.frame.jpeg == b"fresh"
+
+
+def test_a_request_falls_back_to_the_last_frame_when_capture_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)
+
+    def fail() -> FrameLike:
+        raise RuntimeError("no frame received from capture session")
+
+    monkeypatch.setattr(agent_mod._native, "capture_frame", fail)
+    brain, _ = _run_steps(monkeypatch, [], _ctx(b"last"))
+    assert brain.events[0] == ("hear", (["go"], [], b"last"))
 
 
 class _Item(SimpleNamespace):

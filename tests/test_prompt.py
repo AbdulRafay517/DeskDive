@@ -46,3 +46,8 @@ def test_error_recovery_is_included_for_both_backends() -> None:
         assert "at most three attempts in total" in text
         assert "without a fixed retry limit" in text
         assert "honor the user's stop, takeover" in text
+
+
+def test_an_unchanged_screen_is_explained_to_both_backends() -> None:
+    for standard in (False, True):
+        assert '"screen": "unchanged"' in build_instruction(raycast=False, powershell=True, standard=standard)

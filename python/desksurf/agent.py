@@ -18,27 +18,22 @@ import logging
 import re
 import time
 
-from PIL.Image import Image
-
 from desksurf import _native, overlay
 from desksurf.apps import StartApp
 from desksurf.brains import Brain, Call, Heard, Outcome
 from desksurf.coords import FrameLike
 from desksurf.tools import (
     ToolContext,
-    changed_cells,
     dispatch,
-    is_change,
     only_observes,
-    thumb,
+    shows_on_screen,
 )
 
 logger = logging.getLogger(__name__)
 
 MAX_STEPS = 30  # per instruction; anything the user says resets the count
 _SETTLE_S = 0.7  # longest wait for a click, key press or typed text to show its result before the model sees the screen
-_SETTLE_POLL_S = 0.05
-_STILL_S = 0.2  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
+_STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
 _FAST_SETTLE_S = 0.12  # a shell command answers with its output, not on screen
 _BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> type -> enter)
 _FAST_TOOLS = frozenset({"run_powershell"})
@@ -65,14 +60,14 @@ def caption_ms(text: str) -> int:
 
 
 def _settle_s(name: str) -> float:
-    if name == "wait" or only_observes(name):
-        return 0.0
-    return _FAST_SETTLE_S if name in _FAST_TOOLS else _SETTLE_S
+    if name in _FAST_TOOLS:
+        return _FAST_SETTLE_S
+    return _SETTLE_S if shows_on_screen(name) else 0.0
 
 
-def _has_settled(reacted: int, still_s: float) -> bool:
-    """Whether the screen has reacted and then held still for long enough."""
-    return bool(reacted) and still_s >= _STILL_S
+def _screen_bound(name: str) -> bool:
+    """Whether a call depends on the screen the model saw when it made it."""
+    return not only_observes(name) and name != "wait" and name not in _FAST_TOOLS
 
 
 def _words(text: str) -> list[str]:
@@ -182,9 +177,10 @@ class Agent:
                 self._wake.clear()
                 await self._wake.wait()
                 continue
+            # Tool results carry the screenshot taken after the action; a request needs one of its own.
+            jpeg = None if pending else await self._look_again()
             heard, self._inbox = self._inbox, []
             notes, self._notes = self._notes, []
-            fresh_screen = bool(pending)  # tool results carry the screenshot taken after the action
             if pending:
                 self.brain.results(pending)
                 pending = []
@@ -196,10 +192,6 @@ class Agent:
                 elif heard and self._heard_early:
                     heard[0] = Heard(text=_WHOLE_REQUEST + (heard[0].text or ""))
                     self._heard_early = False
-                jpeg = None
-                if not fresh_screen and self.ctx.frame is not None:
-                    self._seen = self.ctx.frame
-                    jpeg = self._seen.jpeg
                 self.brain.hear(heard, notes, jpeg)
             if self._halt:
                 self._halt = False
@@ -219,8 +211,7 @@ class Agent:
         self._early_matched = False
         self._heard_early = True
         logger.info("early start", extra={"words": self._early_words})
-        self._seen = self.ctx.frame
-        self.brain.hear([Heard(text=_STILL_SPEAKING + self._early)], [], self._seen.jpeg if self._seen else None)
+        self.brain.hear([Heard(text=_STILL_SPEAKING + self._early)], [], await self._look_again())
         try:
             outcomes = await self._step()
         finally:
@@ -325,34 +316,34 @@ class Agent:
         outcomes: list[Outcome] = []
         stop_reason: str | None = None
         last_ran: Call | None = None
-        before: bytes | None = None  # the screen just before the last action
-        ready_at = 0.0  # when the last action has had long enough to show on screen
+        # The last action that can show on screen: the screen just before it, when it was sent, and when it has had
+        # long enough to show. Calls that show nothing leave these alone, so the action before them is still awaited.
+        before: FrameLike | None = None
+        sent_ms = ready_at = 0.0
         while (call := await calls.get()) is not None:
             i = len(outcomes)
             if i == 0:
                 self._working = True
                 self.ctx.report("acting")
             settle_s = _settle_s(call.name)
+            current: FrameLike | None = None
             if stop_reason is None and not await self._allowed_now(call):
                 stop_reason = "the user had not finished the request"
             if stop_reason is None:
                 if last_ran is not None and not only_observes(call.name) and not only_observes(last_ran.name):
                     if last_ran.name == "type_text":
-                        await self._settle(before, ready_at)  # suggestions and search results follow the text
+                        await self._await_screen(before, sent_ms, ready_at)  # suggestions and search results follow the text
                     else:
                         await asyncio.sleep(_BATCH_STEP_S)
-                before = await self._grab() if settle_s > _FAST_SETTLE_S else None
+                if _screen_bound(call.name):
+                    current = await self._capture()
                 # Checked last: nothing below waits before the action starts, so a "stop" cannot slip in between.
                 stop_reason = self._interrupted_batch()
             if stop_reason is not None:
                 outcomes.append(Outcome(call, {"error": "skipped", "reason": stop_reason}))
                 continue
             if call.name != "wait" and self._seen is not None:
-                current = self.ctx.frame
-                if current is not None and any(
-                    getattr(current, key, None) != getattr(self._seen, key, None)
-                    for key in ("screen_left", "screen_top", "screen_width", "screen_height")
-                ):
+                if self.ctx.frame is not None and self.ctx.frame.geometry != self._seen.geometry:
                     self._seen = None
                     outcomes.append(Outcome(call, {"error": "screen_geometry_changed"}))
                     stop_reason = "screen_geometry_changed"
@@ -360,6 +351,9 @@ class Agent:
                 self.ctx.frame = self._seen  # coordinate actions use the frame the model actually saw
             self._acting = call.name
             started = time.monotonic()
+            if settle_s:
+                before = current
+                sent_ms = _native.now_ms()
             try:
                 result = await dispatch(call.name, call.args, self.ctx)
             finally:
@@ -369,7 +363,8 @@ class Agent:
             })
             outcomes.append(Outcome(call, result))
             last_ran = call
-            ready_at = time.monotonic() + settle_s
+            if settle_s:
+                ready_at = time.monotonic() + settle_s
             if result.get("error"):
                 stop_reason = f"earlier tool {call.name} failed"
             elif call.name == "request_confirmation" and not result.get("approved"):
@@ -379,54 +374,46 @@ class Agent:
 
         if last_ran is not None:
             ended = time.monotonic()
-            await self._settle(before, ready_at)
-            settled = time.monotonic()
-            frame = await self._capture()
+            frame, changed = await self._await_screen(before, sent_ms, ready_at)
             logger.info("screen settled", extra={
-                "tool": last_ran.name, "settle_ms": round((settled - ended) * 1000),
-                "capture_ms": round((time.monotonic() - settled) * 1000),
+                "tool": last_ran.name, "settle_ms": round((time.monotonic() - ended) * 1000), "changed": changed,
             })
             if frame is not None:
                 self._seen = frame
                 # Attach the fresh screenshot to the last executed tool outcome.
                 for idx in range(len(outcomes) - 1, -1, -1):
                     if outcomes[idx].call is last_ran:
-                        outcomes[idx] = Outcome(outcomes[idx].call, outcomes[idx].result, frame.jpeg)
+                        result = outcomes[idx].result
+                        if not changed and before is not None and shows_on_screen(last_ran.name) and not result.get("error"):
+                            result = {**result, "screen": "unchanged"}
+                        outcomes[idx] = Outcome(last_ran, result, frame.jpeg)
                         break
         return outcomes
 
-    async def _grab(self) -> bytes | None:
-        try:
-            return (await self.ctx.to_thread(_native.capture_frame)).jpeg
-        except RuntimeError:
-            return None
+    async def _look_again(self) -> bytes | None:
+        """The screen as it is now, for the model to see: coordinates in its reply refer to this frame."""
+        self._seen = await self._capture() or self.ctx.frame
+        return self._seen.jpeg if self._seen else None
 
-    async def _settle(self, before: bytes | None, ready_at: float) -> None:
-        """Wait until ready_at, or less once the screen has changed from before and then stopped changing."""
+    async def _await_screen(self, before: FrameLike | None, sent_ms: float, ready_at: float) -> tuple[FrameLike | None, bool]:
+        """The screen once it has reacted to an action and held still, or at ready_at, and whether it changed."""
+        left_s = max(0.0, ready_at - time.monotonic())
         if before is None:
-            await asyncio.sleep(max(0.0, ready_at - time.monotonic()))
-            return
-        first = await self.ctx.to_thread(thumb, before)
-        previous: Image | None = None
-        changed_at = time.monotonic()  # when the screen last differed from the poll before
-        while (left := ready_at - time.monotonic()) > 0:
-            await asyncio.sleep(min(_SETTLE_POLL_S, left))
-            jpeg = await self._grab() if time.monotonic() < ready_at else None  # no capture once the time is up
-            if jpeg is None:
-                continue
-            current = await self.ctx.to_thread(thumb, jpeg)
-            if previous is None or is_change(changed_cells(previous, current)):
-                changed_at = time.monotonic()
-            elif _has_settled(changed_cells(first, current), time.monotonic() - changed_at):
-                return
-            previous = current
+            await asyncio.sleep(left_s)
+            return await self._capture(), False
+        try:
+            frame, changed = await self.ctx.to_thread(_native.await_screen, sent_ms, before, _STILL_MS, round(left_s * 1000))
+        except RuntimeError:
+            logger.warning("waiting for the screen failed", exc_info=True)
+            return None, False
+        self.ctx.update_frame(frame)
+        return frame, changed
 
     async def _capture(self) -> FrameLike | None:
         try:
             frame = await self.ctx.to_thread(_native.capture_frame)
         except RuntimeError:
-            logger.warning("frame capture after tool failed", exc_info=True)
+            logger.warning("frame capture failed", exc_info=True)
             return None
-        if self.ctx.update_frame(frame):
-            self._seen = None
+        self.ctx.update_frame(frame)
         return frame

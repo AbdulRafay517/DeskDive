@@ -124,6 +124,7 @@ expected. Do not try again for the same goal before you have checked the first a
 """
 
 _OUTRO = """\
+- A result with "screen": "unchanged" means the screen showed no visible effect yet. The action may still be taking effect, so do not repeat it straight away: look again or wait first.
 - If nothing changed or the result is wrong, do not repeat the same action: try the next method.
 - NEVER say something is done, open, closed or still there until a command output, the screenshot or read_page from this \
 turn shows it. Starting an app does not show that it was open before.
