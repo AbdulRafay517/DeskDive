@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 arboard = "3.7"
-fast_image_resize = "6.2.0"
+fast_image_resize = { version = "6.2.0", features = ["rayon"] }
 pyo3 = "0.30"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
@@ -21,6 +21,11 @@ windows = { version = "0.101", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+] }
+# The version windows-capture is built on: Direct3D calls on its textures need the same COM types.
+windows062 = { package = "windows", version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
 ] }
 windows-capture = "2.0.1"
 uiautomation = "0.26"

@@ -1,6 +1,7 @@
 import ctypes
 import ctypes.wintypes
 import io
+import statistics
 import subprocess
 import time
 import tkinter as tk
@@ -186,6 +187,40 @@ def test_await_screen_returns_the_screen_after_a_change() -> None:
     assert after.screen_width == before.screen_width
     shade = _shade_at(after, *centre)
     assert shade > 235 if is_dark else shade < 20
+
+
+@pytest.mark.manual
+def test_capture_lag_is_under_150_ms() -> None:
+    # From a window changing colour to await_screen handing over a frame that shows it.
+    # Measured 2026-12-24 at 3840x2400, before frames were shrunk on the GPU: about 300 ms.
+    # Needs an idle GPU: one that another app keeps busy delays both the compositor and the readback.
+    _native.start()
+    root = tk.Tk()
+    lags_ms: list[float] = []
+    try:
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.geometry("600x600+200+200")
+        with ThreadPoolExecutor(1) as pool:
+            for flip in range(11):
+                root.configure(bg="#ffffff" if flip % 2 else "#000000")
+                still = time.perf_counter() + 0.6
+                while time.perf_counter() < still:
+                    root.update()
+                    time.sleep(0.005)
+                before = _native.capture_frame()
+                sent, started = _native.now_ms(), time.perf_counter()
+                waiting = pool.submit(_native.await_screen, sent, before, 0, 2000)
+                root.configure(bg="#000000" if flip % 2 else "#ffffff")
+                while not waiting.done():
+                    root.update()
+                    time.sleep(0.001)
+                assert waiting.result()[1], "the change never showed"
+                lags_ms.append((time.perf_counter() - started) * 1000)
+    finally:
+        root.destroy()
+    print("capture lag ms:", sorted(round(lag) for lag in lags_ms))
+    assert statistics.median(lags_ms) < 150
 
 
 def test_click_lands_where_the_model_points() -> None:

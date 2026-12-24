@@ -8,6 +8,11 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 use jpeg_encoder::{ColorType, Encoder};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use windows062::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11Resource, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::frame::Frame as WgcFrame;
@@ -171,6 +176,8 @@ struct Raw {
     bgra: Vec<u8>,
     width: u32,
     height: u32,
+    // The size of the screen itself: bgra may already have been shrunk by the GPU.
+    screen: (u32, u32),
 }
 
 // The callback only copies the newest BGRA frame (fast, so the frame pool never backs up); a worker
@@ -216,10 +223,127 @@ fn resize_pixels(
     Ok(dst)
 }
 
+// The deepest mip whose long edge still covers the stored edge; 0 is the frame itself.
+fn mip_level(width: u32, height: u32, stored_edge: u32) -> u32 {
+    (width.max(height) / stored_edge.max(1)).checked_ilog2().unwrap_or(0)
+}
+
+type Win062<T> = windows062::core::Result<T>;
+
+// Textures that halve a frame on the GPU, so that only a fraction of its pixels is copied to the CPU.
+struct Shrinker {
+    size: (u32, u32),
+    level: u32,
+    chain: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    staging: ID3D11Texture2D,
+}
+
+impl Shrinker {
+    fn new(device: &ID3D11Device, frame: &D3D11_TEXTURE2D_DESC, level: u32) -> Win062<Self> {
+        let create = |desc: D3D11_TEXTURE2D_DESC| -> Win062<ID3D11Texture2D> {
+            let mut texture = None;
+            // SAFETY: desc is fully initialised and texture outlives the call.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            texture.ok_or_else(windows062::core::Error::empty)
+        };
+        let chain = create(D3D11_TEXTURE2D_DESC {
+            MipLevels: level + 1,
+            ArraySize: 1,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+            ..*frame
+        })?;
+        let staging = create(D3D11_TEXTURE2D_DESC {
+            Width: frame.Width >> level,
+            Height: frame.Height >> level,
+            MipLevels: 1,
+            ArraySize: 1,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..*frame
+        })?;
+        let mut view = None;
+        // SAFETY: chain was created on this device with the shader-resource flag; view outlives the call.
+        unsafe { device.CreateShaderResourceView(&chain, None, Some(&mut view))? };
+        let view = view.ok_or_else(windows062::core::Error::empty)?;
+        Ok(Self { size: (frame.Width, frame.Height), level, chain, view, staging })
+    }
+
+    // Copies the shrunk frame into out, without row padding, and returns its size.
+    fn shrink(&self, frame: &WgcFrame, out: &mut Vec<u8>) -> Win062<(u32, u32)> {
+        let context = frame.device_context();
+        let (width, height) = (self.size.0 >> self.level, self.size.1 >> self.level);
+        let (row, rows) = (width as usize * 4, height as usize);
+        let staging: &ID3D11Resource = (&self.staging).into();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: every texture belongs to the frame's device, and the sizes and levels match their descriptions.
+        // While mapped, pData holds `rows` rows of RowPitch bytes, each at least `row` bytes long.
+        unsafe {
+            context.CopySubresourceRegion(&self.chain, 0, 0, 0, 0, frame.as_raw_texture(), 0, None);
+            context.GenerateMips(&self.view);
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, &self.chain, self.level, None);
+            context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let pixels = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * (rows - 1) + row);
+            out.clear();
+            pixels.chunks(pitch).for_each(|line| out.extend_from_slice(&line[..row]));
+            context.Unmap(staging, 0);
+        }
+        Ok((width, height))
+    }
+}
+
+fn copy_whole(frame: &mut WgcFrame, out: &mut Vec<u8>) -> Result<(u32, u32), String> {
+    let size = (frame.width(), frame.height());
+    let mut buf = frame.buffer().map_err(|e| format!("frame buffer: {e}"))?;
+    let mut owned = Vec::new();
+    let src: &[u8] = if buf.has_padding() {
+        buf.as_nopadding_buffer(&mut owned)
+    } else {
+        buf.as_raw_buffer()
+    };
+    out.clear();
+    out.extend_from_slice(src);
+    Ok(size)
+}
+
 struct Grabber {
     slot: Arc<Slot>,
     geometry: u64,
     size: Option<(u32, u32)>,
+    shrinker: Option<Shrinker>,
+    gpu_failed: bool, // once it has, frames are shrunk on the CPU until capture restarts
+}
+
+impl Grabber {
+    fn shrink(&mut self, frame: &WgcFrame, level: u32, out: &mut Vec<u8>) -> Win062<(u32, u32)> {
+        let size = (frame.width(), frame.height());
+        if self.shrinker.as_ref().is_none_or(|s| s.size != size) {
+            self.shrinker = Some(Shrinker::new(frame.device(), frame.desc(), level)?);
+        }
+        self.shrinker.as_ref().map_or(Ok(size), |s| s.shrink(frame, out))
+    }
+
+    // Fills out with the frame's pixels, shrunk on the GPU if it is large enough, and returns their size.
+    fn read(&mut self, frame: &mut WgcFrame, out: &mut Vec<u8>) -> Result<(u32, u32), String> {
+        let level = mip_level(frame.width(), frame.height(), STORED_EDGE);
+        if level > 0 && !self.gpu_failed {
+            match self.shrink(frame, level, out) {
+                Ok(size) => return Ok(size),
+                Err(e) => {
+                    self.gpu_failed = true;
+                    let message = format!("shrinking frames on the GPU failed, using the CPU: {e}");
+                    eprintln!("{{\"level\": \"WARNING\", \"message\": {message:?}}}");
+                }
+            }
+        }
+        copy_whole(frame, out)
+    }
 }
 
 impl GraphicsCaptureApiHandler for Grabber {
@@ -227,7 +351,7 @@ impl GraphicsCaptureApiHandler for Grabber {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { slot: ctx.flags, geometry: next(&GEOMETRY), size: None })
+        Ok(Self { slot: ctx.flags, geometry: next(&GEOMETRY), size: None, shrinker: None, gpu_failed: false })
     }
 
     fn on_frame_arrived(
@@ -240,18 +364,10 @@ impl GraphicsCaptureApiHandler for Grabber {
             self.geometry = next(&GEOMETRY);
         }
         let composed_ms = frame.timestamp().map_or_else(|_| qpc_ms(), |t| t.Duration as f64 / 10_000.0);
-        let mut buf = frame.buffer().map_err(|e| format!("frame buffer: {e}"))?;
-        let mut owned = Vec::new();
-        let src: &[u8] = if buf.has_padding() {
-            buf.as_nopadding_buffer(&mut owned)
-        } else {
-            buf.as_raw_buffer()
-        };
-        let mut raw = lock(&self.slot.raw);
-        raw.bgra.clear();
-        raw.bgra.extend_from_slice(src);
-        raw.width = width;
-        raw.height = height;
+        let slot = self.slot.clone();
+        let mut raw = lock(&slot.raw);
+        (raw.width, raw.height) = self.read(frame, &mut raw.bgra)?;
+        raw.screen = (width, height);
         raw.stamp = Stamp { seq: next(&FRAME_SEQ), composed_ms, geometry: self.geometry };
         drop(raw);
         self.slot.raw_arrived.notify_all();
@@ -259,20 +375,20 @@ impl GraphicsCaptureApiHandler for Grabber {
     }
 }
 
-fn downscale(raw: &mut Raw) -> Result<Shot, String> {
-    let (sw, sh) = (raw.width, raw.height);
-    let (dw, dh) = fit(sw, sh, STORED_EDGE);
-    let dst = resize_pixels(&mut Resizer::new(), &mut raw.bgra, (sw, sh), (dw, dh), PixelType::U8x4)?;
-    let rgb: Vec<u8> = dst
-        .buffer()
-        .chunks_exact(4)
-        .flat_map(|p| [p[2], p[1], p[0]])
-        .collect();
-    Ok(Shot::new(rgb, (dw, dh), (sw, sh), raw.stamp))
+fn downscale(raw: &mut Raw, resizer: &mut Resizer) -> Result<Shot, String> {
+    // Sized from the screen, so a frame the GPU has already shrunk does not round to a different size.
+    let (dw, dh) = fit(raw.screen.0, raw.screen.1, STORED_EDGE);
+    let dst = resize_pixels(resizer, &mut raw.bgra, (raw.width, raw.height), (dw, dh), PixelType::U8x4)?;
+    let mut rgb = vec![0; dst.buffer().len() / 4 * 3];
+    for (to, from) in rgb.chunks_exact_mut(3).zip(dst.buffer().chunks_exact(4)) {
+        to.copy_from_slice(&[from[2], from[1], from[0]]);
+    }
+    Ok(Shot::new(rgb, (dw, dh), raw.screen, raw.stamp))
 }
 
 fn run_worker(slot: &Slot) {
     let mut local = Raw::default();
+    let mut resizer = Resizer::new();
     let mut done = 0;
     loop {
         {
@@ -287,7 +403,7 @@ fn run_worker(slot: &Slot) {
             raw.stamp = local.stamp;
             done = local.stamp.seq;
         }
-        *lock(&slot.shot) = Some(downscale(&mut local).map(Arc::new));
+        *lock(&slot.shot) = Some(downscale(&mut local, &mut resizer).map(Arc::new));
         slot.shot_ready.notify_all();
     }
 }
@@ -615,5 +731,29 @@ mod tests {
         let mut s = Settle::new(1000.0, 200.0, 1000.0);
         assert!(!s.observe(1050.0, 6, 6, 1060.0));
         assert!(!s.observe(1050.0, 6, 0, 2000.0));
+    }
+
+    #[test]
+    fn mip_level_keeps_the_long_edge_at_or_above_the_stored_edge() {
+        assert_eq!(mip_level(3840, 2400, 1280), 1); // 1920x1200
+        assert_eq!(mip_level(5120, 2880, 1280), 2); // 1280x720
+        assert_eq!(mip_level(2560, 1440, 1280), 1); // 1280x720
+        assert_eq!(mip_level(2559, 1440, 1280), 0);
+        assert_eq!(mip_level(1920, 1080, 1280), 0);
+        assert_eq!(mip_level(1024, 768, 1280), 0);
+    }
+
+    #[test]
+    fn a_frame_shrunk_on_the_gpu_ends_up_the_same_size_as_one_that_was_not() {
+        for screen in [(3840, 2400), (2736, 1824), (2561, 1441), (1441, 2561)] {
+            let sizes = [0, mip_level(screen.0, screen.1, STORED_EDGE)].map(|level| {
+                let (width, height) = (screen.0 >> level, screen.1 >> level);
+                let bgra = vec![90; (width * height * 4) as usize];
+                let mut raw = Raw { bgra, width, height, screen, ..Raw::default() };
+                let shot = downscale(&mut raw, &mut Resizer::new()).unwrap();
+                (shot.width, shot.height, shot.screen_width, shot.screen_height)
+            });
+            assert_eq!(sizes[0], sizes[1], "{screen:?}");
+        }
     }
 }
