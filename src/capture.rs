@@ -23,6 +23,15 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 // Two frames are compared cell by cell on this grid: 20x20 px cells on a 1280x720 frame.
 const GRID: (u32, u32) = (64, 36);
 const CELL_DELTA: u8 = 24;
+// A spinner, caret or the cursor stays at or below this many cells; a new button or dialog does not.
+const CHANGED_CELLS: usize = 6;
+const MAX_EDGE: u32 = STORED_EDGE;
+const QUALITY: u8 = 70;
+// How often await_screen looks at a screen that sends no new frames.
+const SCREEN_POLL: Duration = Duration::from_millis(25);
+// How much longer than asked await_screen may take to finish the frames Windows has already delivered.
+const DRAIN_MS: f64 = 500.0;
+const NO_FRAME: &str = "no frame received from capture session";
 
 // Never reset, so frames from before and after a capture restart still compare as different.
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -354,7 +363,7 @@ fn latest_shot() -> Result<Arc<Shot>, String> {
         .unwrap_or_else(|p| p.into_inner());
     guard
         .clone()
-        .unwrap_or_else(|| Err("no frame received from capture session".to_string()))
+        .unwrap_or_else(|| Err(NO_FRAME.to_string()))
 }
 
 // Mean luma (0..1) of a screen-pixel rectangle in the newest captured frame, for picking ink that contrasts with it.
@@ -456,8 +465,91 @@ fn encode(shot: &Shot, max_edge: u32, quality: u8) -> Result<Encoded, String> {
     Ok(Encoded { max_edge, quality, jpeg, width: w, height: h })
 }
 
+// Decides when the screen has reacted to an action and then stopped changing.
+struct Settle {
+    after_ms: f64,
+    still_ms: f64,
+    still_since: f64,
+}
+
+impl Settle {
+    fn new(after_ms: f64, still_ms: f64, now_ms: f64) -> Self {
+        Self { after_ms, still_ms, still_since: now_ms }
+    }
+
+    fn has_reacted(&self, composed_ms: f64, vs_baseline: usize) -> bool {
+        composed_ms > self.after_ms && vs_baseline > CHANGED_CELLS
+    }
+
+    // Takes the newest frame, with how many cells differ from the baseline and from the frame before it.
+    fn observe(&mut self, composed_ms: f64, vs_baseline: usize, vs_previous: usize, now_ms: f64) -> bool {
+        if vs_previous > CHANGED_CELLS {
+            self.still_since = now_ms;
+        }
+        self.has_reacted(composed_ms, vs_baseline) && now_ms - self.still_since >= self.still_ms
+    }
+}
+
+fn wait_for_reaction(after_ms: f64, baseline: &[u8], still_ms: f64, timeout_ms: f64) -> Result<(Arc<Shot>, bool), String> {
+    let started = qpc_ms();
+    let deadline = started + timeout_ms;
+    let mut settle = Settle::new(after_ms, still_ms, started);
+    let mut newest: Option<Arc<Shot>> = None;
+    let mut vs_baseline = 0;
+    loop {
+        let slot = ensure_session(&mut lock(&SESSION))?;
+        let delivered = lock(&slot.raw).stamp.seq;
+        let seen = newest.as_ref().map_or(0, |s| s.stamp.seq);
+        let poll = Duration::from_secs_f64((deadline - qpc_ms()).max(1.0) / 1000.0).min(SCREEN_POLL);
+        let (guard, _) = slot
+            .shot_ready
+            .wait_timeout_while(lock(&slot.shot), poll, |shot| match shot {
+                None => true,
+                Some(Ok(shot)) => shot.stamp.seq == seen,
+                Some(Err(_)) => false,
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        let current = guard.clone().transpose()?;
+        drop(guard);
+        let now = qpc_ms();
+        let expired = now >= deadline + DRAIN_MS;
+        let Some(shot) = current else {
+            if expired {
+                return Err(NO_FRAME.to_string());
+            }
+            continue;
+        };
+        let mut vs_previous = 0;
+        if shot.stamp.seq != seen {
+            vs_previous = count_changed(newest.as_ref().map_or(baseline, |s| &s.grid), &shot.grid);
+            vs_baseline = count_changed(baseline, &shot.grid);
+        }
+        if settle.observe(shot.stamp.composed_ms, vs_baseline, vs_previous, now) {
+            return Ok((shot, true));
+        }
+        // Out of time: hand over the newest frame, but only once every frame already delivered has been processed.
+        if now >= deadline && (shot.stamp.seq >= delivered || expired) {
+            let changed = settle.has_reacted(shot.stamp.composed_ms, vs_baseline);
+            return Ok((shot, changed));
+        }
+        newest = Some(shot);
+    }
+}
+
+/// Waits for the screen to react to an action sent at after_ms and then hold still. Returns the newest frame and
+/// whether it differs from the baseline.
 #[pyfunction]
-#[pyo3(signature = (max_edge = 1280, quality = 70))]
+#[pyo3(signature = (after_ms, baseline, still_ms = 200, timeout_ms = 700))]
+pub fn await_screen(py: Python<'_>, after_ms: f64, baseline: &Frame, still_ms: u32, timeout_ms: u32) -> PyResult<(Frame, bool)> {
+    py.detach(|| {
+        let (shot, changed) = wait_for_reaction(after_ms, &baseline.grid, still_ms.into(), timeout_ms.into())?;
+        Ok((shot.frame(MAX_EDGE, QUALITY)?, changed))
+    })
+    .map_err(|e: String| PyRuntimeError::new_err(e))
+}
+
+#[pyfunction]
+#[pyo3(signature = (max_edge = MAX_EDGE, quality = QUALITY))]
 pub fn capture_frame(py: Python<'_>, max_edge: u32, quality: u8) -> PyResult<Frame> {
     py.detach(|| latest_shot()?.frame(max_edge.max(1), quality.clamp(1, 100)))
         .map_err(PyRuntimeError::new_err)
@@ -506,5 +598,22 @@ mod tests {
         let first = shot.encoded(1280, 70).unwrap();
         assert!(Arc::ptr_eq(&first, &shot.encoded(1280, 70).unwrap()));
         assert_eq!(shot.encoded(32, 70).unwrap().width, 32);
+    }
+
+    #[test]
+    fn settle_needs_a_change_after_the_action_then_stillness() {
+        let mut s = Settle::new(1000.0, 200.0, 1000.0);
+        assert!(!s.observe(990.0, 50, 50, 1010.0)); // composed before the action: ignored
+        assert!(!s.observe(1050.0, 50, 50, 1060.0)); // reacted, not yet still
+        assert!(!s.observe(1100.0, 60, 20, 1110.0)); // still moving
+        assert!(!s.observe(1100.0, 60, 0, 1300.0)); // 190 ms still
+        assert!(s.observe(1100.0, 60, 0, 1311.0)); // 201 ms still
+    }
+
+    #[test]
+    fn settle_never_fires_on_sub_threshold_change() {
+        let mut s = Settle::new(1000.0, 200.0, 1000.0);
+        assert!(!s.observe(1050.0, 6, 6, 1060.0));
+        assert!(!s.observe(1050.0, 6, 0, 2000.0));
     }
 }

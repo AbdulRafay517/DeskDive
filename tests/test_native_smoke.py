@@ -4,6 +4,7 @@ import io
 import subprocess
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -126,35 +127,65 @@ def test_overlay_excluded_from_capture() -> None:
     assert np.abs(img_a - img_b).mean() < 2.0
 
 
-def test_capture_reflects_change_quickly() -> None:
+def test_await_screen_is_bounded_on_a_still_screen() -> None:
+    _native.start()
+    time.sleep(0.5)
+    base = _native.capture_frame()
+    started = time.perf_counter()
+    frame, changed = _native.await_screen(_native.now_ms(), base, 200, 300)
+    assert time.perf_counter() - started < 0.3 + 0.5 + 0.2
+    assert frame.seq >= base.seq
+    assert changed == (frame.changed_cells(base) > 6)
+
+
+def test_await_screen_is_bounded_when_capture_has_to_restart() -> None:
+    _native.start()
+    base = _native.capture_frame()
+    _native.stop()
+    started = time.perf_counter()
+    frame, _ = _native.await_screen(_native.now_ms(), base, 200, 300)
+    assert time.perf_counter() - started < 0.3 + 0.5 + 1.0  # up to a second to start the capture itself
+    assert frame.seq > base.seq and frame.geometry != base.geometry
+
+
+def _shade_at(frame: _native.Frame, x: int, y: int) -> int:
+    scale = frame.width / frame.screen_width
+    shade = Image.open(io.BytesIO(frame.jpeg)).convert("L").getpixel((round(x * scale), round(y * scale)))
+    assert isinstance(shade, int)  # a greyscale image yields one value
+    return shade
+
+
+def test_await_screen_returns_the_screen_after_a_change() -> None:
     _native.start()
     time.sleep(0.3)
-    before = _native.capture_frame()
+    left, top, size = 200, 200, 600
+    centre = (left + size // 2, top + size // 2)
+    # Changes are measured in brightness, so the window must contrast with whatever the desktop shows there.
+    is_dark = _shade_at(_native.capture_frame(), *centre) < 128
     root = tk.Tk()
     try:
+        root.withdraw()
         root.overrideredirect(True)
         root.attributes("-topmost", True)
-        left, top, size = 200, 200, 300
         root.geometry(f"{size}x{size}+{left}+{top}")
-        root.configure(bg="#ff0000")
-        start = time.perf_counter()
-        while not root.winfo_ismapped() and time.perf_counter() - start < 3:
-            root.update()
-        shown = time.perf_counter()
-        while time.perf_counter() - shown < 0.3:
-            root.update()
-            time.sleep(0.005)
-        after = _native.capture_frame()
+        root.configure(bg="#ffffff" if is_dark else "#000000")
+        root.update()
+        before = _native.capture_frame()
+        sent = _native.now_ms()
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(_native.await_screen, sent, before, 200, 3000)
+            root.deiconify()
+            while not waiting.done():
+                root.update()
+                time.sleep(0.005)
+        after, changed = waiting.result()
     finally:
         root.destroy()
+    assert changed is True
+    assert after.composed_ms > sent
     assert after.screen_width == before.screen_width
-    scale = after.width / after.screen_width
-    cx = round((left + size // 2) * scale)
-    cy = round((top + size // 2) * scale)
-    pixel = Image.open(io.BytesIO(after.jpeg)).convert("RGB").getpixel((cx, cy))
-    assert isinstance(pixel, tuple)  # an RGB image yields (r, g, b)
-    r, g, b = pixel
-    assert r > 200 and g < 60 and b < 60
+    shade = _shade_at(after, *centre)
+    assert shade > 235 if is_dark else shade < 20
 
 
 def test_click_lands_where_the_model_points() -> None:
