@@ -377,7 +377,7 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
         call = await lane.queue.get()
         name = call.name or ""
         lane.running = call
-        before = None if call.id in tools.cancelled else await _screen_before(name, ctx)
+        before = await _screen_before(name, ctx)
         if call.id in tools.cancelled:
             logger.info("tool call skipped: cancelled", extra={"tool": name})
             lane.running = None

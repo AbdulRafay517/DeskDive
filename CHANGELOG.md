@@ -6,6 +6,17 @@ All notable changes to DeskSurf are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- DeskSurf no longer repeats an action, and so undoes it, because an app was slow to show the result. It waits for the screen to react and settle, tells the model when nothing has changed yet, and looks again before acting if the screen changed after the model last saw it.
+- A request now goes out with a screenshot taken at that moment instead of one up to a second old.
+- Replacing the text in a field selects and pastes in one step, so nothing you type can land in between.
+
+### Changed
+
+- On large screens, screenshots are shrunk on the graphics card before they are read back, so they lag less behind the screen.
+- The Gemini Live backend and Raycast continue as soon as the screen has reacted instead of after a fixed pause.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added

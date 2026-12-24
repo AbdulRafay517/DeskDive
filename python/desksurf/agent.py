@@ -344,14 +344,14 @@ class Agent:
                     current = await self._capture()
                 # Checked last: nothing below waits before the action starts, so a "stop" cannot slip in between.
                 stop_reason = self._interrupted_batch()
-                if stop_reason is None and i == 0 and current is not None and self._is_stale(current):
-                    stop_reason = _STALE_REASON
-                    self._stale_left -= 1
-                    self._seen = current
-                    outcomes.append(Outcome(call, {"error": "skipped", "reason": stop_reason}, current.jpeg))
-                    continue
+            fresh_jpeg = None
+            if stop_reason is None and i == 0 and current is not None and self._is_stale(current):
+                stop_reason = _STALE_REASON
+                self._stale_left -= 1
+                self._seen = current
+                fresh_jpeg = current.jpeg
             if stop_reason is not None:
-                outcomes.append(Outcome(call, {"error": "skipped", "reason": stop_reason}))
+                outcomes.append(Outcome(call, {"error": "skipped", "reason": stop_reason}, fresh_jpeg))
                 continue
             if not only_observes(call.name):
                 self._stale_left = _STALE_RECHECKS
@@ -386,21 +386,25 @@ class Agent:
                 stop_reason = self._interrupted_batch()
 
         if last_ran is not None:
-            ended = time.monotonic()
-            frame, changed = await self._await_screen(before, sent_ms, ready_at)
-            logger.info("screen settled", extra={
-                "tool": last_ran.name, "settle_ms": round((time.monotonic() - ended) * 1000), "changed": changed,
-            })
-            if frame is not None:
-                self._seen = frame
-                # Attach the fresh screenshot to the last executed tool outcome.
-                for idx in range(len(outcomes) - 1, -1, -1):
-                    if outcomes[idx].call is last_ran:
-                        # Without a screenshot from before the action there is nothing to say about a change.
-                        result = label_unchanged(last_ran.name, outcomes[idx].result, changed or before is None)
-                        outcomes[idx] = Outcome(last_ran, result, frame.jpeg)
-                        break
+            await self._show_result(outcomes, last_ran, before, sent_ms, ready_at)
         return outcomes
+
+    async def _show_result(
+        self, outcomes: list[Outcome], last_ran: Call, before: FrameLike | None, sent_ms: float, ready_at: float,
+    ) -> None:
+        """Attach the screen as the last call to run left it, once it has settled."""
+        ended = time.monotonic()
+        frame, changed = await self._await_screen(before, sent_ms, ready_at)
+        logger.info("screen settled", extra={
+            "tool": last_ran.name, "settle_ms": round((time.monotonic() - ended) * 1000), "changed": changed,
+        })
+        if frame is None:
+            return
+        self._seen = frame
+        idx = next(i for i, outcome in enumerate(outcomes) if outcome.call is last_ran)
+        # Without a screenshot from before the action there is nothing to say about a change.
+        result = label_unchanged(last_ran.name, outcomes[idx].result, changed or before is None)
+        outcomes[idx] = Outcome(last_ran, result, frame.jpeg)
 
     def _is_stale(self, current: FrameLike) -> bool:
         """Whether the screen has changed since the model decided what to do on it."""
