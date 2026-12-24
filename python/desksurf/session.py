@@ -24,19 +24,23 @@ from desksurf.apps import (
 from desksurf.audio import MIC_MIME, mic_chunks
 from desksurf.brains import make_brain
 from desksurf.control import SessionControl
+from desksurf.coords import FrameLike
 from desksurf.ear import hear_audio, hear_with_openai
 from desksurf.prompt import build_instruction
 from desksurf.settings import Settings
 from desksurf.shell import close_shell, is_elevated
 from desksurf.shell import warm as warm_shell
 from desksurf.tools import (
+    CHANGED_CELLS,
+    STILL_MS,
     TOOL_DECLARATIONS,
     ToolContext,
     dispatch,
+    label_unchanged,
     only_observes,
     optional_declarations,
     runs_in_background,
-    screen_changed,
+    shows_on_screen,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,7 +52,7 @@ _RECONNECT_WINDOW_S = 60.0
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
-_SETTLE_S = 0.4  # let a click or key press render before showing the model the result
+_SETTLE_MS = 700  # longest wait for an action to show its result before the model sees the screen
 _WATCH_WINDOW_S = 30.0  # cold app launches can take 20 s+
 _WATCH_POLL_S = 1.0
 _MAX_WAKES = 3  # per user request
@@ -83,7 +87,7 @@ class _Turn:
     # Screen watch: a model turn that acted and then ended is woken once the screen settles into something new,
     # because new video frames alone never give the model a turn.
     watch_until: float = 0.0
-    watch_baseline: bytes | None = None
+    watch_baseline: FrameLike | None = None
     watch_geometry_revision: int = 0
     wakes_left: int = _MAX_WAKES
     active_at: float = 0.0  # last message from the server
@@ -207,7 +211,7 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
             overlay.text(_native, turn.caption.strip(), _caption_ms(turn.caption), kind="reply")
     if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
         turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
-        turn.watch_baseline = ctx.frame.jpeg
+        turn.watch_baseline = ctx.frame
         turn.watch_geometry_revision = ctx.geometry_revision
     if content.interrupted:
         logger.info("model interrupted")
@@ -280,7 +284,7 @@ async def _receive_loop(session: AsyncSession, tools: _Tools, resume: _Resume, c
 
 
 async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, turn: _Turn) -> None:
-    previous: bytes | None = None
+    previous: FrameLike | None = None
     while True:
         await asyncio.sleep(_WATCH_POLL_S)
         baseline = turn.watch_baseline
@@ -305,10 +309,10 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
         if ctx.frame is None or baseline is None or working or now > turn.watch_until:
             previous = None
             continue
-        current = ctx.frame.jpeg
-        changed = await asyncio.to_thread(screen_changed, baseline, current)
+        current = ctx.frame
+        changed = current.changed_cells(baseline) > CHANGED_CELLS
         # Wake only once the change has settled, not mid splash screen; steady motion (video) never settles.
-        settled = previous is not None and not await asyncio.to_thread(screen_changed, previous, current)
+        settled = previous is not None and current.changed_cells(previous) <= CHANGED_CELLS
         previous = current
         if changed and settled:
             turn.stop_watching()
@@ -322,18 +326,37 @@ def _loggable(args: dict[str, object]) -> dict[str, object]:
     return {k: f"<{len(str(v))} chars>" if k == "text" else v for k, v in args.items()}
 
 
-async def _screen_after(ctx: ToolContext, *, settle: bool = True) -> list[types.FunctionResponsePart] | None:
+async def _screen_before(name: str, ctx: ToolContext) -> FrameLike | None:
+    """The screen just before a call that may change it. None for a call that cannot: its result has nothing to wait for."""
+    if not shows_on_screen(name) and name != "run_powershell":
+        return None
+    try:
+        return await ctx.to_thread(_native.capture_frame)
+    except RuntimeError:
+        logger.warning("frame capture before tool failed", exc_info=True)
+        return None
+
+
+async def _screen_after(ctx: ToolContext, before: FrameLike | None, sent_ms: float) -> tuple[FrameLike | None, bool]:
+    """The screen once it has reacted to a call and held still, and whether it changed (True when that is not known)."""
     # Measured on gemini-4-live: frames streamed while a call is pending do reach the model, but at one frame a second
     # the newest can predate the action. This one is taken after the action has settled, so the model judges the step
     # from its result and not from the screen as it was before.
-    if settle:
-        await asyncio.sleep(_SETTLE_S)
     try:
-        frame = await ctx.to_thread(_native.capture_frame)
+        if before is None:
+            frame, changed = await ctx.to_thread(_native.capture_frame), True
+        else:
+            frame, changed = await ctx.to_thread(_native.await_screen, sent_ms, before, STILL_MS, _SETTLE_MS)
     except RuntimeError:
         logger.warning("frame capture after tool failed", exc_info=True)
-        return None
+        return None, True
     ctx.update_frame(frame)
+    return frame, changed
+
+
+def _image_parts(frame: FrameLike | None) -> list[types.FunctionResponsePart] | None:
+    if frame is None:
+        return None
     return [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg"))]
 
 
@@ -353,12 +376,15 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
     while True:
         call = await lane.queue.get()
         name = call.name or ""
+        lane.running = call
+        before = None if call.id in tools.cancelled else await _screen_before(name, ctx)
         if call.id in tools.cancelled:
             logger.info("tool call skipped: cancelled", extra={"tool": name})
+            lane.running = None
             continue
-        lane.running = call
         args = dict(call.args or {})
         started = time.monotonic()
+        sent_ms = _native.now_ms()
         result = await dispatch(name, args, ctx)
         ran_ms = round((time.monotonic() - started) * 1000)
         logger.info(
@@ -372,7 +398,8 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
             },
         )
         if call.id not in tools.cancelled:
-            parts = await _screen_after(ctx)
+            frame, changed = await _screen_after(ctx, before, sent_ms)
+            result = label_unchanged(name, result, changed)
             if call.id in tools.cancelled:
                 lane.running = None
                 continue
@@ -381,7 +408,7 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
             scheduling = _scheduling(name, result, ctx)
             await session.send_tool_response(
                 function_responses=types.FunctionResponse(
-                    id=call.id, name=name, response=result, parts=parts, scheduling=scheduling
+                    id=call.id, name=name, response=result, parts=_image_parts(frame), scheduling=scheduling
                 )
             )
             tools.replied_at = time.monotonic()

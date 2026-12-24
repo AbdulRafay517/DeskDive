@@ -1,5 +1,5 @@
 import asyncio
-import io
+import itertools
 from types import ModuleType, SimpleNamespace
 from typing import cast
 
@@ -13,12 +13,10 @@ from desksurf.tools import (
     ToolContext,
     dispatch,
     optional_declarations,
-    screen_changed,
 )
 from fakes import fake_frame
 from google.genai import types
 from mcp.types import Tool
-from PIL import Image, ImageDraw
 
 APPS = [StartApp("Visual Studio Code", "vsc"), StartApp("Code Writer", "cw"), StartApp("Notepad", "np")]
 FRAME = fake_frame(screen=(2560, 1440))
@@ -258,34 +256,20 @@ def test_mcp_schema_becomes_declaration() -> None:
     assert "$schema" not in decl["parameters_json_schema"]
 
 
-def _encode(img: Image.Image) -> bytes:
-    buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=70)
-    return buf.getvalue()
+def _screens(cells: int) -> tuple[FrameLike, FrameLike]:
+    """A frame, and a later one that differs from it by that many cells."""
+    return fake_frame(seq=1), fake_frame(seq=2, cells=cells)
 
 
-def _jpeg(color: tuple[int, int, int], box: tuple[int, int, int, int] | None = None) -> bytes:
-    img = Image.new("RGB", (1280, 720), (20, 20, 20))
-    if box:
-        ImageDraw.Draw(img).rectangle(box, fill=color)
-    return _encode(img)
-
-
-def test_screen_changed_ignores_small_spinner() -> None:
-    assert not screen_changed(_jpeg((200, 200, 200), (630, 350, 650, 370)), _jpeg((20, 20, 20)))
-
-
-def test_screen_changed_sees_app_window() -> None:
-    assert screen_changed(_jpeg((20, 20, 20)), _jpeg((30, 215, 96), (200, 100, 1100, 650)))
-
-
-def test_wait_returns_when_screen_changes() -> None:
-    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+def test_wait_compares_frames_natively(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools_mod, "_WAIT_POLL_S", 0.05)
+    before, after = _screens(7)
+    ctx, _ = make_ctx(frame=before)
 
     async def scenario() -> dict:
         async def load() -> None:
-            await asyncio.sleep(0.6)
-            ctx.frame = cast(FrameLike, SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((30, 215, 96), (200, 100, 1100, 650))}))
+            await asyncio.sleep(0.02)
+            ctx.frame = after
 
         loader = asyncio.create_task(load())
         result = await dispatch("wait", {}, ctx)
@@ -293,33 +277,29 @@ def test_wait_returns_when_screen_changes() -> None:
         return result
 
     assert asyncio.run(scenario()) == {"screen_changed": True}
+    assert ctx.wait_baseline is None
 
 
-def test_wait_times_out_on_still_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wait_times_out_on_a_screen_that_only_flickers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tools_mod, "_WAIT_MAX_S", 0.5)
-    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
-    result = asyncio.run(dispatch("wait", {}, ctx))
+    before, after = _screens(6)  # a spinner or a caret
+    ctx, _ = make_ctx(frame=after)
+    ctx.wait_baseline = before
+    result = asyncio.run(tools_mod._wait({}, ctx))
     assert result["screen_changed"] is False and "wait again" in str(result["next"])
 
 
 def test_wait_sees_change_that_happened_between_waits(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tools_mod, "_WAIT_MAX_S", 0.5)
-    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+    monkeypatch.setattr(tools_mod, "_WAIT_MAX_S", 0.1)
+    before, after = _screens(40)
+    ctx, _ = make_ctx(frame=before)
     assert asyncio.run(dispatch("wait", {}, ctx))["screen_changed"] is False
-    ctx.frame = cast(FrameLike, SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((30, 215, 96), (200, 100, 1100, 650))}))
+    ctx.frame = after
     assert asyncio.run(dispatch("wait", {}, ctx)) == {"screen_changed": True}
 
 
-def test_screen_changed_sees_small_button_appear() -> None:
-    loading = Image.new("RGB", (1280, 720), (24, 24, 24))
-    ImageDraw.Draw(loading).text((600, 350), "Loading...", fill=(200, 200, 200))
-    loaded = Image.new("RGB", (1280, 720), (24, 24, 24))
-    ImageDraw.Draw(loaded).rectangle([560, 320, 720, 400], fill=(30, 215, 96))
-    assert screen_changed(_encode(loading), _encode(loaded))
-
-
 def test_wait_ends_when_a_newer_call_replaces_it() -> None:
-    ctx, _ = make_ctx(frame=SimpleNamespace(**{**vars(FRAME), "jpeg": _jpeg((20, 20, 20))}))
+    ctx, _ = make_ctx()
 
     async def scenario() -> dict:
         async def replace() -> None:
@@ -346,9 +326,36 @@ def test_type_text_inserts_by_default() -> None:
     assert calls == [("paste_text", "hello")]
 
 
-def test_raycast_opens_types_and_runs() -> None:
-    ctx, calls = make_ctx()
+def _raycast_ctx() -> tuple[ToolContext, list[tuple], list[tuple]]:
+    awaited: list[tuple] = []
+    seqs = itertools.count(1)
+
+    def await_screen(after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int) -> tuple[FrameLike, bool]:
+        awaited.append((after_ms, baseline.seq, still_ms, timeout_ms))
+        return fake_frame(seq=next(seqs)), True
+
+    ctx, calls = make_ctx(capture_frame=lambda: fake_frame(seq=next(seqs)), now_ms=lambda: 5.0, await_screen=await_screen)
     ctx.raycast_hotkey = "win+alt+space"
+    return ctx, calls, awaited
+
+
+def test_raycast_waits_for_the_screen_instead_of_sleeping(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_sleep(seconds: float) -> None:
+        raise AssertionError("slept")
+
+    monkeypatch.setattr(tools_mod.asyncio, "sleep", no_sleep)
+    ctx, _, awaited = _raycast_ctx()
+    assert asyncio.run(dispatch("raycast", {"query": "calculator", "run": True}, ctx)) == {"ok": True}
+    # Never longer than the fixed waits these replaced: 0.35 s to open, 0.75 s for the results.
+    assert awaited == [(5.0, 1, 200, 350), (5.0, 2, 200, 750)]
+
+    ctx, _, awaited = _raycast_ctx()
+    asyncio.run(dispatch("raycast", {"query": "calculator"}, ctx))
+    assert len(awaited) == 1  # the results are left open, and the step's own screenshot waits for them
+
+
+def test_raycast_opens_types_and_runs() -> None:
+    ctx, calls, _ = _raycast_ctx()
     assert asyncio.run(dispatch("raycast", {"query": "calculator", "run": True}, ctx)) == {"ok": True}
     assert calls == [("press_keys", "win+alt+space"), ("press_keys", "ctrl+a"), ("paste_text", "calculator"), ("press_keys", "enter")]
 
@@ -412,7 +419,7 @@ def test_update_frame_bumps_revision_only_when_geometry_changes() -> None:
     ctx, _ = make_ctx(frame=None)
     seen: list[tuple[bool, int]] = []
     for geometry in (1, 1, 2):
-        ctx.wait_baseline = b"baseline"
+        ctx.wait_baseline = fake_frame()
         seen.append((ctx.update_frame(fake_frame(geometry=geometry)), ctx.geometry_revision))
     assert seen == [(False, 0), (False, 0), (True, 1)]
     assert ctx.wait_baseline is None

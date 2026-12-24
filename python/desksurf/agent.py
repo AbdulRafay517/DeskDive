@@ -24,8 +24,10 @@ from desksurf.brains import Brain, Call, Heard, Outcome
 from desksurf.coords import FrameLike
 from desksurf.tools import (
     CHANGED_CELLS,
+    STILL_MS,
     ToolContext,
     dispatch,
+    label_unchanged,
     only_observes,
     shows_on_screen,
 )
@@ -34,7 +36,6 @@ logger = logging.getLogger(__name__)
 
 MAX_STEPS = 30  # per instruction; anything the user says resets the count
 _SETTLE_S = 0.7  # longest wait for a click, key press or typed text to show its result before the model sees the screen
-_STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
 _FAST_SETTLE_S = 0.12  # a shell command answers with its output, not on screen
 _BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> type -> enter)
 _FAST_TOOLS = frozenset({"run_powershell"})
@@ -395,9 +396,8 @@ class Agent:
                 # Attach the fresh screenshot to the last executed tool outcome.
                 for idx in range(len(outcomes) - 1, -1, -1):
                     if outcomes[idx].call is last_ran:
-                        result = outcomes[idx].result
-                        if not changed and before is not None and shows_on_screen(last_ran.name) and not result.get("error"):
-                            result = {**result, "screen": "unchanged"}
+                        # Without a screenshot from before the action there is nothing to say about a change.
+                        result = label_unchanged(last_ran.name, outcomes[idx].result, changed or before is None)
                         outcomes[idx] = Outcome(last_ran, result, frame.jpeg)
                         break
         return outcomes
@@ -423,7 +423,7 @@ class Agent:
             await asyncio.sleep(left_s)
             return await self._capture(), False
         try:
-            frame, changed = await self.ctx.to_thread(_native.await_screen, sent_ms, before, _STILL_MS, round(left_s * 1000))
+            frame, changed = await self.ctx.to_thread(_native.await_screen, sent_ms, before, STILL_MS, round(left_s * 1000))
         except RuntimeError:
             logger.warning("waiting for the screen failed", exc_info=True)
             return None, False

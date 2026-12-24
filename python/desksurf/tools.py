@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
-
-from PIL import Image, ImageChops
 
 from desksurf import apps as apps_mod
 from desksurf import overlay, shell
@@ -24,13 +21,12 @@ _POINT_MS = 2000
 _MARK_S = 8.0
 _WAIT_MAX_S = 4.0
 _WAIT_HARD_MAX_S = 10.0
-_RAYCAST_OPEN_S = 0.35  # Raycast's window needs a moment before it takes typing
-_RAYCAST_RUN_S = 0.75  # and another to find results for what was typed
+STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
+_RAYCAST_OPEN_MS = 350  # longest wait for Raycast's window, which must be there before it takes typing
+_RAYCAST_RESULTS_MS = 750  # and for the results of what was typed
 _WAIT_POLL_S = 0.25
 _CLICK_GAP_S = 0.08  # between the clicks of click_all, so that the app takes each one in
-_THUMB = (64, 36)  # 20x20 px cells on a 1280x720 frame
-_CELL_DELTA = 24
-CHANGED_CELLS = 6  # a spinner, caret or the cursor stays at or below this; a new button or dialog does not
+CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret or the cursor stays at or below this; a new button or dialog does not
 
 
 @dataclass
@@ -39,7 +35,7 @@ class ToolContext:
     frame: FrameLike | None
     apps: list[StartApp]
     browser: Browser | None = None
-    wait_baseline: bytes | None = None  # screen before a run of wait calls
+    wait_baseline: FrameLike | None = None  # screen before a run of wait calls
     geometry_revision: int = 0
     # Ends a running wait at once: the model sent another action, or the server cancelled this one.
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
@@ -485,25 +481,9 @@ async def _annotate(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True}
 
 
-def thumb(jpeg: bytes) -> Image.Image:
-    return Image.open(io.BytesIO(jpeg)).convert("L").resize(_THUMB)
-
-
-def changed_cells(before: Image.Image, after: Image.Image) -> int:
-    return sum(1 for d in ImageChops.difference(before, after).tobytes() if d > _CELL_DELTA)
-
-
-def is_change(cells: int) -> bool:
-    return cells > CHANGED_CELLS
-
-
-def screen_changed(before: bytes, after: bytes) -> bool:
-    return is_change(changed_cells(thumb(before), thumb(after)))
-
-
 async def _wait(args: Args, ctx: ToolContext) -> Result:
     # Compare with the screen before the first of consecutive waits, so a change in the gap between two waits still counts.
-    start = ctx.wait_baseline or _need_frame(ctx).jpeg
+    start = _need_frame(ctx) if ctx.wait_baseline is None else ctx.wait_baseline
     ctx.wait_baseline = start
     ctx.superseded.clear()
     limit = _WAIT_MAX_S
@@ -514,8 +494,8 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
     while True:
         if ctx.superseded.is_set():
             return {"screen_changed": False, "interrupted": "replaced by a newer action"}
-        current = _need_frame(ctx).jpeg
-        if current is not start and await ctx.to_thread(screen_changed, start, current):
+        current = _need_frame(ctx)
+        if current.seq != start.seq and current.changed_cells(start) > CHANGED_CELLS:
             ctx.wait_baseline = None
             return {"screen_changed": True}
         if loop.time() >= deadline:
@@ -589,6 +569,13 @@ def shows_on_screen(name: str) -> bool:
     return name not in _OBSERVES | _DRAWS | {"wait", "run_powershell", "request_confirmation"}
 
 
+def label_unchanged(name: str, result: Result, changed: bool) -> Result:
+    """The result, saying so if the action worked as far as its tool knows but the screen has not changed."""
+    if changed or result.get("error") or not shows_on_screen(name):
+        return result
+    return {**result, "screen": "unchanged"}
+
+
 def runs_in_background(name: str, ctx: ToolContext | None) -> bool:
     browser = ctx.browser if ctx else None
     return name in _BACKGROUND or (browser is not None and name in browser.names)
@@ -610,12 +597,15 @@ async def _run_powershell(args: Args, ctx: ToolContext) -> Result:
 async def _raycast(args: Args, ctx: ToolContext) -> Result:
     if ctx.raycast_hotkey is None:
         raise ToolUnavailable("Raycast is not installed")
+    before = await ctx.to_thread(ctx.native.capture_frame)
+    sent_ms = ctx.native.now_ms()
     await ctx.to_thread(ctx.native.press_keys, ctx.raycast_hotkey)
-    await asyncio.sleep(_RAYCAST_OPEN_S)
+    opened, _ = await ctx.to_thread(ctx.native.await_screen, sent_ms, before, STILL_MS, _RAYCAST_OPEN_MS)
+    sent_ms = ctx.native.now_ms()
     await ctx.to_thread(ctx.native.press_keys, "ctrl+a")
     await ctx.to_thread(ctx.native.paste_text, str(args["query"]))
     if args.get("run"):
-        await asyncio.sleep(_RAYCAST_RUN_S)
+        await ctx.to_thread(ctx.native.await_screen, sent_ms, opened, STILL_MS, _RAYCAST_RESULTS_MS)
         await ctx.to_thread(ctx.native.press_keys, "enter")
     return {"ok": True}
 
