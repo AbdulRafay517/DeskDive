@@ -15,12 +15,13 @@ from desksurf.tools import (
     optional_declarations,
     screen_changed,
 )
+from fakes import fake_frame
 from google.genai import types
 from mcp.types import Tool
 from PIL import Image, ImageDraw
 
 APPS = [StartApp("Visual Studio Code", "vsc"), StartApp("Code Writer", "cw"), StartApp("Notepad", "np")]
-FRAME = SimpleNamespace(width=1280, height=720, screen_left=0, screen_top=0, screen_width=2560, screen_height=1440)
+FRAME = fake_frame(screen=(2560, 1440))
 
 
 class Blocked(RuntimeError):
@@ -405,3 +406,13 @@ def test_waiting_for_a_new_window_ignores_the_old_one_and_gives_up(monkeypatch: 
     monkeypatch.setattr(apps_mod, "window_in_front", lambda: (1, "Editor"))
     monkeypatch.setattr(apps_mod, "_WINDOW_WAIT_S", 0.05)
     assert apps_mod.wait_for_new_window(1) is None
+
+
+def test_update_frame_bumps_revision_only_when_geometry_changes() -> None:
+    ctx, _ = make_ctx(frame=None)
+    seen: list[tuple[bool, int]] = []
+    for geometry in (1, 1, 2):
+        ctx.wait_baseline = b"baseline"
+        seen.append((ctx.update_frame(fake_frame(geometry=geometry)), ctx.geometry_revision))
+    assert seen == [(False, 0), (False, 0), (True, 1)]
+    assert ctx.wait_baseline is None

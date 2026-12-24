@@ -66,7 +66,7 @@ fn stop(py: Python<'_>) -> PyResult<()> {
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::capture::{backdrop_luma, capture_frame, Frame};
+    use super::capture::{backdrop_luma, capture_frame, now_ms, Frame};
     #[pymodule_export]
     use super::hooks::{await_decision, cancel_decision, poll_event, reset_gate, set_agent_control};
     #[pymodule_export]

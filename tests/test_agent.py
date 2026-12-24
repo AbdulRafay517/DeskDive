@@ -22,7 +22,6 @@ from desksurf.brains import (
     openai_tool,
     retry_delay,
 )
-from desksurf.coords import FrameLike
 from desksurf.ear import (
     _receive_transcripts,
     settled_words,
@@ -31,6 +30,7 @@ from desksurf.ear import (
 )
 from desksurf.settings import DEFAULT_OPENAI_MODEL, Settings
 from desksurf.tools import ToolContext
+from fakes import fake_frame
 from google.genai import errors, types
 from PIL import Image
 from websockets.exceptions import ConnectionClosedError
@@ -43,16 +43,8 @@ class Reply:
 
 
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
-    frame = None if jpeg is None else SimpleNamespace(
-        jpeg=jpeg,
-        width=1280,
-        height=720,
-        screen_left=0,
-        screen_top=0,
-        screen_width=1280,
-        screen_height=720,
-    )
-    return ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike | None, frame), [])
+    frame = None if jpeg is None else fake_frame(jpeg)
+    return ToolContext(cast(ModuleType, SimpleNamespace()), frame, [])
 
 
 def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dict[str, Any]:
@@ -64,7 +56,7 @@ def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dic
         calls["overlay_calls"].append((text, ms, kwargs))
 
     native = SimpleNamespace(
-        capture_frame=lambda: SimpleNamespace(jpeg=jpeg),
+        capture_frame=lambda: fake_frame(jpeg),
         cancel_decision=lambda: calls.__setitem__("cancel", calls["cancel"] + 1),
         overlay_clear=lambda: calls.__setitem__("clear", calls["clear"] + 1),
         overlay_text=overlay_text,
@@ -419,8 +411,7 @@ def test_ear_resample_and_session_config() -> None:
 
 def test_agent_keeps_status_off_click_target(monkeypatch: pytest.MonkeyPatch) -> None:
     native_calls = _fake_native(monkeypatch)
-    frame = SimpleNamespace(jpeg=b"before", width=1280, height=720, screen_left=0, screen_top=0, screen_width=2560, screen_height=1440)
-    ctx = ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike, frame), [])
+    ctx = ToolContext(cast(ModuleType, SimpleNamespace()), fake_frame(b"before", screen=(2560, 1440)), [])
 
     async def fake_dispatch(name: str, args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:
         return {"ok": True}

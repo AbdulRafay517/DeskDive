@@ -6,6 +6,7 @@ import pytest
 from desksurf import control, session
 from desksurf.settings import Settings
 from desksurf.tools import ToolContext, dispatch
+from fakes import fake_frame
 
 
 class Blocked(RuntimeError):
@@ -107,7 +108,7 @@ def test_revocation_rejects_named_click_after_accessibility_lookup(monkeypatch: 
 
         native.find_elements = find_elements
         native.click = lambda *args: calls.append(args)
-        frame = SimpleNamespace(screen_left=0, screen_top=0, screen_width=10, screen_height=10)
+        frame = fake_frame(screen=(10, 10))
         ownership = control.SessionControl(lambda activity: None)
         ctx = ToolContext(native, frame, [], control=ownership)
         task = asyncio.create_task(dispatch("click_named", {"name": "Open"}, ctx))

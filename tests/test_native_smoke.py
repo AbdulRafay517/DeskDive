@@ -53,6 +53,16 @@ def test_capture_frame_jpeg_bounds() -> None:
     assert f.screen_width >= f.width
 
 
+def test_frames_are_timestamped_and_comparable() -> None:
+    _native.start()
+    time.sleep(0.3)
+    a = _native.capture_frame()
+    assert 0 < a.composed_ms <= _native.now_ms()
+    assert a.changed_cells(a) == 0 and a.seq >= 1
+    b = _native.capture_frame()
+    assert b.seq != a.seq or b.jpeg == a.jpeg  # same frame: same cached bytes
+
+
 def test_capture_frame_fast() -> None:
     _native.capture_frame()
     t = time.perf_counter()

@@ -72,14 +72,7 @@ class ToolContext:
         """Replace the latest frame and invalidate stale baselines if capture geometry changed."""
         prev = self.frame
         self.frame = frame
-        if prev is None:
-            return False
-        changed = (
-            getattr(prev, "screen_left", None) != getattr(frame, "screen_left", None)
-            or getattr(prev, "screen_top", None) != getattr(frame, "screen_top", None)
-            or getattr(prev, "screen_width", None) != getattr(frame, "screen_width", None)
-            or getattr(prev, "screen_height", None) != getattr(frame, "screen_height", None)
-        )
+        changed = prev is not None and prev.geometry != frame.geometry
         if changed:
             self.wait_baseline = None
             self.geometry_revision += 1

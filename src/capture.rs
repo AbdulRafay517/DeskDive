@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -20,11 +20,45 @@ use windows_capture::settings::{
 // Frames are pre-scaled to this long edge in the capture callback; larger max_edge values are capped.
 const STORED_EDGE: u32 = 1280;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+// Two frames are compared cell by cell on this grid: 20x20 px cells on a 1280x720 frame.
+const GRID: (u32, u32) = (64, 36);
+const CELL_DELTA: u8 = 24;
+
+// Never reset, so frames from before and after a capture restart still compare as different.
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY: AtomicU64 = AtomicU64::new(0);
+
+fn next(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+// Milliseconds on the performance counter, the clock Windows stamps captured frames with.
+fn qpc_ms() -> f64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut ticks, mut per_second) = (0i64, 0i64);
+    // SAFETY: both calls only write the i64 they are given, and cannot fail on Windows XP or later.
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut ticks);
+        let _ = QueryPerformanceFrequency(&mut per_second);
+    }
+    ticks as f64 * 1000.0 / per_second.max(1) as f64
+}
+
+#[pyfunction]
+pub fn now_ms() -> f64 {
+    qpc_ms()
+}
 
 #[pyclass(frozen)]
 pub struct Frame {
+    encoded: Arc<Encoded>,
+    grid: Vec<u8>,
     #[pyo3(get)]
-    jpeg: Vec<u8>,
+    seq: u64,
+    #[pyo3(get)]
+    composed_ms: f64,
+    #[pyo3(get)]
+    geometry: u64,
     #[pyo3(get)]
     width: u32,
     #[pyo3(get)]
@@ -39,17 +73,92 @@ pub struct Frame {
     screen_height: u32,
 }
 
+#[pymethods]
+impl Frame {
+    #[getter]
+    fn jpeg(&self) -> &[u8] {
+        &self.encoded.jpeg
+    }
+
+    fn changed_cells(&self, other: &Frame) -> usize {
+        count_changed(&self.grid, &other.grid)
+    }
+}
+
+struct Encoded {
+    max_edge: u32,
+    quality: u8,
+    jpeg: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stamp {
+    seq: u64,
+    composed_ms: f64,
+    geometry: u64,
+}
+
 struct Shot {
     rgb: Vec<u8>,
     width: u32,
     height: u32,
     screen_width: u32,
     screen_height: u32,
+    stamp: Stamp,
+    grid: Vec<u8>,
+    encoded: Mutex<Option<Arc<Encoded>>>,
+}
+
+impl Shot {
+    fn new(rgb: Vec<u8>, (width, height): (u32, u32), screen: (u32, u32), stamp: Stamp) -> Self {
+        let grid = grid_luma(&rgb, width, height, GRID.0, GRID.1);
+        Self {
+            rgb,
+            width,
+            height,
+            screen_width: screen.0,
+            screen_height: screen.1,
+            stamp,
+            grid,
+            encoded: Mutex::new(None),
+        }
+    }
+
+    // The JPEG of this shot, encoded on first use and kept for the next caller that wants the same one.
+    fn encoded(&self, max_edge: u32, quality: u8) -> Result<Arc<Encoded>, String> {
+        let mut cached = lock(&self.encoded);
+        if let Some(hit) = cached.as_ref().filter(|e| (e.max_edge, e.quality) == (max_edge, quality)) {
+            return Ok(hit.clone());
+        }
+        let encoded = Arc::new(encode(self, max_edge, quality)?);
+        *cached = Some(encoded.clone());
+        Ok(encoded)
+    }
+
+    fn frame(&self, max_edge: u32, quality: u8) -> Result<Frame, String> {
+        let encoded = self.encoded(max_edge, quality)?;
+        Ok(Frame {
+            width: encoded.width,
+            height: encoded.height,
+            encoded,
+            grid: self.grid.clone(),
+            seq: self.stamp.seq,
+            composed_ms: self.stamp.composed_ms,
+            geometry: self.stamp.geometry,
+            // The primary monitor's origin is (0, 0) by definition of the Windows virtual desktop.
+            screen_left: 0,
+            screen_top: 0,
+            screen_width: self.screen_width,
+            screen_height: self.screen_height,
+        })
+    }
 }
 
 #[derive(Default)]
 struct Raw {
-    seq: u64,
+    stamp: Stamp,
     bgra: Vec<u8>,
     width: u32,
     height: u32,
@@ -100,6 +209,8 @@ fn resize_pixels(
 
 struct Grabber {
     slot: Arc<Slot>,
+    geometry: u64,
+    size: Option<(u32, u32)>,
 }
 
 impl GraphicsCaptureApiHandler for Grabber {
@@ -107,7 +218,7 @@ impl GraphicsCaptureApiHandler for Grabber {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { slot: ctx.flags })
+        Ok(Self { slot: ctx.flags, geometry: next(&GEOMETRY), size: None })
     }
 
     fn on_frame_arrived(
@@ -116,6 +227,10 @@ impl GraphicsCaptureApiHandler for Grabber {
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let (width, height) = (frame.width(), frame.height());
+        if self.size.replace((width, height)).is_some_and(|size| size != (width, height)) {
+            self.geometry = next(&GEOMETRY);
+        }
+        let composed_ms = frame.timestamp().map_or_else(|_| qpc_ms(), |t| t.Duration as f64 / 10_000.0);
         let mut buf = frame.buffer().map_err(|e| format!("frame buffer: {e}"))?;
         let mut owned = Vec::new();
         let src: &[u8] = if buf.has_padding() {
@@ -128,7 +243,7 @@ impl GraphicsCaptureApiHandler for Grabber {
         raw.bgra.extend_from_slice(src);
         raw.width = width;
         raw.height = height;
-        raw.seq += 1;
+        raw.stamp = Stamp { seq: next(&FRAME_SEQ), composed_ms, geometry: self.geometry };
         drop(raw);
         self.slot.raw_arrived.notify_all();
         Ok(())
@@ -144,13 +259,7 @@ fn downscale(raw: &mut Raw) -> Result<Shot, String> {
         .chunks_exact(4)
         .flat_map(|p| [p[2], p[1], p[0]])
         .collect();
-    Ok(Shot {
-        rgb,
-        width: dw,
-        height: dh,
-        screen_width: sw,
-        screen_height: sh,
-    })
+    Ok(Shot::new(rgb, (dw, dh), (sw, sh), raw.stamp))
 }
 
 fn run_worker(slot: &Slot) {
@@ -159,15 +268,15 @@ fn run_worker(slot: &Slot) {
     loop {
         {
             let mut raw = lock(&slot.raw);
-            while raw.seq == done && !slot.stop.load(Ordering::Acquire) {
+            while raw.stamp.seq == done && !slot.stop.load(Ordering::Acquire) {
                 raw = slot.raw_arrived.wait(raw).unwrap_or_else(|p| p.into_inner());
             }
             if slot.stop.load(Ordering::Acquire) {
                 return;
             }
             std::mem::swap(&mut *raw, &mut local);
-            raw.seq = local.seq;
-            done = local.seq;
+            raw.stamp = local.stamp;
+            done = local.stamp.seq;
         }
         *lock(&slot.shot) = Some(downscale(&mut local).map(Arc::new));
         slot.shot_ready.notify_all();
@@ -273,9 +382,13 @@ pub(crate) fn region_luma(left: i32, top: i32, right: i32, bottom: i32) -> Optio
     (n > 0).then(|| sum / n as f32 / 255.0)
 }
 
+fn count_changed(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > CELL_DELTA).count()
+}
+
 pub(crate) fn grid_luma(rgb: &[u8], width: u32, height: u32, cols: u32, rows: u32) -> Vec<u8> {
-    let cols = cols.clamp(1, 32);
-    let rows = rows.clamp(1, 32);
+    let cols = cols.clamp(1, 64);
+    let rows = rows.clamp(1, 64);
     let mut out = Vec::with_capacity((cols * rows) as usize);
     for r in 0..rows {
         let y0 = (r * height) / rows;
@@ -321,8 +434,7 @@ pub fn backdrop_luma(py: Python<'_>, cols: u32, rows: u32) -> Option<Vec<u8>> {
     })
 }
 
-fn grab(max_edge: u32, quality: u8) -> Result<Frame, String> {
-    let shot = latest_shot()?;
+fn encode(shot: &Shot, max_edge: u32, quality: u8) -> Result<Encoded, String> {
     let (sw, sh) = (shot.width, shot.height);
     let (w, h) = fit(sw, sh, max_edge);
     let mut jpeg = Vec::new();
@@ -341,22 +453,13 @@ fn grab(max_edge: u32, quality: u8) -> Result<Frame, String> {
         let small = resize_pixels(&mut Resizer::new(), &mut src, (sw, sh), (w, h), PixelType::U8x3)?;
         encode(small.buffer())?;
     }
-    Ok(Frame {
-        jpeg,
-        width: w,
-        height: h,
-        // The primary monitor's origin is (0, 0) by definition of the Windows virtual desktop.
-        screen_left: 0,
-        screen_top: 0,
-        screen_width: shot.screen_width,
-        screen_height: shot.screen_height,
-    })
+    Ok(Encoded { max_edge, quality, jpeg, width: w, height: h })
 }
 
 #[pyfunction]
 #[pyo3(signature = (max_edge = 1280, quality = 70))]
 pub fn capture_frame(py: Python<'_>, max_edge: u32, quality: u8) -> PyResult<Frame> {
-    py.detach(|| grab(max_edge.max(1), quality.clamp(1, 100)))
+    py.detach(|| latest_shot()?.frame(max_edge.max(1), quality.clamp(1, 100)))
         .map_err(PyRuntimeError::new_err)
 }
 
@@ -379,5 +482,29 @@ mod tests {
         }
         let grid = grid_luma(&rgb, w, h, 2, 2);
         assert_eq!(grid, vec![240, 20, 240, 20]);
+    }
+
+    #[test]
+    fn count_changed_ignores_small_differences() {
+        let a = vec![100u8; 64 * 36];
+        let mut b = a.clone();
+        b[0] = 124; // delta 24: not changed
+        b[1] = 125; // delta 25: changed
+        b[2] = 60; // delta 40: changed
+        assert_eq!(count_changed(&a, &b), 2);
+    }
+
+    #[test]
+    fn grid_luma_supports_the_64x36_grid() {
+        let rgb = vec![200u8; 128 * 72 * 3];
+        assert_eq!(grid_luma(&rgb, 128, 72, 64, 36).len(), 64 * 36);
+    }
+
+    #[test]
+    fn an_unchanged_shot_is_encoded_once_per_size_and_quality() {
+        let shot = Shot::new(vec![120u8; 64 * 36 * 3], (64, 36), (64, 36), Stamp::default());
+        let first = shot.encoded(1280, 70).unwrap();
+        assert!(Arc::ptr_eq(&first, &shot.encoded(1280, 70).unwrap()));
+        assert_eq!(shot.encoded(32, 70).unwrap().width, 32);
     }
 }

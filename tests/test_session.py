@@ -8,9 +8,9 @@ import mcp
 import pytest
 from desksurf import session as sess
 from desksurf.browser import Browser
-from desksurf.coords import FrameLike
 from desksurf.settings import Settings
 from desksurf.tools import ToolContext
+from fakes import fake_frame
 from google.genai import types
 from google.genai.live import AsyncSession
 
@@ -30,8 +30,8 @@ class FakeSession:
 
 
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
-    frame = None if jpeg is None else SimpleNamespace(jpeg=jpeg)
-    return ToolContext(cast(ModuleType, SimpleNamespace()), cast(FrameLike | None, frame), [])
+    frame = None if jpeg is None else fake_frame(jpeg)
+    return ToolContext(cast(ModuleType, SimpleNamespace()), frame, [])
 
 
 @pytest.mark.parametrize(("model", "backend", "expected"), [
@@ -80,7 +80,7 @@ def test_cancellation_aborts_running_decision(monkeypatch: pytest.MonkeyPatch) -
 
 def _fake_capture(monkeypatch: pytest.MonkeyPatch, jpeg: bytes) -> None:
     monkeypatch.setattr(sess, "_SETTLE_S", 0)
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(capture_frame=lambda: SimpleNamespace(jpeg=jpeg)))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(capture_frame=lambda: fake_frame(jpeg)))
 
 
 def test_worker_skips_cancelled_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,7 +279,7 @@ def _waiting_worker(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeSession, ToolC
     _fake_capture(monkeypatch, b"after")
     monkeypatch.setattr(sess._native, "overlay_text", lambda t, ms, **kw: None, raising=False)
     monkeypatch.setattr(sess._native, "cancel_decision", lambda: None, raising=False)
-    ctx = ToolContext(cast(ModuleType, SimpleNamespace(Blocked=RuntimeError)), cast(FrameLike, SimpleNamespace(jpeg=b"before")), [])
+    ctx = ToolContext(cast(ModuleType, SimpleNamespace(Blocked=RuntimeError)), fake_frame(b"before"), [])
     return FakeSession(), ctx, sess._Tools(), sess._Turn()
 
 
@@ -357,8 +357,7 @@ def test_cancelling_a_pending_wait_ends_it_unanswered(monkeypatch: pytest.Monkey
 
 def test_cancelling_a_named_click_during_lookup_prevents_input(monkeypatch: pytest.MonkeyPatch) -> None:
     fake, ctx, tools, turn = _waiting_worker(monkeypatch)
-    frame = SimpleNamespace(jpeg=b"before", screen_left=0, screen_top=0, screen_width=1280, screen_height=800)
-    ctx.frame = cast(FrameLike, frame)
+    ctx.frame = fake_frame(b"before", screen=(1280, 800))
     native = cast(SimpleNamespace, ctx.native)
     clicks: list[tuple] = []
     native.click = lambda *args: clicks.append(args)
@@ -436,7 +435,7 @@ def test_watch_is_disarmed_when_capture_geometry_changes(monkeypatch: pytest.Mon
     turn = sess._Turn(used_tools=True)
     sess._handle_content(_done(), turn, sess._Tools(), ctx)
     ctx.geometry_revision += 1
-    ctx.frame = SimpleNamespace(jpeg=b"after")
+    ctx.frame = fake_frame(b"after")
 
     async def scenario() -> None:
         watcher = asyncio.create_task(sess._watch_loop(cast(AsyncSession, fake), sess._Tools(), ctx, turn))
