@@ -23,6 +23,7 @@ from desksurf.apps import StartApp
 from desksurf.brains import Brain, Call, Heard, Outcome
 from desksurf.coords import FrameLike
 from desksurf.tools import (
+    CHANGED_CELLS,
     ToolContext,
     dispatch,
     only_observes,
@@ -37,6 +38,8 @@ _STILL_MS = 200  # the screen must hold still this long after it reacts: a dialo
 _FAST_SETTLE_S = 0.12  # a shell command answers with its output, not on screen
 _BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> type -> enter)
 _FAST_TOOLS = frozenset({"run_powershell"})
+_STALE_RECHECKS = 1  # in a row; after that the agent acts anyway, or a playing video would keep it from ever acting
+_STALE_REASON = "screen changed since you looked"
 _NOTICE_MS = 4000
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
@@ -110,6 +113,7 @@ class Agent:
         self._working = False  # a task is under way: the last reply called a tool
         self._halt = False
         self._seen: FrameLike | None = None  # the frame the model last saw; coordinates refer to it
+        self._stale_left = _STALE_RECHECKS
         self._hearing = ""  # the words so far of what the user is saying now
         self._speech = asyncio.Event()  # more words, or the finished request
         self._early: str | None = None  # the words being acted on before the user has finished
@@ -339,9 +343,17 @@ class Agent:
                     current = await self._capture()
                 # Checked last: nothing below waits before the action starts, so a "stop" cannot slip in between.
                 stop_reason = self._interrupted_batch()
+                if stop_reason is None and i == 0 and current is not None and self._is_stale(current):
+                    stop_reason = _STALE_REASON
+                    self._stale_left -= 1
+                    self._seen = current
+                    outcomes.append(Outcome(call, {"error": "skipped", "reason": stop_reason}, current.jpeg))
+                    continue
             if stop_reason is not None:
                 outcomes.append(Outcome(call, {"error": "skipped", "reason": stop_reason}))
                 continue
+            if not only_observes(call.name):
+                self._stale_left = _STALE_RECHECKS
             if call.name != "wait" and self._seen is not None:
                 if self.ctx.frame is not None and self.ctx.frame.geometry != self._seen.geometry:
                     self._seen = None
@@ -389,6 +401,15 @@ class Agent:
                         outcomes[idx] = Outcome(last_ran, result, frame.jpeg)
                         break
         return outcomes
+
+    def _is_stale(self, current: FrameLike) -> bool:
+        """Whether the screen has changed since the model decided what to do on it."""
+        if self._seen is None or self._stale_left <= 0 or current.seq == self._seen.seq:
+            return False
+        cells = current.changed_cells(self._seen)
+        if cells > CHANGED_CELLS:
+            logger.info("stale screen", extra={"cells": cells})
+        return cells > CHANGED_CELLS
 
     async def _look_again(self) -> bytes | None:
         """The screen as it is now, for the model to see: coordinates in its reply refer to this frame."""

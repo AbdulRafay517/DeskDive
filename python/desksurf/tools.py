@@ -30,7 +30,7 @@ _WAIT_POLL_S = 0.25
 _CLICK_GAP_S = 0.08  # between the clicks of click_all, so that the app takes each one in
 _THUMB = (64, 36)  # 20x20 px cells on a 1280x720 frame
 _CELL_DELTA = 24
-_CHANGED_CELLS = 6  # a spinner, caret or the cursor stays at or below this; a new button or dialog does not
+CHANGED_CELLS = 6  # a spinner, caret or the cursor stays at or below this; a new button or dialog does not
 
 
 @dataclass
@@ -494,7 +494,7 @@ def changed_cells(before: Image.Image, after: Image.Image) -> int:
 
 
 def is_change(cells: int) -> bool:
-    return cells > _CHANGED_CELLS
+    return cells > CHANGED_CELLS
 
 
 def screen_changed(before: bytes, after: bytes) -> bool:

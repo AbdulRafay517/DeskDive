@@ -607,6 +607,17 @@ def _results(brain: FakeBrain) -> list[list[tuple[str, dict[str, Any], bytes | N
 
 
 CLICK = Call("c1", "click", {"x": 1, "y": 1})
+ENTER = Call("c2", "press_keys", {"combo": "enter"})
+
+
+def _act(agent: Agent, *calls: Call) -> list[Outcome]:
+    async def scenario() -> list[Outcome]:
+        queue: asyncio.Queue[Call | None] = asyncio.Queue()
+        for call in (*calls, None):
+            queue.put_nowait(call)
+        return await agent._act(queue)
+
+    return asyncio.run(scenario())
 
 
 def test_unchanged_screen_is_reported_to_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -642,45 +653,29 @@ def test_shell_result_does_not_wait_for_the_screen(monkeypatch: pytest.MonkeyPat
 def test_a_failed_action_is_not_labelled_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_native(monkeypatch)["changed"] = False
 
-    async def handle(events, on_text) -> Reply:
-        return Reply("", [])
+    async def dispatch(*_: Any) -> dict[str, Any]:
+        return {"error": "blocked"}
 
-    async def scenario() -> list[Outcome]:
-        async def dispatch(*_: Any) -> dict[str, Any]:
-            return {"error": "blocked"}
-
-        monkeypatch.setattr(agent_mod, "dispatch", dispatch)
-        calls: asyncio.Queue[Call | None] = asyncio.Queue()
-        calls.put_nowait(CLICK)
-        calls.put_nowait(None)
-        return await Agent(FakeBrain(handle), _ctx())._act(calls)
-
-    assert asyncio.run(scenario())[0].result == {"error": "blocked"}
+    monkeypatch.setattr(agent_mod, "dispatch", dispatch)
+    assert _act(Agent(FakeBrain(None), _ctx()), CLICK)[0].result == {"error": "blocked"}
 
 
 def test_a_skipped_call_does_not_move_the_baseline_of_the_action_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
     native = _fake_native(monkeypatch)
-    agents: list[Agent] = []
+    agent = Agent(FakeBrain(None), _ctx())
     capture = agent_mod._native.capture_frame
 
     def correct_before_the_second_action() -> FrameLike:
         frame = capture()
         if frame.seq == 2:
-            agents[0].heard(Heard(text="no, the other one"))
+            agent.heard(Heard(text="no, the other one"))
         return frame
 
     monkeypatch.setattr(agent_mod._native, "capture_frame", correct_before_the_second_action)
     monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.7)
     dispatched = _fake_dispatch(monkeypatch)
 
-    async def scenario() -> None:
-        agents.append(Agent(FakeBrain(None), _ctx()))
-        calls: asyncio.Queue[Call | None] = asyncio.Queue()
-        for call in (CLICK, Call("c2", "press_keys", {"combo": "enter"}), None):
-            calls.put_nowait(call)
-        await agents[0]._act(calls)
-
-    asyncio.run(scenario())
+    _act(agent, CLICK, ENTER)
     assert dispatched == ["click"]
     assert [baseline for _, baseline, _, _ in native["awaited"]] == [1]
 
@@ -702,6 +697,67 @@ def test_a_request_falls_back_to_the_last_frame_when_capture_fails(monkeypatch: 
     monkeypatch.setattr(agent_mod._native, "capture_frame", fail)
     brain, _ = _run_steps(monkeypatch, [], _ctx(b"last"))
     assert brain.events[0] == ("hear", (["go"], [], b"last"))
+
+
+SKIPPED_AS_STALE = {"error": "skipped", "reason": "screen changed since you looked"}
+RAN = {"ok": True}
+
+
+def test_action_is_skipped_when_the_screen_changed_since_the_model_looked(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch, b"fresh")["cells"] = 40
+    ctx = _ctx()
+    dispatched = _fake_dispatch(monkeypatch)
+    agent = Agent(FakeBrain(None), ctx)
+    agent._seen = fake_frame(b"old", seq=0)
+
+    first, second = _act(agent, CLICK, ENTER)
+    assert dispatched == []
+    assert (first.result, first.jpeg) == (SKIPPED_AS_STALE, b"fresh")
+    assert (second.result, second.jpeg) == (SKIPPED_AS_STALE, None)
+    assert agent._seen is ctx.frame and agent._seen.jpeg == b"fresh"
+
+
+def test_second_stale_step_in_a_row_acts_anyway(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A playing video never holds still, and must not keep the agent from acting.
+    _fake_native(monkeypatch)["cells"] = 40
+    brain, dispatched = _run_steps(monkeypatch, [[CLICK], [CLICK], [CLICK]], _ctx())
+    assert dispatched == ["click"]
+    assert [step[0][1] for step in _results(brain)] == [SKIPPED_AS_STALE, RAN, SKIPPED_AS_STALE]
+
+
+def test_small_change_does_not_count_as_stale(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)["cells"] = 6
+    _, dispatched = _run_steps(monkeypatch, [[CLICK]], _ctx())
+    assert dispatched == ["click"]
+
+
+def test_observing_and_shell_calls_skip_the_stale_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)["cells"] = 40
+    _, dispatched = _run_steps(monkeypatch, [[Call("c1", "look", {})], [Call("c2", "run_powershell", {"command": "x"})]], _ctx())
+    assert dispatched == ["look", "run_powershell"]
+
+
+def test_only_the_first_call_of_a_step_is_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The first action is meant to change the screen; the rest of the batch was planned with that in mind.
+    native = _fake_native(monkeypatch)
+    monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.7)
+    dispatched = _fake_dispatch(monkeypatch, lambda name: native.__setitem__("cells", 40))
+    agent = Agent(FakeBrain(None), _ctx())
+    agent._seen = fake_frame(b"old", seq=0)
+
+    _act(agent, CLICK, ENTER)
+    assert dispatched == ["click", "press_keys"]
+
+
+def test_stop_wins_over_a_stale_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_native(monkeypatch)["cells"] = 40
+    dispatched = _fake_dispatch(monkeypatch)
+    agent = Agent(FakeBrain(None), _ctx())
+    agent._seen = fake_frame(b"old", seq=0)
+    agent._halt = True
+
+    assert _act(agent, CLICK)[0].result["reason"] == "stopped by user"
+    assert dispatched == []
 
 
 class _Item(SimpleNamespace):

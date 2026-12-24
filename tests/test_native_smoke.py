@@ -5,6 +5,7 @@ import statistics
 import subprocess
 import time
 import tkinter as tk
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -12,6 +13,27 @@ import pytest
 from desksurf import _native
 from desksurf.coords import frame_to_screen
 from PIL import Image
+
+
+@pytest.fixture(scope="module")
+def tk_app() -> Iterator[tk.Tk]:
+    # One interpreter for every test: starting a second one in the same process fails now and then.
+    app = tk.Tk()
+    app.withdraw()
+    yield app
+    app.destroy()
+
+
+@pytest.fixture
+def window(tk_app: tk.Tk) -> Iterator[tk.Toplevel]:
+    """A borderless window above all others, hidden until the test shows it."""
+    top = tk.Toplevel(tk_app)
+    top.withdraw()
+    top.overrideredirect(True)
+    top.attributes("-topmost", True)
+    yield top
+    top.destroy()
+    tk_app.update()
 
 
 def test_start_stop_idempotent() -> None:
@@ -144,9 +166,12 @@ def test_await_screen_is_bounded_when_capture_has_to_restart() -> None:
     base = _native.capture_frame()
     _native.stop()
     started = time.perf_counter()
-    frame, _ = _native.await_screen(_native.now_ms(), base, 200, 300)
+    try:
+        frame, _ = _native.await_screen(_native.now_ms(), base, 200, 300)
+        assert frame.seq > base.seq and frame.geometry != base.geometry
+    except RuntimeError as error:  # a slow restart may not have a frame yet, and must say so in time
+        assert "no frame received" in str(error)
     assert time.perf_counter() - started < 0.3 + 0.5 + 1.0  # up to a second to start the capture itself
-    assert frame.seq > base.seq and frame.geometry != base.geometry
 
 
 def _shade_at(frame: _native.Frame, x: int, y: int) -> int:
@@ -156,32 +181,25 @@ def _shade_at(frame: _native.Frame, x: int, y: int) -> int:
     return shade
 
 
-def test_await_screen_returns_the_screen_after_a_change() -> None:
+def test_await_screen_returns_the_screen_after_a_change(window: tk.Toplevel) -> None:
     _native.start()
     time.sleep(0.3)
     left, top, size = 200, 200, 600
     centre = (left + size // 2, top + size // 2)
     # Changes are measured in brightness, so the window must contrast with whatever the desktop shows there.
     is_dark = _shade_at(_native.capture_frame(), *centre) < 128
-    root = tk.Tk()
-    try:
-        root.withdraw()
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.geometry(f"{size}x{size}+{left}+{top}")
-        root.configure(bg="#ffffff" if is_dark else "#000000")
-        root.update()
-        before = _native.capture_frame()
-        sent = _native.now_ms()
-        with ThreadPoolExecutor(1) as pool:
-            waiting = pool.submit(_native.await_screen, sent, before, 200, 3000)
-            root.deiconify()
-            while not waiting.done():
-                root.update()
-                time.sleep(0.005)
-        after, changed = waiting.result()
-    finally:
-        root.destroy()
+    window.geometry(f"{size}x{size}+{left}+{top}")
+    window.configure(bg="#ffffff" if is_dark else "#000000")
+    window.update()
+    before = _native.capture_frame()
+    sent = _native.now_ms()
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(_native.await_screen, sent, before, 200, 3000)
+        window.deiconify()
+        while not waiting.done():
+            window.update()
+            time.sleep(0.005)
+    after, changed = waiting.result()
     assert changed is True
     assert after.composed_ms > sent
     assert after.screen_width == before.screen_width
@@ -190,61 +208,51 @@ def test_await_screen_returns_the_screen_after_a_change() -> None:
 
 
 @pytest.mark.manual
-def test_capture_lag_is_under_150_ms() -> None:
+def test_capture_lag_is_under_150_ms(window: tk.Toplevel) -> None:
     # From a window changing colour to await_screen handing over a frame that shows it.
     # Measured 2026-12-24 at 3840x2400, before frames were shrunk on the GPU: about 300 ms.
     # Needs an idle GPU: one that another app keeps busy delays both the compositor and the readback.
     _native.start()
-    root = tk.Tk()
+    window.geometry("600x600+200+200")
+    window.deiconify()
     lags_ms: list[float] = []
-    try:
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.geometry("600x600+200+200")
-        with ThreadPoolExecutor(1) as pool:
-            for flip in range(11):
-                root.configure(bg="#ffffff" if flip % 2 else "#000000")
-                still = time.perf_counter() + 0.6
-                while time.perf_counter() < still:
-                    root.update()
-                    time.sleep(0.005)
-                before = _native.capture_frame()
-                sent, started = _native.now_ms(), time.perf_counter()
-                waiting = pool.submit(_native.await_screen, sent, before, 0, 2000)
-                root.configure(bg="#000000" if flip % 2 else "#ffffff")
-                while not waiting.done():
-                    root.update()
-                    time.sleep(0.001)
-                assert waiting.result()[1], "the change never showed"
-                lags_ms.append((time.perf_counter() - started) * 1000)
-    finally:
-        root.destroy()
+    with ThreadPoolExecutor(1) as pool:
+        for flip in range(11):
+            window.configure(bg="#ffffff" if flip % 2 else "#000000")
+            still = time.perf_counter() + 0.6
+            while time.perf_counter() < still:
+                window.update()
+                time.sleep(0.005)
+            before = _native.capture_frame()
+            sent, started = _native.now_ms(), time.perf_counter()
+            waiting = pool.submit(_native.await_screen, sent, before, 0, 2000)
+            window.configure(bg="#000000" if flip % 2 else "#ffffff")
+            while not waiting.done():
+                window.update()
+                time.sleep(0.001)
+            assert waiting.result()[1], "the change never showed"
+            lags_ms.append((time.perf_counter() - started) * 1000)
     print("capture lag ms:", sorted(round(lag) for lag in lags_ms))
     assert statistics.median(lags_ms) < 150
 
 
-def test_click_lands_where_the_model_points() -> None:
+def test_click_lands_where_the_model_points(window: tk.Toplevel) -> None:
     # Full path on the real display: a 0-1000 point -> screen pixels -> SendInput -> a window of our own.
     _native.start()
     _native.reset_gate()
     frame = _native.capture_frame()
     sx, sy = frame_to_screen(500, 500, frame)
-    root = tk.Tk()
-    root.overrideredirect(True)
-    root.attributes("-topmost", True)
-    root.geometry(f"400x300+{sx - 200}+{sy - 150}")
+    window.geometry(f"400x300+{sx - 200}+{sy - 150}")
     hits: list[tuple[int, int]] = []
-    root.bind("<Button-1>", lambda e: hits.append((e.x_root, e.y_root)))
-    try:
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            root.update()
-        _native.click(sx, sy)
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and not hits:
-            root.update()
-    finally:
-        root.destroy()
+    window.bind("<Button-1>", lambda e: hits.append((e.x_root, e.y_root)))
+    window.deiconify()
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        window.update()
+    _native.click(sx, sy)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not hits:
+        window.update()
     assert hits, f"click at {(sx, sy)} never reached the window"
     hx, hy = hits[0]
     assert abs(hx - sx) <= 2 and abs(hy - sy) <= 2, (hits[0], (sx, sy))
