@@ -59,7 +59,7 @@ DeskSurf lives in the notification area next to the clock. Its dot shows who has
 | Red | DeskSurf has control. It listens and can use the mouse and keyboard. |
 | Yellow | DeskSurf is starting or handing control back. |
 
-**Start a session.** Left-click the tray icon. The dot turns red and DeskSurf starts listening.
+**Start a session.** Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> from anywhere (configurable in Settings), or left-click the tray icon. The dot turns red and DeskSurf starts listening. The global shortcut only starts agent control; it never stops an active session.
 
 **Ask for something.** Speak naturally. DeskSurf answers by writing on the screen and points at what it is doing. You can interrupt it at any time.
 
@@ -83,6 +83,7 @@ Right-click the tray icon and choose **Settings**. Changes apply to the next ses
 | Reasoning | How long the model thinks before acting. Higher levels are slower and cost more. |
 | Speed | OpenAI only. Fast mode replies sooner and costs more per token. The default is standard. |
 | Transcription model | The OpenAI model that turns your speech into text. Leave it on Automatic. |
+| Start agent shortcut | Global shortcut to start agent control from anywhere. Defaults to `Ctrl+Alt+Space`. Can be recorded, typed, reset, or set to `none` to disable. Checks for conflicts with Windows, other apps, and the Raycast hotkey. |
 | Raycast hotkey | The shortcut DeskSurf presses to open Raycast. The default is `Win+Alt+Space`. |
 | Gemini API key, OpenAI API key | Saved encrypted for your Windows account. Use the **⋯** menu to remove a key or use an environment variable instead. |
 | Browser MCP URL | Optional. Connects DeskSurf to a browser automation bridge so it can drive web pages directly. |
@@ -102,6 +103,7 @@ Each setting can come from an environment variable instead. A value saved in Set
 | `DESKSURF_REASONING` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `DESKSURF_SPEED` | `standard` or `fast` (OpenAI Fast mode, billed at a higher price per token) |
 | `DESKSURF_TRANSCRIBE_MODEL` | Transcription model |
+| `DESKSURF_START_HOTKEY` | Global shortcut to start agent control, for example `Ctrl+Alt+Space`, or `none` to disable |
 | `DESKSURF_RAYCAST_HOTKEY` | Raycast hotkey, for example `win+alt+space` |
 | `DESKSURF_BROWSER_MCP_URL` | Browser MCP URL |
 

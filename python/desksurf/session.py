@@ -12,7 +12,7 @@ from google.genai import errors, types
 from google.genai.live import AsyncSession
 from websockets.exceptions import ConnectionClosed
 
-from desksurf import _native
+from desksurf import _native, overlay
 from desksurf import browser as browser_mod
 from desksurf.agent import Agent
 from desksurf.apps import (
@@ -126,7 +126,7 @@ class _Tools:
 
 def _abort_pending() -> None:
     _native.cancel_decision()
-    _native.overlay_clear()
+    overlay.clear(_native)
 
 
 def _declaration(decl: dict, ctx: ToolContext | None) -> types.FunctionDeclaration:
@@ -204,7 +204,7 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         turn.caption += chunk
         logger.info("model", extra={"text": chunk})
         if not confirming:  # the confirmation prompt owns the caption until the user decides
-            _native.overlay_text(turn.caption.strip(), _caption_ms(turn.caption), kind="reply")
+            overlay.text(_native, turn.caption.strip(), _caption_ms(turn.caption), kind="reply")
     if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
         turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
         turn.watch_baseline = ctx.frame.jpeg

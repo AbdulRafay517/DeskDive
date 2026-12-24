@@ -12,6 +12,7 @@ from concurrent.futures import CancelledError
 from dataclasses import asdict
 from typing import BinaryIO
 
+from desksurf import overlay
 from desksurf.control import Controller, Status
 from desksurf.settings import Settings, SettingsError
 
@@ -24,6 +25,7 @@ _SETTINGS = frozenset({
     "DESKSURF_BACKEND",
     "DESKSURF_BROWSER_MCP_URL",
     "DESKSURF_RAYCAST_HOTKEY",
+    "DESKSURF_START_HOTKEY",
     "DESKSURF_TRANSCRIBE_MODEL",
     "DESKSURF_REASONING",
     "DESKSURF_SPEED",
@@ -87,7 +89,7 @@ class _Output:
     def __init__(self, pipe: BinaryIO) -> None:
         self._pipe = pipe
         self._loop = asyncio.get_running_loop()
-        self._frames: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+        self._frames: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
         self.failed = asyncio.Event()
         self._closed = asyncio.Event()
         threading.Thread(target=self._write, daemon=True, name="desktop-replies").start()
@@ -97,6 +99,19 @@ class _Output:
             {"version": _VERSION, "type": kind, "state": asdict(status), **fields},
             separators=(",", ":"),
         ).encode("utf-8") + b"\n"
+        try:
+            self._frames.put_nowait(frame)
+        except queue.Full:
+            self.failed.set()
+
+    def emit_overlay(self, payload: dict[str, object]) -> None:
+        frame = json.dumps(
+            {"version": _VERSION, "type": "overlay", "overlay": payload},
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        if len(frame) > _MAX_FRAME:
+            logger.warning("dropped oversized overlay frame", extra={"bytes": len(frame)})
+            return
         try:
             self._frames.put_nowait(frame)
         except queue.Full:
@@ -178,6 +193,8 @@ async def _handle(request: dict, controller: Controller) -> dict:
 async def serve(input_pipe: BinaryIO, output_pipe: BinaryIO) -> int:
     requests: asyncio.Queue = asyncio.Queue(maxsize=1)
     output = _Output(output_pipe)
+    if overlay.host_overlay_enabled():
+        overlay.set_sink(output.emit_overlay)
     controller = Controller(lambda status: output.emit("state", status))
     output.emit("hello", controller.status)
     _start_reader(input_pipe, requests)
@@ -204,7 +221,10 @@ async def serve(input_pipe: BinaryIO, output_pipe: BinaryIO) -> int:
     finally:
         failed.cancel()
         next_request.cancel()
-        await controller.shutdown()
+        try:
+            await controller.shutdown()
+        finally:
+            overlay.set_sink(None)
         await output.finish()
     if result:
         logger.warning("desktop control channel closed unexpectedly")

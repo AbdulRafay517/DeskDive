@@ -248,8 +248,8 @@ public sealed class SetupWindow : Window
         page.Children.Add(Row(Dot(TrayIcon.Color(switching)), "Yellow: switching", "DeskSurf is starting up or handing control back."));
 
         page.Children.Add(Heading("Everyday use"));
-        page.Children.Add(Row(Glyph("\uE8B0"), "Click the icon to start",
-            "Left-click the tray icon to hand control to DeskSurf. Click it again to take control back."));
+        page.Children.Add(Row(Glyph("\uE8B0"), "Start agent control",
+            $"Press {GlobalHotkey.DefaultShortcut} from anywhere (configurable in Settings), or left-click the tray icon."));
         page.Children.Add(Row(Glyph("\uE720"), "Say what you want", "Speak naturally. You can interrupt or change your mind at any time."));
         page.Children.Add(Row(Glyph("\uE7C9"), "Take over at any time",
             "Use your mouse or keyboard and DeskSurf pauses. When you stop, it carries on."));

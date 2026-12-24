@@ -20,10 +20,10 @@ import time
 
 from PIL.Image import Image
 
-from desksurf import _native
+from desksurf import _native, overlay
 from desksurf.apps import StartApp
 from desksurf.brains import Brain, Call, Heard, Outcome
-from desksurf.coords import FrameLike, frame_to_screen
+from desksurf.coords import FrameLike
 from desksurf.tools import (
     ToolContext,
     changed_cells,
@@ -43,7 +43,6 @@ _FAST_SETTLE_S = 0.12  # a shell command answers with its output, not on screen
 _BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> type -> enter)
 _FAST_TOOLS = frozenset({"run_powershell"})
 _NOTICE_MS = 4000
-_STATUS_MS = 15000  # long enough to stay visible during slow commands or waits; replaced on the next step
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
@@ -63,63 +62,6 @@ _CORRECTION = re.compile(r"^\W*(no|nope|stop|wait|cancel|hold on|actually|not th
 
 def caption_ms(text: str) -> int:
     return min(_CAPTION_BASE_MS + _CAPTION_MS_PER_CHAR * len(text), _CAPTION_MAX_MS)
-
-
-def _trim(value: object, limit: int = 32) -> str:
-    text = str(value or "").strip()
-    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
-
-
-def tool_status(call: Call) -> str:
-    """Short human-readable caption while a tool is running; empty for tools that own the overlay."""
-    name = call.name
-    if name in {"show_text", "request_confirmation"}:
-        return ""
-    if name == "launch_app":
-        return f"Opening {_trim(call.args.get('name') or 'app')}..."
-    if name == "run_powershell":
-        return "Running command..."
-    if name == "wait":
-        return "Waiting for screen..."
-    if name == "look":
-        return "Checking screen..."
-    if name == "raycast":
-        query = _trim(call.args.get("query"))
-        return f"Raycast: {query}..." if query else "Opening Raycast..."
-    if name == "click_named":
-        label = _trim(call.args.get("name"))
-        return f"Clicking {label}..." if label else "Clicking..."
-    if name in {"click", "click_all"}:
-        return "Clicking..."
-    if name == "type_text":
-        return "Typing..."
-    if name == "press_keys":
-        combo = _trim(call.args.get("combo"))
-        return f"Pressing {combo}..." if combo else "Pressing keys..."
-    if name == "scroll":
-        return "Scrolling..."
-    if name == "find_element":
-        label = _trim(call.args.get("name"))
-        return f"Looking for {label}..." if label else "Looking for control..."
-    if name in {"new_page", "navigate_page"}:
-        return "Opening page..."
-    if name == "read_page":
-        return "Reading page..."
-    if name in {"click_element", "fill_element"}:
-        return "Updating page..."
-    return f"Running {name.replace('_', ' ')}..."
-
-
-def _call_screen_point(call: Call, frame: FrameLike | None) -> tuple[int, int] | None:
-    if frame is None or call.name not in {"click", "scroll", "point_at"}:
-        return None
-    x, y = call.args.get("x"), call.args.get("y")
-    if x is None or y is None:
-        return None
-    try:
-        return frame_to_screen(float(str(x)), float(str(y)), frame)
-    except (TypeError, ValueError):
-        return None
 
 
 def _settle_s(name: str) -> float:
@@ -172,7 +114,6 @@ class Agent:
         self._acting: str | None = None
         self._working = False  # a task is under way: the last reply called a tool
         self._halt = False
-        self._narrated = False  # the current reply has put its own text on screen
         self._seen: FrameLike | None = None  # the frame the model last saw; coordinates refer to it
         self._hearing = ""  # the words so far of what the user is saying now
         self._speech = asyncio.Event()  # more words, or the finished request
@@ -212,7 +153,7 @@ class Agent:
             logger.info("stopped by the user")
             self._interrupt()
             self._halt = True
-            _native.overlay_text("Stopped.", _NOTICE_MS, kind="notice")
+            overlay.text(_native, "Stopped.", _NOTICE_MS, kind="notice")
         elif self.busy and _CORRECTION.match(text):
             self._interrupt()
         elif self._acting == "wait":
@@ -227,7 +168,7 @@ class Agent:
             self.ctx.named_click_cancelled.set()
             self.ctx.superseded.set()
             _native.cancel_decision()
-            _native.overlay_clear()
+            overlay.clear(_native)
 
     async def run(self) -> None:
         pending: list[Outcome] = []
@@ -266,7 +207,7 @@ class Agent:
                 continue
             if steps >= self.max_steps:
                 self._working = False
-                _native.overlay_text(f"Paused after {steps} steps. Speak to continue.", _NOTICE_MS, kind="notice")
+                overlay.text(_native, f"Paused after {steps} steps. Speak to continue.", _NOTICE_MS, kind="notice")
                 continue
             pending = await self._step()
             steps += bool(pending)
@@ -343,9 +284,7 @@ class Agent:
             handed_over = True
             calls.put_nowait(call)
 
-        self._narrated = False
         self.ctx.report("thinking")
-        _native.overlay_text("Working..." if self._working else "Thinking...", _STATUS_MS, kind="status")
         self._thinking = asyncio.create_task(self.brain.think(self._caption, on_call))
         try:
             await self._thinking
@@ -363,7 +302,7 @@ class Agent:
             notice = "Model quota exhausted. Check your plan's rate limits." if _is_rate_limit(error) else (
                 "Model request failed. Speak again to continue."
             )
-            _native.overlay_text(notice, _NOTICE_MS, kind="notice")
+            overlay.text(_native, notice, _NOTICE_MS, kind="notice")
             return True
         finally:
             self._thinking = None
@@ -372,8 +311,7 @@ class Agent:
     def _caption(self, text: str) -> None:
         text = text.strip()
         if text:
-            self._narrated = True
-            _native.overlay_text(text, caption_ms(text), kind="reply")
+            overlay.text(_native, text, caption_ms(text), kind="reply")
 
     def _interrupted_batch(self) -> str | None:
         if self._halt:
@@ -420,14 +358,6 @@ class Agent:
                     stop_reason = "screen_geometry_changed"
                     continue
                 self.ctx.frame = self._seen  # coordinate actions use the frame the model actually saw
-            status = tool_status(call)
-            if status and (not self._narrated or i > 0 or call.name == "wait"):
-                label = f"Step {i + 1}: {status}" if i > 0 else status
-                pt = _call_screen_point(call, self.ctx.frame)
-                if pt is not None:
-                    _native.overlay_text(label, _STATUS_MS, x=pt[0], y=pt[1], kind="status")
-                else:
-                    _native.overlay_text(label, _STATUS_MS, kind="status")
             self._acting = call.name
             started = time.monotonic()
             try:

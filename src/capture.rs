@@ -273,6 +273,54 @@ pub(crate) fn region_luma(left: i32, top: i32, right: i32, bottom: i32) -> Optio
     (n > 0).then(|| sum / n as f32 / 255.0)
 }
 
+pub(crate) fn grid_luma(rgb: &[u8], width: u32, height: u32, cols: u32, rows: u32) -> Vec<u8> {
+    let cols = cols.clamp(1, 32);
+    let rows = rows.clamp(1, 32);
+    let mut out = Vec::with_capacity((cols * rows) as usize);
+    for r in 0..rows {
+        let y0 = (r * height) / rows;
+        let y1 = (((r + 1) * height) / rows).max(y0 + 1).min(height);
+        for c in 0..cols {
+            let x0 = (c * width) / cols;
+            let x1 = (((c + 1) * width) / cols).max(x0 + 1).min(width);
+            let sy = ((y1 - y0) / 3).max(1);
+            let sx = ((x1 - x0) / 3).max(1);
+            let (mut sum, mut n) = (0.0f32, 0u32);
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let i = ((y * width + x) * 3) as usize;
+                    if i + 2 < rgb.len() {
+                        sum += 0.2126 * rgb[i] as f32
+                            + 0.7152 * rgb[i + 1] as f32
+                            + 0.0722 * rgb[i + 2] as f32;
+                        n += 1;
+                    }
+                    x += sx;
+                }
+                y += sy;
+            }
+            let mean = if n > 0 { (sum / n as f32).clamp(0.0, 255.0).round() as u8 } else { 0 };
+            out.push(mean);
+        }
+    }
+    out
+}
+
+#[pyfunction]
+#[pyo3(signature = (cols = 16, rows = 9))]
+pub fn backdrop_luma(py: Python<'_>, cols: u32, rows: u32) -> Option<Vec<u8>> {
+    py.detach(|| {
+        let slot = SESSION.try_lock().ok()?.as_ref()?.1.clone();
+        let shot = slot.shot.try_lock().ok()?.as_ref()?.as_ref().ok()?.clone();
+        if shot.width == 0 || shot.height == 0 {
+            return None;
+        }
+        Some(grid_luma(&shot.rgb, shot.width, shot.height, cols, rows))
+    })
+}
+
 fn grab(max_edge: u32, quality: u8) -> Result<Frame, String> {
     let shot = latest_shot()?;
     let (sw, sh) = (shot.width, shot.height);
@@ -310,4 +358,26 @@ fn grab(max_edge: u32, quality: u8) -> Result<Frame, String> {
 pub fn capture_frame(py: Python<'_>, max_edge: u32, quality: u8) -> PyResult<Frame> {
     py.detach(|| grab(max_edge.max(1), quality.clamp(1, 100)))
         .map_err(PyRuntimeError::new_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_luma_distinguishes_light_and_dark_regions() {
+        let (w, h) = (8u32, 4u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 4 { 240u8 } else { 20u8 };
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = v;
+                rgb[i + 1] = v;
+                rgb[i + 2] = v;
+            }
+        }
+        let grid = grid_luma(&rgb, w, h, 2, 2);
+        assert_eq!(grid, vec![240, 20, 240, 20]);
+    }
 }

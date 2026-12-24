@@ -140,3 +140,43 @@ sys.exit(desktop_worker.main())
     )
     messages = [json.loads(line) for line in proc.stdout.splitlines()]
     assert [message.get("id") for message in messages] == [None, 1, 2]
+
+
+def test_start_hotkey_setting_is_accepted(fake_controller):
+    output = io.BytesIO()
+    data = frame(1, "validate_settings", settings={"DESKSURF_START_HOTKEY": "Ctrl+Alt+Space"})
+    assert asyncio.run(worker.serve(io.BytesIO(data), output)) == 0
+    messages = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert messages[1]["type"] == "reply"
+    assert "issue" not in messages[1]
+
+
+def test_host_overlay_emits_overlay_frames_and_clears_sink_on_exit(fake_controller, monkeypatch):
+    from types import SimpleNamespace
+
+    from desksurf import overlay
+
+    monkeypatch.setenv("DESKSURF_HOST_OVERLAY", "1")
+
+    class OverlayController(FakeController):
+        async def enable(self, settings):
+            await super().enable(settings)
+            overlay.text(SimpleNamespace(), "Allow: send?  Enter = yes, Esc = no", 15000, kind="confirm")
+            overlay.mark(SimpleNamespace(), "circle", [(100, 100)], 2000)
+            overlay.clear(SimpleNamespace())
+
+    monkeypatch.setattr(worker, "Controller", OverlayController)
+    output = io.BytesIO()
+    data = frame(1, "set_mode", mode="agent", settings={"DESKSURF_MODEL": "gemini-4-live", "GEMINI_API_KEY": "private"})
+    assert asyncio.run(worker.serve(io.BytesIO(data), output)) == 0
+
+    messages = [json.loads(line) for line in output.getvalue().splitlines()]
+    overlay_events = [m["overlay"] for m in messages if m["type"] == "overlay"]
+    assert [e["action"] for e in overlay_events] == ["text", "mark", "clear"]
+    assert overlay_events[0]["kind"] == "confirm"
+    assert overlay_events[1]["shape"] == "circle"
+
+    # Sink is detached once serve() exits, restoring fallback.
+    fallback: list[str] = []
+    overlay.clear(SimpleNamespace(overlay_clear=lambda: fallback.append("native")))
+    assert fallback == ["native"]

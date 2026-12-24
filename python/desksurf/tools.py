@@ -7,18 +7,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
-from typing import TYPE_CHECKING
 
 from PIL import Image, ImageChops
 
 from desksurf import apps as apps_mod
-from desksurf import shell
+from desksurf import overlay, shell
 from desksurf.apps import StartApp, ToolUnavailable, match_app
 from desksurf.browser import Browser
+from desksurf.control import SessionControl
 from desksurf.coords import FrameLike, frame_to_screen, screen_to_frame
-
-if TYPE_CHECKING:
-    from desksurf.control import SessionControl
 
 logger = logging.getLogger(__name__)
 
@@ -52,18 +49,24 @@ class ToolContext:
     named_click_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     control: SessionControl | None = None
 
+    activity: SessionControl = field(init=False)
+
+    def __post_init__(self) -> None:
+        # CLI sessions share the worker's activity tracking without taking over its admission checks.
+        self.activity = self.control or SessionControl(self._show_activity)
+
     async def to_thread(self, fn, /, *args, **kwargs):
         if self.control is None:
             return await asyncio.to_thread(fn, *args, **kwargs)
         return await self.control.to_thread(fn, *args, **kwargs)
 
-    def report(self, activity: str) -> None:
-        if self.control is not None:
-            self.control.report(activity)
-            return
+    def _show_activity(self, activity: str) -> None:
         update = getattr(self.native, "overlay_status", None)
         if callable(update):
-            update(activity)
+            update(activity, self.activity.detail)
+
+    def report(self, activity: str) -> None:
+        self.activity.report(activity)
 
     def update_frame(self, frame: FrameLike) -> bool:
         """Replace the latest frame and invalidate stale baselines if capture geometry changed."""
@@ -103,7 +106,7 @@ TOOL_DECLARATIONS: list[dict] = [
     _decl(
         "launch_app",
         "Start an installed app by its Start menu name. For an app that is already running this can open another window of it; "
-        "to show a window that is already open, bring that window to the front instead. "
+        "to show a window that is already open, use list_windows and focus_window instead. "
         "Returns launched with the matched name and window_in_front, the title of the window Windows reports in front once "
         "the app has opened one: that shows the app is open and in front, with no further check. window_in_front is null "
         "when no new window came to the front in time. "
@@ -114,6 +117,25 @@ TOOL_DECLARATIONS: list[dict] = [
             "next_step": _NEXT_STEP,
         },
         ["name"],
+    ),
+    _decl(
+        "list_windows",
+        "List every open window, front to back, including minimized ones and several windows of one app. Returns each "
+        "window's id, app, title, minimized and in_front.",
+        {},
+        [],
+    ),
+    _decl(
+        "focus_window",
+        "Bring one open window to the front, restoring it if it is minimized. Returns ok when Windows reports it in front.",
+        {"id": {**_INT, "description": "The window's id from list_windows"}},
+        ["id"],
+    ),
+    _decl(
+        "hover",
+        "Move the mouse to a point and leave it there without clicking, to show a tooltip, preview or hover menu.",
+        {"x": _X, "y": _Y},
+        ["x", "y"],
     ),
     _decl(
         "click",
@@ -300,6 +322,32 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True, "launched": match.app.name, "window_in_front": window}
 
 
+async def _list_windows(args: Args, ctx: ToolContext) -> Result:
+    windows = await ctx.to_thread(apps_mod.list_windows)
+    return {
+        "ok": True,
+        "windows": [
+            {"id": w.handle, "app": w.app, "title": w.title, "minimized": w.minimized, "in_front": w.in_front} for w in windows
+        ],
+    }
+
+
+async def _focus_window(args: Args, ctx: ToolContext) -> Result:
+    handle = int(_num(args, "id"))
+    window = next((w for w in await ctx.to_thread(apps_mod.list_windows) if w.handle == handle), None)
+    if window is None:
+        return {"error": "window_not_found"}
+    if not await ctx.to_thread(ctx.native.focus_window, handle):
+        return {"error": "not_in_front", "title": window.title}
+    return {"ok": True, "window_in_front": window.title}
+
+
+async def _hover(args: Args, ctx: ToolContext) -> Result:
+    x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
+    await ctx.to_thread(ctx.native.hover, x, y)
+    return {"ok": True}
+
+
 async def _click(args: Args, ctx: ToolContext) -> Result:
     x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
     await ctx.to_thread(ctx.native.click, x, y, str(args.get("button", "left")), bool(args.get("double", False)))
@@ -393,13 +441,17 @@ async def _show_text(args: Args, ctx: ToolContext) -> Result:
     if args.get("x") is not None and args.get("y") is not None and ctx.frame is not None:
         points.append(frame_to_screen(_num(args, "x"), _num(args, "y"), ctx.frame))
     await ctx.to_thread(
-        ctx.native.overlay_mark,
+        overlay.mark,
+        ctx.native,
         "text",
         points,
         ms,
         color=_opt_str(args, "color"),
         label=str(args["text"]),
         anchor=_opt_str(args, "position"),
+        _pass_color=True,
+        _pass_label=True,
+        _pass_anchor=True,
     )
     return {"ok": True}
 
@@ -426,7 +478,17 @@ async def _annotate(args: Args, ctx: ToolContext) -> Result:
         return {"error": "unknown_shape", "shapes": sorted(_SHAPES)}
     points = [frame_to_screen(fx, fy, frame) for fx, fy in _frame_points(args)]
     ms = int(_num(args, "seconds", _MARK_S) * 1000)
-    await ctx.to_thread(ctx.native.overlay_mark, shape, points, ms, color=_opt_str(args, "color"), label=_opt_str(args, "label"))
+    await ctx.to_thread(
+        overlay.mark,
+        ctx.native,
+        shape,
+        points,
+        ms,
+        color=_opt_str(args, "color"),
+        label=_opt_str(args, "label"),
+        _pass_color=True,
+        _pass_label=True,
+    )
     return {"ok": True}
 
 
@@ -474,15 +536,15 @@ async def _look(args: Args, ctx: ToolContext) -> Result:
 
 async def _point_at(args: Args, ctx: ToolContext) -> Result:
     point = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await ctx.to_thread(ctx.native.overlay_mark, "circle", [point], _POINT_MS)
+    await ctx.to_thread(overlay.mark, ctx.native, "circle", [point], _POINT_MS)
     return {"ok": True}
 
 
 async def _request_confirmation(args: Args, ctx: ToolContext) -> Result:
     text = f"Allow: {args['action']}?  Enter = yes, Esc = no"
-    await ctx.to_thread(ctx.native.overlay_text, text, _CONFIRM_MS, kind="confirm")
+    await ctx.to_thread(overlay.text, ctx.native, text, _CONFIRM_MS, kind="confirm")
     approved = await ctx.to_thread(ctx.native.await_decision, _CONFIRM_MS)
-    await ctx.to_thread(ctx.native.overlay_clear)
+    await ctx.to_thread(overlay.clear, ctx.native)
     return {"approved": bool(approved)}
 
 
@@ -517,7 +579,7 @@ _BACKGROUND = frozenset({"wait", "run_powershell", "launch_app"})
 
 
 # Tools that read the desktop and change nothing, so they need no place in the order of actions.
-_OBSERVES = frozenset({"look", "find_element"})
+_OBSERVES = frozenset({"look", "find_element", "list_windows"})
 
 # Tools that draw on the overlay. Every other tool that is not an observation is an action, and an action wipes the
 # marks: they described the screen as it was before it.
@@ -561,6 +623,9 @@ async def _raycast(args: Args, ctx: ToolContext) -> Result:
 
 _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
+    "list_windows": _list_windows,
+    "focus_window": _focus_window,
+    "hover": _hover,
     "click": _click,
     "click_all": _click_all,
     "click_named": _click_named,
@@ -579,6 +644,56 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
 }
 
 
+def _trim(value: object, limit: int = 32) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+def tool_status(name: str, args: Args) -> str:
+    """Short human-readable caption while a tool is running; empty for tools that own the overlay."""
+    if name in {"show_text", "request_confirmation"}:
+        return ""
+    if name == "launch_app":
+        return f"Opening {_trim(args.get('name') or 'app')}"
+    if name == "run_powershell":
+        return "Running command"
+    if name == "wait":
+        return "Waiting for screen"
+    if name == "look":
+        return "Checking screen"
+    if name == "list_windows":
+        return "Checking windows"
+    if name == "focus_window":
+        return "Switching window"
+    if name == "hover":
+        return "Hovering"
+    if name == "raycast":
+        query = _trim(args.get("query"))
+        return f"Raycast: {query}" if query else "Opening Raycast"
+    if name == "click_named":
+        label = _trim(args.get("name"))
+        return f"Clicking {label}" if label else "Clicking"
+    if name in {"click", "click_all"}:
+        return "Clicking"
+    if name == "type_text":
+        return "Typing"
+    if name == "press_keys":
+        combo = _trim(args.get("combo"))
+        return f"Pressing {combo}" if combo else "Pressing keys"
+    if name == "scroll":
+        return "Scrolling"
+    if name == "find_element":
+        label = _trim(args.get("name"))
+        return f"Looking for {label}" if label else "Looking for control"
+    if name in {"new_page", "navigate_page"}:
+        return "Opening page"
+    if name == "read_page":
+        return "Reading page"
+    if name in {"click_element", "fill_element"}:
+        return "Updating page"
+    return f"Running {name.replace('_', ' ')}"
+
+
 async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
     if name != "wait":
         ctx.wait_baseline = None
@@ -588,19 +703,14 @@ async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
     if handler is None and not is_browser_tool:
         return {"error": "unknown_tool"}
     try:
-        operation = nullcontext()
         if ctx.control is not None:
             ctx.control.check()
-            if not only_observes(name):
-                activity = "confirmation" if name == "request_confirmation" else "acting"
-                operation = ctx.control.operation(
-                    activity, external=is_browser_tool or name in {"run_powershell", "launch_app"}
-                )
-        with operation:
+        activity = "confirmation" if name == "request_confirmation" else "acting"
+        with ctx.activity.operation(
+            activity, detail=tool_status(name, args), external=is_browser_tool or name in {"run_powershell", "launch_app"}
+        ):
             if not only_observes(name) and name not in _DRAWS and name != "wait":
-                clear_marks = getattr(ctx.native, "overlay_clear_marks", None)
-                if callable(clear_marks):
-                    clear_marks()
+                overlay.clear_marks(ctx.native)
             if handler is None and browser is not None:
                 return await browser.call(name, args)
             assert handler is not None

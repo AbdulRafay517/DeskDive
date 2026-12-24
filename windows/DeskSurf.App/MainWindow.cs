@@ -6,6 +6,8 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 
@@ -19,6 +21,7 @@ public sealed class MainWindow : Window
     private const string SpeedKey = "DESKSURF_SPEED";
     private const string TranscribeKey = "DESKSURF_TRANSCRIBE_MODEL";
     private const string HotkeyKey = "DESKSURF_RAYCAST_HOTKEY";
+    private const string StartHotkeyKey = GlobalHotkey.SettingKey;
     private const string OpenAiKey = "OPENAI_API_KEY";
     private const string GeminiKey = "GEMINI_API_KEY";
 
@@ -41,6 +44,9 @@ public sealed class MainWindow : Window
 
     private readonly SettingsStore _store;
     private readonly Func<IReadOnlyDictionary<string, string?>, Task<SettingsIssue?>>? _validate;
+    private readonly Func<string?, string?, string?>? _applyStartHotkey;
+    private readonly Action<bool>? _setHotkeyRecording;
+    private readonly Func<(string? ActiveDisplay, string? ConflictMessage)>? _getHotkeyStatus;
     private readonly Dictionary<string, SecretEditor> _secrets = [];
     private readonly Dictionary<string, Control> _fields = [];
     private readonly Dictionary<string, bool> _modelLive = [];
@@ -56,6 +62,10 @@ public sealed class MainWindow : Window
     private readonly ComboBox _speed = Choices(
         new("Automatic (standard)", ""), new("Standard", "standard"), new("Fast (higher price)", "fast"));
     private readonly ComboBox _transcribe = new() { IsEditable = true, Width = 280, PlaceholderText = "Automatic" };
+    private readonly TextBox _startHotkey = new() { Width = 172, PlaceholderText = $"Default ({GlobalHotkey.DefaultShortcut})" };
+    private readonly ToggleButton _recordStartHotkey = new() { Content = "Record", MinWidth = 72 };
+    private readonly Button _startHotkeyOptions = new() { Content = new FontIcon { Glyph = "\uE712", FontSize = 14 } };
+    private readonly TextBlock _startHotkeyHint = new();
     private readonly TextBox _hotkey = new() { Width = 280, PlaceholderText = "Default (Win+Alt+Space)" };
     private readonly TextBlock _modelStatus = new();
     private readonly TextBlock _providerHint = new();
@@ -78,10 +88,16 @@ public sealed class MainWindow : Window
         SettingsStore store,
         Func<IReadOnlyDictionary<string, string?>, Task<SettingsIssue?>>? validate = null,
         Action? runSetup = null,
-        Action? applyUpdate = null)
+        Action? applyUpdate = null,
+        Func<string?, string?, string?>? applyStartHotkey = null,
+        Action<bool>? setHotkeyRecording = null,
+        Func<(string? ActiveDisplay, string? ConflictMessage)>? getHotkeyStatus = null)
     {
         _store = store;
         _validate = validate;
+        _applyStartHotkey = applyStartHotkey;
+        _setHotkeyRecording = setHotkeyRecording;
+        _getHotkeyStatus = getHotkeyStatus;
         Title = "DeskSurf Settings";
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
@@ -133,6 +149,7 @@ public sealed class MainWindow : Window
 
         Section(form, "Voice and shortcuts");
         form.Children.Add(Card("\uE720", "Transcription model", Caption("Uses your OpenAI key. Leave on Automatic unless you need a specific model."), _transcribe));
+        form.Children.Add(BuildStartHotkeyCard());
         form.Children.Add(Card("\uE765", "Raycast hotkey", Caption("Shortcut DeskSurf presses to open Raycast."), _hotkey));
 
         Section(form, "Connections");
@@ -170,6 +187,7 @@ public sealed class MainWindow : Window
         _fields[ReasoningKey] = _reasoning;
         _fields[SpeedKey] = _speed;
         _fields[TranscribeKey] = _transcribe;
+        _fields[StartHotkeyKey] = _startHotkey;
         _fields[HotkeyKey] = _hotkey;
 
         _provider.SelectionChanged += (_, _) =>
@@ -181,6 +199,7 @@ public sealed class MainWindow : Window
         _refresh.Click += (_, _) => LoadModels();
         _transcribe.DropDownOpened += (_, _) => LoadTranscribeModels();
         _save.Click += SaveAsync;
+        Closed += (_, _) => StopRecordingStartHotkey();
 
         Grid root = new();
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -351,6 +370,7 @@ public sealed class MainWindow : Window
             Select(_reasoning, Saved(ReasoningKey));
             Select(_speed, Saved(SpeedKey));
             _transcribe.Text = Saved(TranscribeKey);
+            _startHotkey.Text = Saved(StartHotkeyKey);
             _hotkey.Text = Saved(HotkeyKey);
             ShowEnvironmentDefault(_provider, ModelKey);
             ShowEnvironmentDefault(_backend, BackendKey);
@@ -358,8 +378,13 @@ public sealed class MainWindow : Window
             ShowEnvironmentDefault(_speed, SpeedKey);
             if (Environment.GetEnvironmentVariable(TranscribeKey) is { Length: > 0 } transcribe)
                 _transcribe.PlaceholderText = $"Environment: {transcribe}";
+            if (Environment.GetEnvironmentVariable(StartHotkeyKey) is { Length: > 0 } startHotkeyEnv)
+                _startHotkey.PlaceholderText = $"Environment: {startHotkeyEnv}";
+            else
+                _startHotkey.PlaceholderText = $"Default ({GlobalHotkey.DefaultShortcut})";
             if (Environment.GetEnvironmentVariable(HotkeyKey) is { Length: > 0 } hotkey)
                 _hotkey.PlaceholderText = $"Environment: {hotkey}";
+            UpdateStartHotkeyHint(surfaceConflict: true);
 
             foreach ((string key, SecretEditor editor) in _secrets)
             {
@@ -542,6 +567,8 @@ public sealed class MainWindow : Window
         _save.IsEnabled = editable;
         _provider.IsEnabled = editable;
         _refresh.IsEnabled = editable && !_modelProgress.IsActive;
+        _recordStartHotkey.IsEnabled = editable;
+        _startHotkeyOptions.IsEnabled = editable;
         foreach (Control field in _fields.Values)
             field.IsEnabled = editable;
         foreach (SecretEditor editor in _secrets.Values)
@@ -599,6 +626,28 @@ public sealed class MainWindow : Window
             SetOrRemove(draft, TranscribeKey, _transcribe.Text);
             SetOrRemove(draft, HotkeyKey, _hotkey.Text);
 
+            StopRecordingStartHotkey();
+            string rawStartInput = _startHotkey.Text.Trim();
+            string effectiveStart = GlobalHotkey.EffectiveStartText(
+                rawStartInput.Length > 0 ? rawStartInput : null,
+                Environment.GetEnvironmentVariable(StartHotkeyKey));
+            string effectiveRaycast = GlobalHotkey.EffectiveRaycastText(
+                _hotkey.Text.Trim().Length > 0 ? _hotkey.Text.Trim() : null,
+                Environment.GetEnvironmentVariable(HotkeyKey));
+            HotkeyRegistrationResult hotkeyCheck = GlobalHotkey.ValidateConfiguration(effectiveStart, effectiveRaycast);
+            if (hotkeyCheck.Kind == HotkeyStatusKind.Conflict)
+            {
+                ShowNotice(hotkeyCheck.Message ?? "Enter a valid shortcut.", InfoBarSeverity.Error);
+                focusOnError = _startHotkey;
+                return;
+            }
+            string normalizedStart = rawStartInput.Length == 0
+                ? string.Empty
+                : hotkeyCheck.Kind == HotkeyStatusKind.Disabled
+                    ? GlobalHotkey.DisabledValue
+                    : hotkeyCheck.Spec!.Display;
+            SetOrRemove(draft, StartHotkeyKey, normalizedStart);
+
             bool editsSecret = _secrets.Values.Any(editor => editor.Action != SecretAction.Keep);
             if (editsSecret && !_userControl)
                 return;
@@ -632,9 +681,23 @@ public sealed class MainWindow : Window
             if (editsSecret && !_userControl)
                 return;
 
+            if (_applyStartHotkey is not null)
+            {
+                string? hotkeyError = _applyStartHotkey(
+                    draft.Text.GetValueOrDefault(StartHotkeyKey),
+                    draft.Text.GetValueOrDefault(HotkeyKey));
+                if (hotkeyError is not null)
+                {
+                    focusOnError = _startHotkey;
+                    ShowNotice(hotkeyError, InfoBarSeverity.Error);
+                    UpdateStartHotkeyHint(surfaceConflict: false);
+                    return;
+                }
+            }
+
             _store.Save(draft);
             Reload();
-            ShowNotice("Settings saved. They apply to the next agent session.", InfoBarSeverity.Success);
+            ShowNotice("Settings saved. Shortcut changes apply now; other changes apply to the next agent session.", InfoBarSeverity.Success);
         }
         catch (Exception exc) when (exc is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or FormatException or TimeoutException or InvalidOperationException)
         {
@@ -648,5 +711,114 @@ public sealed class MainWindow : Window
         }
     }
 
+    private Border BuildStartHotkeyCard()
+    {
+        ToolTipService.SetToolTip(_recordStartHotkey, "Click, then press a key combination");
+        AutomationProperties.SetName(_recordStartHotkey, "Record start agent shortcut");
+        ToolTipService.SetToolTip(_startHotkeyOptions, "More options");
+        AutomationProperties.SetName(_startHotkeyOptions, "Start agent shortcut options");
+
+        MenuFlyout menu = new();
+        MenuFlyoutItem resetItem = new() { Text = $"Reset to default ({GlobalHotkey.DefaultShortcut})" };
+        resetItem.Click += (_, _) =>
+        {
+            StopRecordingStartHotkey();
+            _startHotkey.Text = string.Empty;
+        };
+        MenuFlyoutItem disableItem = new() { Text = "Disable shortcut" };
+        disableItem.Click += (_, _) =>
+        {
+            StopRecordingStartHotkey();
+            _startHotkey.Text = GlobalHotkey.DisabledValue;
+        };
+        menu.Items.Add(resetItem);
+        menu.Items.Add(disableItem);
+        _startHotkeyOptions.Flyout = menu;
+
+        _recordStartHotkey.Checked += (_, _) =>
+        {
+            _setHotkeyRecording?.Invoke(true);
+            _recordStartHotkey.Content = "Press keys…";
+            _startHotkey.Focus(FocusState.Programmatic);
+        };
+        _recordStartHotkey.Unchecked += (_, _) =>
+        {
+            _recordStartHotkey.Content = "Record";
+            _setHotkeyRecording?.Invoke(false);
+        };
+        _startHotkey.PreviewKeyDown += OnStartHotkeyPreviewKeyDown;
+        _startHotkey.LostFocus += (_, _) =>
+        {
+            if (_recordStartHotkey.IsChecked == true && _recordStartHotkey.FocusState == FocusState.Unfocused)
+                StopRecordingStartHotkey();
+        };
+
+        StackPanel controls = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
+        controls.Children.Add(_startHotkey);
+        controls.Children.Add(_recordStartHotkey);
+        controls.Children.Add(_startHotkeyOptions);
+        return Card("\uE765", "Start agent shortcut", _startHotkeyHint, controls, automationTarget: _startHotkey);
+    }
+
+    private void StopRecordingStartHotkey()
+    {
+        if (_recordStartHotkey.IsChecked == true)
+            _recordStartHotkey.IsChecked = false;
+    }
+
+    private void OnStartHotkeyPreviewKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (_recordStartHotkey.IsChecked != true)
+            return;
+        args.Handled = true;
+        uint vk = (uint)args.Key;
+        if (vk == 0x1B) // Esc cancels recording
+        {
+            StopRecordingStartHotkey();
+            return;
+        }
+        bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+        bool alt = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+        bool shift = (GetAsyncKeyState(0x10) & 0x8000) != 0;
+        bool win = (GetAsyncKeyState(0x5B) & 0x8000) != 0 || (GetAsyncKeyState(0x5C) & 0x8000) != 0;
+        if (vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5)
+            return; // Wait for the non-modifier key.
+
+        if (GlobalHotkey.TryFromVirtualKey(vk, ctrl, alt, shift, win, out HotkeySpec? spec, out string? error) && spec is not null)
+        {
+            _startHotkey.Text = spec.Display;
+            StopRecordingStartHotkey();
+            _notice.IsOpen = false;
+        }
+        else if (error is not null)
+        {
+            ShowNotice(error, InfoBarSeverity.Warning);
+        }
+    }
+
+    private void UpdateStartHotkeyHint(bool surfaceConflict)
+    {
+        if (_getHotkeyStatus is not null)
+        {
+            (string? active, string? conflict) = _getHotkeyStatus();
+            if (!string.IsNullOrWhiteSpace(conflict))
+            {
+                _startHotkeyHint.Text = $"{conflict} Press Esc twice to stop.";
+                if (surfaceConflict)
+                    ShowNotice(conflict, InfoBarSeverity.Warning);
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(active))
+            {
+                _startHotkeyHint.Text = $"Press {active} from anywhere to start agent control. Press Esc twice to stop.";
+                return;
+            }
+            _startHotkeyHint.Text = "Global start shortcut is disabled. Click the tray icon to start, or set a shortcut here.";
+            return;
+        }
+        _startHotkeyHint.Text = "Global shortcut to start agent control from anywhere. Press Esc twice to stop.";
+    }
+
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint window);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
 }
