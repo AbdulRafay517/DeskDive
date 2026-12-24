@@ -14,10 +14,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, IsIconic, ShowWindowAsync, SwitchToThisWindow,
+    GetSystemMetrics, IsIconic, ShowWindowAsync, SwitchToThisWindow,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
 };
 
+use crate::desktop::foreground;
 use crate::gate::BlockReason;
 use crate::hooks::{gate_check, INPUT_ADMISSION};
 use crate::Blocked;
@@ -30,7 +31,7 @@ const USER_WAIT: Duration = Duration::from_secs(5);
 // How long a window gets to come to the front.
 const FOCUS_WAIT: Duration = Duration::from_secs(1);
 
-enum Fail {
+pub(crate) enum Fail {
     Blocked(&'static str),
     Os(String),
 }
@@ -41,7 +42,7 @@ impl From<String> for Fail {
     }
 }
 
-fn to_py(f: Fail) -> PyErr {
+pub(crate) fn to_py(f: Fail) -> PyErr {
     match f {
         Fail::Blocked(reason) => Blocked::new_err(reason),
         Fail::Os(msg) => PyRuntimeError::new_err(msg),
@@ -54,14 +55,14 @@ fn gate() -> Result<(), Fail> {
 
 // User input pauses the agent between actions instead of stopping it. Within an
 // action admit still fails fast, so a held modifier never mixes with the user's keys.
-fn wait_for_user() {
+pub(crate) fn wait_for_user() {
     let deadline = Instant::now() + USER_WAIT;
     while gate_check() == Err(BlockReason::UserActive) && Instant::now() < deadline {
         sleep(Duration::from_millis(50));
     }
 }
 
-fn admit<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, Fail> {
+pub(crate) fn admit<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, Fail> {
     let _admission = INPUT_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     gate()?;
     Ok(action()?)
@@ -194,6 +195,15 @@ fn press_vks(vks: &[u16]) -> Result<(), Fail> {
     }
     release_keys(&pressed);
     Ok(())
+}
+
+// Select-all and paste as one batch, which Windows keeps free of other input: the user cannot type between the two.
+fn replace_with_paste() -> Result<(), Fail> {
+    const CTRL: u16 = 0x11;
+    let keys = [(CTRL, false), (0x41, false), (0x41, true), (0x56, false), (0x56, true), (CTRL, true)];
+    admit(|| {
+        send(&keys.map(|(vk, up)| key_event(vk, up))).inspect_err(|_| release_keys(&[CTRL, 0x41, 0x56]))
+    })
 }
 
 fn virtual_desk_norm(x: i32, y: i32) -> (i32, i32) {
@@ -330,8 +340,7 @@ pub fn focus_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
         })?;
         let deadline = Instant::now() + FOCUS_WAIT;
         loop {
-            // SAFETY: GetForegroundWindow has no preconditions.
-            if unsafe { GetForegroundWindow() } == hwnd {
+            if foreground() == hwnd {
                 return Ok(true);
             }
             if Instant::now() >= deadline {
@@ -367,14 +376,16 @@ pub fn press_keys(py: Python<'_>, combo: &str) -> PyResult<()> {
         .map_err(to_py)
 }
 
+/// Pastes text into the focused control, over all of its existing text when replace is set.
 #[pyfunction]
-pub fn paste_text(py: Python<'_>, text: &str) -> PyResult<()> {
+#[pyo3(signature = (text, replace = false))]
+pub fn paste_text(py: Python<'_>, text: &str, replace: bool) -> PyResult<()> {
     py.detach(|| {
         wait_for_user();
         swap_paste_guarded(
             text,
             |cb, text| admit(|| cb.set_text(text).map_err(|e| e.to_string())),
-            || press_vks(&[0x11, 0x56]),
+            || if replace { replace_with_paste() } else { press_vks(&[0x11, 0x56]) },
         )
     })
     .map_err(to_py)

@@ -159,9 +159,9 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
         loop = asyncio.get_running_loop()
         opened = []
 
-        def launch(app):
-            opened.append(app.name)
-            if app.name == "First":
+        def launch(app_id):
+            opened.append(app_id)
+            if app_id == "a":
                 loop.call_soon_threadsafe(entered.set)
                 release.wait(timeout=2)
 
@@ -175,8 +175,9 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
                 loop.call_soon_threadsafe(second_waiting.set)
             return original_admit()
 
-        monkeypatch.setattr(apps, "launch_app", launch)
-        monkeypatch.setattr(apps, "_WINDOW_WAIT_S", 0)
+        native.launch_app = launch
+        native.window_in_front = lambda: (0, "")
+        native.wait_for_new_window = lambda before: None
         monkeypatch.setattr(ownership, "admit", observe_admission)
         ctx = ToolContext(native, None, [apps.StartApp("First", "a"), apps.StartApp("Second", "b")], control=ownership)
         first = asyncio.create_task(dispatch("launch_app", {"name": "First"}, ctx))
@@ -188,7 +189,7 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
 
         assert (await first)["ok"]
         assert await second == {"error": "blocked", "reason": "user_control"}
-        assert opened == ["First"]
+        assert opened == ["a"]
 
     asyncio.run(scenario())
 

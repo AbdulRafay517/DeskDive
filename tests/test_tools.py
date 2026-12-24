@@ -5,7 +5,7 @@ from typing import cast
 
 import pytest
 from desksurf import tools as tools_mod
-from desksurf.apps import OpenWindow, StartApp
+from desksurf.apps import StartApp
 from desksurf.browser import Browser, to_declarations
 from desksurf.coords import FrameLike
 from desksurf.tools import (
@@ -54,11 +54,17 @@ def test_hover_moves_to_the_same_point_as_click_without_clicking() -> None:
     assert moves == [(1280, 720)] and calls == []
 
 
-def test_two_windows_of_one_app_are_listed_and_the_minimized_one_can_be_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    windows = [OpenWindow(11, "brave", "First", False, True), OpenWindow(22, "brave", "Second", True, False)]
-    monkeypatch.setattr(tools_mod.apps_mod, "list_windows", lambda: windows)
+def test_list_windows_result_shape_is_unchanged() -> None:
+    ctx, _ = make_ctx(list_windows=lambda: [(7, "Notepad", "a.txt", False, True)])
+    assert asyncio.run(dispatch("list_windows", {}, ctx)) == {
+        "ok": True, "windows": [{"id": 7, "app": "Notepad", "title": "a.txt", "minimized": False, "in_front": True}],
+    }
+
+
+def test_two_windows_of_one_app_are_listed_and_the_minimized_one_can_be_focused() -> None:
+    windows = [(11, "brave", "First", False, True), (22, "brave", "Second", True, False)]
     focused: list[int] = []
-    ctx, _ = make_ctx(focus_window=lambda handle: focused.append(handle) or handle == 22)
+    ctx, _ = make_ctx(list_windows=lambda: windows, focus_window=lambda handle: focused.append(handle) or handle == 22)
     listed = asyncio.run(dispatch("list_windows", {}, ctx))["windows"]
     assert listed[1] == {"id": 22, "app": "brave", "title": "Second", "minimized": True, "in_front": False}
     assert asyncio.run(dispatch("focus_window", {"id": 22}, ctx)) == {"ok": True, "window_in_front": "Second"}
@@ -314,16 +320,16 @@ def test_wait_ends_when_a_newer_call_replaces_it() -> None:
     assert "interrupted" in asyncio.run(scenario())
 
 
-def test_type_text_replace_selects_existing_text_first() -> None:
+def test_type_text_replace_is_one_native_call() -> None:
     ctx, calls = make_ctx()
     assert asyncio.run(dispatch("type_text", {"text": "Jat Abrar-ul-Haq", "replace": True}, ctx)) == {"ok": True}
-    assert calls == [("press_keys", "ctrl+a"), ("paste_text", "Jat Abrar-ul-Haq")]
+    assert calls == [("paste_text", "Jat Abrar-ul-Haq", True)]
 
 
 def test_type_text_inserts_by_default() -> None:
     ctx, calls = make_ctx()
     asyncio.run(dispatch("type_text", {"text": "hello"}, ctx))
-    assert calls == [("paste_text", "hello")]
+    assert calls == [("paste_text", "hello", False)]
 
 
 def _raycast_ctx() -> tuple[ToolContext, list[tuple], list[tuple]]:
@@ -357,7 +363,7 @@ def test_raycast_waits_for_the_screen_instead_of_sleeping(monkeypatch: pytest.Mo
 def test_raycast_opens_types_and_runs() -> None:
     ctx, calls, _ = _raycast_ctx()
     assert asyncio.run(dispatch("raycast", {"query": "calculator", "run": True}, ctx)) == {"ok": True}
-    assert calls == [("press_keys", "win+alt+space"), ("press_keys", "ctrl+a"), ("paste_text", "calculator"), ("press_keys", "enter")]
+    assert calls == [("press_keys", "win+alt+space"), ("paste_text", "calculator", True), ("press_keys", "enter")]
 
 
 def test_raycast_unavailable_when_not_installed() -> None:
@@ -388,31 +394,25 @@ def test_look_touches_nothing() -> None:
     assert calls == []
 
 
-def test_launch_reports_the_window_that_came_to_the_front(monkeypatch: pytest.MonkeyPatch) -> None:
-    from desksurf import apps as apps_mod
-
-    ctx, _ = make_ctx()
-    ctx.apps = [apps_mod.StartApp("Notepad", "np")]
-    monkeypatch.setattr(apps_mod, "launch_app", lambda app: None)
-    monkeypatch.setattr(apps_mod, "window_in_front", lambda: (1, "Editor"))
-    monkeypatch.setattr(apps_mod, "wait_for_new_window", lambda before: "Untitled - Notepad" if before == 1 else "?")
-    assert asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx)) == {
-        "ok": True, "launched": "Notepad", "window_in_front": "Untitled - Notepad",
-    }
-    monkeypatch.setattr(apps_mod, "wait_for_new_window", lambda before: None)
-    assert asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx))["window_in_front"] is None
+@pytest.mark.parametrize("title", ["Untitled - Notepad", None])
+def test_launch_reports_the_window_that_came_to_the_front(title: str | None) -> None:
+    launched: list[str] = []
+    ctx, _ = make_ctx(
+        window_in_front=lambda: (1, "Editor"),
+        launch_app=launched.append,
+        wait_for_new_window=lambda before: title if before == 1 else "?",
+    )
+    result = asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx))
+    assert (result["launched"], result["window_in_front"]) == ("Notepad", title)
+    assert launched == ["np"]
 
 
-def test_waiting_for_a_new_window_ignores_the_old_one_and_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    from desksurf import apps as apps_mod
+def test_launch_reports_when_the_user_is_in_control() -> None:
+    def blocked(app_id: str) -> None:
+        raise Blocked("user_active")
 
-    windows = iter([(1, "Editor"), (2, ""), (2, "Untitled - Notepad")])
-    monkeypatch.setattr(apps_mod, "window_in_front", lambda: next(windows))
-    monkeypatch.setattr(apps_mod, "_WINDOW_POLL_S", 0)
-    assert apps_mod.wait_for_new_window(1) == "Untitled - Notepad"
-    monkeypatch.setattr(apps_mod, "window_in_front", lambda: (1, "Editor"))
-    monkeypatch.setattr(apps_mod, "_WINDOW_WAIT_S", 0.05)
-    assert apps_mod.wait_for_new_window(1) is None
+    ctx, _ = make_ctx(window_in_front=lambda: (1, "Editor"), launch_app=blocked)
+    assert asyncio.run(dispatch("launch_app", {"name": "Notepad"}, ctx)) == {"error": "blocked", "reason": "user_active"}
 
 
 def test_update_frame_bumps_revision_only_when_geometry_changes() -> None:

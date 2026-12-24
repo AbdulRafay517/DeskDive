@@ -7,7 +7,6 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
 
-from desksurf import apps as apps_mod
 from desksurf import overlay, shell
 from desksurf.apps import StartApp, ToolUnavailable, match_app
 from desksurf.browser import Browser
@@ -299,11 +298,11 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
     app = match.app
 
     def launch() -> str | None:
-        before = apps_mod.window_in_front()[0]
+        before = ctx.native.window_in_front()[0]
         admission = nullcontext() if ctx.control is None else ctx.control.admit()
         with admission:
-            apps_mod.launch_app(app)
-        return apps_mod.wait_for_new_window(before)  # outside the admission, so other work is not held up
+            ctx.native.launch_app(app.app_id)
+        return ctx.native.wait_for_new_window(before)  # outside the admission, so other work is not held up
 
     window = await ctx.to_thread(launch)
     if window is None:
@@ -312,23 +311,24 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
 
 
 async def _list_windows(args: Args, ctx: ToolContext) -> Result:
-    windows = await ctx.to_thread(apps_mod.list_windows)
+    windows = await ctx.to_thread(ctx.native.list_windows)
     return {
         "ok": True,
         "windows": [
-            {"id": w.handle, "app": w.app, "title": w.title, "minimized": w.minimized, "in_front": w.in_front} for w in windows
+            {"id": handle, "app": app, "title": title, "minimized": minimized, "in_front": in_front}
+            for handle, app, title, minimized, in_front in windows
         ],
     }
 
 
 async def _focus_window(args: Args, ctx: ToolContext) -> Result:
     handle = int(_num(args, "id"))
-    window = next((w for w in await ctx.to_thread(apps_mod.list_windows) if w.handle == handle), None)
-    if window is None:
+    title = next((title for found, _, title, *_ in await ctx.to_thread(ctx.native.list_windows) if found == handle), None)
+    if title is None:
         return {"error": "window_not_found"}
     if not await ctx.to_thread(ctx.native.focus_window, handle):
-        return {"error": "not_in_front", "title": window.title}
-    return {"ok": True, "window_in_front": window.title}
+        return {"error": "not_in_front", "title": title}
+    return {"ok": True, "window_in_front": title}
 
 
 async def _hover(args: Args, ctx: ToolContext) -> Result:
@@ -402,9 +402,7 @@ async def _press_keys(args: Args, ctx: ToolContext) -> Result:
 
 
 async def _type_text(args: Args, ctx: ToolContext) -> Result:
-    if args.get("replace"):
-        await ctx.to_thread(ctx.native.press_keys, "ctrl+a")
-    await ctx.to_thread(ctx.native.paste_text, str(args["text"]))
+    await ctx.to_thread(ctx.native.paste_text, str(args["text"]), bool(args.get("replace")))
     return {"ok": True}
 
 
@@ -602,8 +600,7 @@ async def _raycast(args: Args, ctx: ToolContext) -> Result:
     await ctx.to_thread(ctx.native.press_keys, ctx.raycast_hotkey)
     opened, _ = await ctx.to_thread(ctx.native.await_screen, sent_ms, before, STILL_MS, _RAYCAST_OPEN_MS)
     sent_ms = ctx.native.now_ms()
-    await ctx.to_thread(ctx.native.press_keys, "ctrl+a")
-    await ctx.to_thread(ctx.native.paste_text, str(args["query"]))
+    await ctx.to_thread(ctx.native.paste_text, str(args["query"]), True)
     if args.get("run"):
         await ctx.to_thread(ctx.native.await_screen, sent_ms, opened, STILL_MS, _RAYCAST_RESULTS_MS)
         await ctx.to_thread(ctx.native.press_keys, "enter")

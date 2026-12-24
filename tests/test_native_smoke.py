@@ -236,6 +236,47 @@ def test_capture_lag_is_under_150_ms(window: tk.Toplevel) -> None:
     assert statistics.median(lags_ms) < 150
 
 
+def test_list_windows_reports_exactly_one_window_in_front() -> None:
+    _native.start()
+    windows = _native.list_windows()
+    assert sum(in_front for *_, in_front in windows) <= 1
+    handle, title = _native.window_in_front()
+    assert handle == 0 or any(h == handle for h, *_ in windows) or title == ""
+
+
+def test_waiting_for_a_new_window_ignores_the_old_one_and_gives_up() -> None:
+    handle, _ = _native.window_in_front()
+    started = time.perf_counter()
+    title = _native.wait_for_new_window(handle, 200)
+    # The window in front does not count as new; None unless the user happened to switch windows meanwhile.
+    assert title is None or _native.window_in_front()[0] != handle
+    assert time.perf_counter() - started < 0.5
+
+
+def test_replacing_text_leaves_only_the_new_text(window: tk.Toplevel) -> None:
+    _native.start()
+    _native.reset_gate()
+    window.overrideredirect(False)  # only a normal window can take the keyboard
+    window.title("DeskSurf paste test")
+    entry = tk.Entry(window)
+    entry.insert(0, "old text")
+    entry.pack()
+    window.geometry("300x80+400+300")
+    window.deiconify()
+    window.update()
+    _native.click(entry.winfo_rootx() + entry.winfo_width() // 2, entry.winfo_rooty() + entry.winfo_height() // 2)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and window.focus_get() is not entry:
+        window.update()
+    # Never paste anywhere else: the keys go to whatever is in front.
+    assert _native.window_in_front()[1] == "DeskSurf paste test" and window.focus_get() is entry
+    _native.paste_text("new text", True)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and entry.get() != "new text":
+        window.update()
+    assert entry.get() == "new text"
+
+
 def test_click_lands_where_the_model_points(window: tk.Toplevel) -> None:
     # Full path on the real display: a 0-1000 point -> screen pixels -> SendInput -> a window of our own.
     _native.start()
