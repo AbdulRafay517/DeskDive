@@ -2,6 +2,7 @@ use std::sync::Once;
 
 mod b64;
 mod capture;
+pub mod core;
 mod desktop;
 mod gate;
 mod hooks;

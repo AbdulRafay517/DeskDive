@@ -12,14 +12,18 @@ crate-type = ["cdylib", "rlib"]
 arboard = "3.7"
 fast_image_resize = { version = "6.2.0", features = ["rayon"] }
 pyo3 = "0.30"
+pyo3-async-runtimes = "0.30"
 regex = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -32,5 +36,9 @@ windows062 = { package = "windows", version = "0.62.2", features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 windows-capture = "2.0.1"
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 uiautomation = "0.26"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
