@@ -37,9 +37,6 @@ logger = logging.getLogger(__name__)
 
 MAX_STEPS = 30  # per instruction; anything the user says resets the count
 _SETTLE_S = 0.7  # longest wait for a click, key press or typed text to show its result before the model sees the screen
-_FAST_SETTLE_S = 0.12  # a shell command answers with its output, not on screen
-_BATCH_STEP_S = 0.08  # brief pause between batched UI actions (e.g. click -> type -> enter)
-_FAST_TOOLS = frozenset({"run_powershell"})
 _NAMES_ITS_TARGET = frozenset({"launch_app", "focus_window"})  # right whatever is on the screen
 _STALE_RECHECKS = 1  # in a row; after that the agent acts anyway, or a playing video would keep it from ever acting
 _STALE_REASON = "screen changed since you looked"
@@ -66,14 +63,12 @@ def caption_ms(text: str) -> int:
 
 
 def _settle_s(name: str) -> float:
-    if name in _FAST_TOOLS:
-        return _FAST_SETTLE_S
     return _SETTLE_S if shows_on_screen(name) else 0.0
 
 
 def _needs_screen_before(name: str) -> bool:
     """Whether the screen just before a call matters: to check it is still current, or to see what the call changed."""
-    return not only_observes(name) and name != "wait" and name not in _FAST_TOOLS
+    return not only_observes(name) and name not in {"wait", "run_powershell"}
 
 
 def _screen_bound(name: str) -> bool:
@@ -344,10 +339,7 @@ class Agent:
                 stop_reason = "the user had not finished the request"
             if stop_reason is None:
                 if last_ran is not None and not only_observes(call.name) and not only_observes(last_ran.name):
-                    if last_ran.name == "type_text":
-                        await self._await_screen(before, sent_ms, ready_at, patience)  # suggestions and search results follow the text
-                    else:
-                        await asyncio.sleep(_BATCH_STEP_S)
+                    await self._await_screen(before, sent_ms, ready_at, patience)  # a menu to open, suggestions for the text
                 if _needs_screen_before(call.name):
                     current = await self._capture()
                 # Checked last: nothing below waits before the action starts, so a "stop" cannot slip in between.
@@ -374,7 +366,7 @@ class Agent:
             self._acting = call.name
             started = time.monotonic()
             if settle_s:
-                before = current
+                before = current or self._seen
                 sent_ms = _native.now_ms()
             try:
                 result = await dispatch(call.name, call.args, self.ctx)
@@ -386,7 +378,7 @@ class Agent:
             outcomes.append(Outcome(call, result))
             last_ran = call
             if settle_s:
-                ready_at = time.monotonic() + settle_s
+                ready_at = time.monotonic() + (0.0 if result.get("error") else settle_s)  # nothing to wait for
                 patience = patience_ms(call.name, result)
             if result.get("error"):
                 stop_reason = f"earlier tool {call.name} failed"
@@ -436,10 +428,9 @@ class Agent:
 
         A screen on which nothing has changed by ready_at gets up to patience milliseconds more.
         """
-        left_s = max(0.0, ready_at - time.monotonic())
         if before is None:
-            await asyncio.sleep(left_s)
             return await self._capture(), False
+        left_s = max(0.0, ready_at - time.monotonic())
         try:
             frame, changed = await self.ctx.to_thread(
                 _native.await_screen, sent_ms, before, STILL_MS, round(left_s * 1000), patience,

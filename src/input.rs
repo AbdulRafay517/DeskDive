@@ -1,6 +1,6 @@
 use std::mem::size_of;
-use std::sync::Mutex;
-use std::thread::{self, sleep, JoinHandle};
+use std::sync::{Mutex, MutexGuard};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyRuntimeError;
@@ -24,8 +24,11 @@ use crate::hooks::{gate_check, INPUT_ADMISSION};
 use crate::Blocked;
 
 const WHEEL_DELTA: i32 = 120;
-// How long the target app gets to read the clipboard before the user's text is restored.
-const PASTE_SETTLE: Duration = Duration::from_millis(500);
+// How long the target app gets to read the clipboard before the user's text is restored. Nothing waits for this.
+// ponytail: an app that takes longer still pastes the user's text; only delayed rendering would tell when it has read ours.
+const PASTE_GRACE: Duration = Duration::from_secs(2);
+// The least it gets when the clipboard is needed sooner.
+const PASTE_MIN: Duration = Duration::from_millis(500);
 // ponytail: a user who never goes idle gets user_active after this, so the agent looks again instead of hanging.
 const USER_WAIT: Duration = Duration::from_secs(5);
 // How long a window gets to come to the front.
@@ -249,14 +252,33 @@ fn click_inner(x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail> {
     Ok(())
 }
 
-// The pending restore of the user's clipboard after a paste.
-static RESTORE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+struct Pasted {
+    text: String,
+    users: Option<String>,
+    at: Instant,
+}
 
-// Waits until the user's clipboard is back.
+// The last paste, while the user's clipboard still has to be restored.
+static PASTED: Mutex<Option<Pasted>> = Mutex::new(None);
+
+fn pasted() -> MutexGuard<'static, Option<Pasted>> {
+    PASTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Puts the user's clipboard back now, once the target app has had the least time to read ours.
 pub fn finish_paste() {
-    let mut pending = RESTORE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(restore) = pending.take() {
-        let _ = restore.join();
+    let mut pending = pasted();
+    if let Some(paste) = pending.take() {
+        sleep(PASTE_MIN.saturating_sub(paste.at.elapsed()));
+        paste.restore();
+    }
+}
+
+impl Pasted {
+    fn restore(self) {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            restore_clipboard(&mut cb, &self.text, self.users);
+        }
     }
 }
 
@@ -289,21 +311,23 @@ fn swap_paste_guarded<E: From<String>>(
     finish_paste();
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     // ponytail: only text is preserved; an image or file list on the clipboard is cleared.
-    let old = cb.get_text().ok();
+    let users = cb.get_text().ok();
     write(&mut cb, text)?;
     if let Err(e) = paste() {
-        restore_clipboard(&mut cb, text, old);
+        restore_clipboard(&mut cb, text, users);
         return Err(e);
     }
-    let text = text.to_owned();
+    let at = Instant::now();
+    *pasted() = Some(Pasted { text: text.to_owned(), users, at });
     // The agent moves on while the target app reads the clipboard.
-    let restore = thread::spawn(move || {
-        // ponytail: fixed settle time; a target slower than 500 ms may paste the old clipboard.
-        // Upgrade path: poll for the paste before restoring.
-        sleep(PASTE_SETTLE);
-        restore_clipboard(&mut cb, &text, old);
+    thread::spawn(move || {
+        sleep(PASTE_GRACE);
+        // Restored under the lock, or a new paste could mistake our text for the user's.
+        let mut pending = pasted();
+        if let Some(paste) = pending.take_if(|paste| paste.at == at) {
+            paste.restore();
+        }
     });
-    *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(restore);
     Ok(())
 }
 
@@ -413,6 +437,7 @@ mod tests {
     #[test]
     fn swap_paste_restores_clipboard() {
         let mut cb = arboard::Clipboard::new().unwrap();
+        let users = cb.get_text().ok();
         cb.set_text("original").unwrap();
         let mut seen = String::new();
         swap_paste("héllo\n😀", || {
@@ -433,6 +458,16 @@ mod tests {
         cb.set_text("original").unwrap();
         assert!(swap_paste("failed", || Err("blocked".into())).is_err());
         assert_eq!(cb.get_text().unwrap(), "original");
+
+        // Without being asked for, the clipboard comes back on its own.
+        swap_paste("pasted", || Ok(())).unwrap();
+        sleep(PASTE_MIN);
+        assert_eq!(cb.get_text().unwrap(), "pasted");
+        sleep(PASTE_GRACE);
+        assert_eq!(cb.get_text().unwrap(), "original");
+        if let Some(text) = users {
+            cb.set_text(text).unwrap();
+        }
     }
 
     #[test]

@@ -274,7 +274,8 @@ def test_waiting_for_a_new_window_ignores_the_old_one_and_gives_up() -> None:
     assert time.perf_counter() - started < 0.5
 
 
-def test_replacing_text_leaves_only_the_new_text(window: tk.Toplevel) -> None:
+@pytest.mark.parametrize("frozen_s", [0.0, 0.9], ids=["quick app", "slow app"])
+def test_replacing_text_leaves_only_the_new_text(window: tk.Toplevel, frozen_s: float) -> None:
     _native.start()
     _native.reset_gate()
     window.overrideredirect(False)  # only a normal window can take the keyboard
@@ -292,6 +293,7 @@ def test_replacing_text_leaves_only_the_new_text(window: tk.Toplevel) -> None:
     # Never paste anywhere else: the keys go to whatever is in front.
     assert _native.window_in_front()[1] == "DeskSurf paste test" and window.focus_get() is entry
     _native.paste_text("new text", True)
+    time.sleep(frozen_s)  # an app too busy to read the clipboard yet must still find the new text there
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline and entry.get() != "new text":
         window.update()

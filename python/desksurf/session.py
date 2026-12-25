@@ -53,7 +53,6 @@ _RECONNECT_WINDOW_S = 60.0
 _CAPTION_BASE_MS = 4000
 _CAPTION_MS_PER_CHAR = 50
 _CAPTION_MAX_MS = 15000
-_LOOK_DELAY_S = 0.4  # a look sent along with an action waits this long, for the action to show
 _SETTLE_MS = 700  # longest wait for an action to show its result before the model sees the screen
 _WATCH_WINDOW_S = 30.0  # cold app launches can take 20 s+
 _WATCH_POLL_S = 1.0
@@ -358,9 +357,13 @@ async def _screen_after(ctx: ToolContext, before: FrameLike | None, sent_ms: flo
     return frame
 
 
-async def _let_action_show(lane: _Lane, tools: _Tools) -> None:
-    if lane is tools.observing and tools.acting.busy:
-        await asyncio.sleep(_LOOK_DELAY_S)
+async def _let_action_show(lane: _Lane, tools: _Tools, ctx: ToolContext) -> None:
+    """Holds a look back until the action it was sent along with has shown. A long-running call does not hold it."""
+    while lane is tools.observing and tools.acting.busy:
+        running = tools.acting.running
+        if running is not None and runs_in_background(running.name or "", ctx):
+            return
+        await asyncio.sleep(_POLL_PERIOD_S)
 
 
 async def _with_screen(
@@ -412,7 +415,7 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
             },
         )
         if call.id not in tools.cancelled:
-            await _let_action_show(lane, tools)
+            await _let_action_show(lane, tools, ctx)
             result, parts = await _with_screen(name, result, ctx, before, sent_ms)
             if call.id in tools.cancelled:
                 lane.running = None

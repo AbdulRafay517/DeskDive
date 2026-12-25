@@ -78,8 +78,6 @@ def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dic
     )
     monkeypatch.setattr(agent_mod, "_native", native)
     monkeypatch.setattr(agent_mod, "_SETTLE_S", 0)
-    monkeypatch.setattr(agent_mod, "_FAST_SETTLE_S", 0)
-    monkeypatch.setattr(agent_mod, "_BATCH_STEP_S", 0)
     return calls
 
 
@@ -673,7 +671,7 @@ def test_a_skipped_call_does_not_move_the_baseline_of_the_action_before_it(monke
 
     def correct_before_the_second_action() -> FrameLike:
         frame = capture()
-        if frame.seq == 2:
+        if frame.seq == 3:  # 1 is the screen before the click, 2 the one it led to
             agent.heard(Heard(text="no, the other one"))
         return frame
 
@@ -683,7 +681,7 @@ def test_a_skipped_call_does_not_move_the_baseline_of_the_action_before_it(monke
 
     _act(agent, CLICK, ENTER)
     assert dispatched == ["click"]
-    assert [baseline for _, baseline, *_ in native["awaited"]] == [1]
+    assert [baseline for _, baseline, *_ in native["awaited"]] == [1, 1]
 
 
 def test_a_new_request_is_sent_with_a_fresh_capture(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -703,6 +701,28 @@ def test_a_request_falls_back_to_the_last_frame_when_capture_fails(monkeypatch: 
     monkeypatch.setattr(agent_mod._native, "capture_frame", fail)
     brain, _ = _run_steps(monkeypatch, [], _ctx(b"last"))
     assert brain.events[0] == ("hear", (["go"], [], b"last"))
+
+
+def test_grouped_actions_each_wait_for_the_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = _fake_native(monkeypatch)
+    monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.7)
+    dispatched = _fake_dispatch(monkeypatch)
+    _act(Agent(FakeBrain(None), _ctx()), CLICK, ENTER)
+    assert dispatched == ["click", "press_keys"]
+    assert len(native["awaited"]) == 2  # Enter goes out once the click has shown, not after a fixed pause
+
+
+def test_nothing_is_waited_for_after_a_failed_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = _fake_native(monkeypatch)
+    monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.7)
+
+    async def dispatch(*_: Any) -> dict[str, Any]:
+        return {"error": "not_found"}
+
+    monkeypatch.setattr(agent_mod, "dispatch", dispatch)
+    _act(Agent(FakeBrain(None), _ctx()), Call("c1", "launch_app", {"name": "x"}))
+    [(*_, timeout_ms, patience_ms)] = native["awaited"]
+    assert (timeout_ms, patience_ms) == (0, 0)
 
 
 SKIPPED_AS_STALE = {"error": "skipped", "reason": "screen changed since you looked"}

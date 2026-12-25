@@ -279,7 +279,7 @@ def test_look_sent_with_an_action_shows_the_screen_after_it(monkeypatch: pytest.
     order: list[str] = []
 
     async def dispatch(name: str, *_: object) -> dict[str, object]:
-        await asyncio.sleep(0.1 if name == "click" else 0)
+        await asyncio.sleep(0.6 if name == "click" else 0)  # longer than any fixed pause would cover
         order.append(name)
         return {"ok": True}
 
