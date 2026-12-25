@@ -10,15 +10,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  python-and-native:
+  worker:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Build and install the package
-        run: python -m pip install . pytest ruff
+      - name: Install the SDK wrappers
+        run: python -m pip install .[dev]
       - name: Rust tests and lints
         # The tests of the worker start Python inside the test process, which finds its library through this.
         env:

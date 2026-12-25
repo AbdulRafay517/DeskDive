@@ -104,12 +104,6 @@ pub(crate) fn list_windows() -> Result<Vec<Window>, String> {
     Ok(windows.collect())
 }
 
-/// The handle and title of the foreground window: (0, "") when there is none.
-pub(crate) fn window_in_front() -> (isize, String) {
-    let hwnd = foreground();
-    (hwnd.0 as isize, title(hwnd))
-}
-
 /// Waits for a titled window other than before to come to the front. Returns its title, or None if none came in time.
 pub(crate) fn wait_for_new_window(before: isize, timeout: Duration) -> Option<String> {
     let deadline = Instant::now() + timeout;

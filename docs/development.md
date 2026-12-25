@@ -9,21 +9,24 @@
 
 ## Architecture
 
-DeskSurf is three programs in one install.
+DeskSurf is two programs in one install.
 
 ```
-DeskSurf.App.exe (C#, WinUI 3)                 python.exe -m desksurf --desktop-worker
-  tray icon, setup guide, settings,  ◄─JSON─►   model session, tools, voice
-  encrypted key storage, updates     stdin/out        │
+DeskSurf.App.exe (C#, WinUI 3)                 desksurf-core.exe --desktop-worker (Rust)
+  tray icon, setup guide, settings,  ◄─JSON─►   model session, tools, voice, browser bridge,
+  encrypted key storage, updates,    stdin/out  screen capture, input, UI Automation,
+  overlays                                      low-level hooks, safety gate
+                                                      │ JSON text and bytes, in the same process
                                                       ▼
-                                              desksurf._native (Rust, PyO3)
-                                                screen capture, input, UI Automation,
-                                                overlay ink, low-level hooks, safety gate
+                                              desksurf_sdk (Python)
+                                                OpenAI and Gemini SDK calls
 ```
 
-- **Windows app** (`windows/DeskSurf.App`). A WinUI 3 tray app. It renders all desktop overlays (the activity indicator, freehand replies and notices, screen annotations, and confirmation prompts) in WinUI 3 from worker state and overlay messages while staying click-through and excluded from screen capture, registers the global start-agent shortcut, stores settings and keys (keys are encrypted with `ProtectedData` for the current user), and starts the Python worker from its bundled runtime. It talks to the worker over a line-delimited JSON protocol on stdin and stdout. Velopack handles install, update and uninstall.
-- **Python package** (`python/desksurf`). Runs the model session against OpenAI or Gemini (Live or standard), streams microphone audio and screen frames, declares the tools the model can call (the registry in `tools.py`), decides when to look, act or ask the model again, routes overlay presentation to the Windows host when available (falling back to native rendering for CLI sessions), and forwards each tool call to Rust.
-- **Native extension** (`src`, crate `desksurf_native`, module `desksurf._native`). Built with PyO3 and Maturin. It executes every tool (`src/tools`), checking the model's arguments before anything is touched, and does all desktop driving: it captures the screen, detects changes in it, injects mouse and keyboard input, lists and focuses windows, starts apps, queries UI Automation, runs low-level hooks (including confirmation `Enter`/`Esc` decisions), and provides the native click-through GDI overlay for CLI sessions and as a fallback when the host overlay is unavailable. Every injected input passes through the **gate**, a state machine that blocks agent input while the user is active and turns a double <kbd>Esc</kbd> into a cancel.
+- **Windows app** (`windows/DeskSurf.App`). A WinUI 3 tray app. It renders all desktop overlays (the activity indicator, freehand replies and notices, screen annotations, and confirmation prompts) in WinUI 3 from worker state and overlay messages while staying click-through and excluded from screen capture, registers the global start-agent shortcut, stores settings and keys (keys are encrypted with `ProtectedData` for the current user), and starts the worker from its bundled runtime. It talks to the worker over a line-delimited JSON protocol on stdin and stdout. Velopack handles install, update and uninstall.
+- **Worker** (`src`, crate `desksurf_native`, program `desksurf-core`). Everything else. `src/core` holds the protocol, settings, logging, session control, the tool registry, the prompt, the agent loop, model history, the microphone, the live session and the browser bridge. `src/tools` executes the tools the model calls and checks their arguments before anything is touched. The modules beside them do the desktop driving: they capture the screen, detect changes in it, inject mouse and keyboard input, list and focus windows, start apps, query UI Automation, run low-level hooks (including confirmation `Enter`/`Esc` decisions), and draw the native click-through GDI overlay when the Windows app does not. Every injected input passes through the **gate**, a state machine that blocks agent input while the user is active and turns a double <kbd>Esc</kbd> into a cancel.
+- **SDK wrappers** (`python/desksurf_sdk`). Thin classes around the OpenAI and Gemini Python SDKs: open a connection, send, receive, close. The worker loads the bundled Python into its own process and awaits their methods. No history, retries or decisions belong here, and no SDK type leaves it.
+
+A session runs on one thread as asynchronous tasks. Blocking desktop calls run on other threads through `SessionControl::run_blocking`, which refuses new ones once the user has taken control back. However a session ends, also by a panic, `control::supervise` hands the desktop back.
 
 **Fresh screenshots.** A screenshot can be older than the action it is meant to show, so every captured frame carries the time Windows composed it, on the clock `now_ms()` reads, and a 64x36 brightness grid to compare it with other frames (`changed_cells`). After an action the agent calls `await_screen`, which returns once a frame composed after the action differs from the one before it and the screen has held still, or at a time limit. While nothing at all has changed it waits a little longer (`patience_ms`), because a busy app can take over a second to react. Faint changes, common on dark screens, count once they cover more cells than a caret or spinner would. If no part of the screen changed, the tool result says `"screen": "unchanged"`. Before the first action of a step, the agent compares the screen with the frame the model saw, and asks the model again, once in a row, if it has changed. Never tune these waits for one app.
 
@@ -36,13 +39,19 @@ Two rules shape most of the code:
 
 | Path | Contents |
 | --- | --- |
-| `python/desksurf/` | Python package: session, agent, tools, prompt, settings, desktop worker |
-| `src/` | Rust native extension; `src/tools/` executes the tools the model calls |
-| `tests/` | Pytest suite; tests marked `manual` need a real desktop, microphone or API key |
+| `src/core/` | The worker: protocol, sessions, agent, models, voice, browser bridge |
+| `src/tools/` | Executes the tools the model calls |
+| `src/*.rs` | Desktop driving: capture, input, hooks, UI Automation, native overlay |
+| `python/desksurf_sdk/` | Wrappers around the OpenAI and Gemini SDKs |
+| `tests/*.rs` | Tests of the built worker, of the embedded Python and, marked `ignored`, of a real desktop |
+| `tests/sdk/` | Pytest suite of the SDK wrappers |
+| `tests/golden/` | Tool declarations, instructions and other outputs that must not change by accident |
 | `windows/DeskSurf.App/` | WinUI 3 tray app |
 | `windows/deployment/` | `Build-DeskSurf.ps1`, which builds the Velopack installer, and `make_icon.py`, which regenerates the app icon and the README image |
 | `.github/workflows/` | CI and release pipelines |
 | `docs/` | User and developer documentation |
+
+A change to a tool declaration or to the prompt also changes a file in `tests/golden/`: update it in the same commit, so that the review shows what the model will read.
 
 ## Set up a development environment
 
@@ -60,11 +69,17 @@ git clone https://github.com/AbdulRafay517/DeskSurf.git
 cd DeskSurf
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install maturin pytest ruff
-maturin develop --release
+python -m pip install -e .[dev]
 ```
 
-`maturin develop` builds the native extension and installs the package into the virtual environment in editable mode. Run it again after changing Rust code.
+The worker loads Python into its own process. Tell it where that Python and its packages are; the installed app needs none of this, because there Python sits beside the worker.
+
+```powershell
+$env:PYO3_PYTHON = (Get-Command python).Source
+$env:PYTHONHOME = python -c "import sys; print(sys.base_prefix)"
+$env:PYTHONPATH = "$PWD\python;$PWD\.venv\Lib\site-packages"
+$env:PATH = "$env:PYTHONHOME;$env:PATH"   # for python312.dll
+```
 
 ### Run DeskSurf from source
 
@@ -72,12 +87,12 @@ Run a session in the terminal, with settings from environment variables:
 
 ```powershell
 $env:OPENAI_API_KEY = '...'
-python -m desksurf
+cargo run --release
 ```
 
 Logs go to stderr as JSON lines. Press <kbd>Esc</kbd> twice or <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop.
 
-To work on the tray app, build it and run it next to a Python runtime. The app starts `runtime\python.exe -m desksurf --desktop-worker` from its own folder, so the easiest full test is to [build the installer](#build-the-installer) and run the app from the package folder.
+To work on the tray app, build it and run it next to a worker. The app starts `runtime\desksurf-core.exe --desktop-worker` from its own folder, so the easiest full test is to [build the installer](#build-the-installer) and run the app from the package folder.
 
 ```powershell
 dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64
@@ -86,19 +101,22 @@ dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64
 ## Run tests and linters
 
 ```powershell
-python -m pytest              # skips tests marked manual
-python -m pytest -m manual    # needs a desktop, microphone or API key
-ruff check python tests
 cargo test --locked
 cargo clippy --locked
+python -m pytest              # the SDK wrappers
+ruff check python tests
 dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64 -warnaserror
 ```
 
-CI runs all of these except the manual tests on every pull request.
+CI runs all of these on every pull request. The tests below need a real desktop. They move the mouse, type and open small windows, so leave the PC alone while they run:
+
+```powershell
+cargo test --release --locked --test desktop_smoke -- --ignored --test-threads=1
+```
 
 ## Build the installer
 
-`Build-DeskSurf.ps1` publishes the WinUI app self-contained, builds the Rust and Python wheel with Maturin, installs it and its dependencies into an embeddable CPython, checks that the bundle imports, and packs the result with [Velopack](https://velopack.io).
+`Build-DeskSurf.ps1` publishes the WinUI app self-contained, builds the Rust worker, installs the SDK wrappers and their dependencies into an embeddable CPython beside it, checks that the packaged worker starts and that the SDKs load, and packs the result with [Velopack](https://velopack.io).
 
 You also need:
 

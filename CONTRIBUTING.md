@@ -19,10 +19,10 @@ Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 5. Run the checks:
 
    ```powershell
-   python -m pytest
-   ruff check python tests
    cargo test --locked
    cargo clippy --locked
+   python -m pytest
+   ruff check python tests
    dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64 -warnaserror
    ```
 
@@ -35,8 +35,8 @@ Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 - **Keep prompts generic.** Improve the system prompt and tool descriptions so the agent handles whole classes of tasks. Don't add rules for one app or one scenario.
 - **Never log secrets.** API keys and the browser MCP URL must not reach logs, errors or the worker protocol's diagnostics.
 - **Small, focused pull requests** are reviewed faster than large ones.
-- **Python:** type hints everywhere, structured JSON logging through `logging` instead of `print`, and pure functions where possible.
-- **Rust:** release the GIL around native calls (`py.detach`) and keep `cargo clippy` free of new warnings.
+- **Rust:** everything that is not the Windows app or an SDK call. Log through `core::log`, keep blocking calls off the session thread (`run_blocking`), keep `unsafe` in the modules that call Windows, and keep `cargo clippy` free of new warnings.
+- **Python:** only `desksurf_sdk`, only SDK calls, with type hints everywhere. Decisions belong in Rust.
 - **C#:** nullable reference types stay enabled, and the build must stay warning-free.
 - **Commit messages:** an imperative summary line under about 70 characters, such as "Pause the agent while the user types", with detail in the body if needed.
 

@@ -1,6 +1,7 @@
 target/
 __pycache__/
-*.pyd
+*.egg-info/
+build/
 .venv/
 .env
 *.pdb

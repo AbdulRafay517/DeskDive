@@ -1,20 +1,20 @@
 [build-system]
-requires = ["maturin>=1.7,<2"]
-build-backend = "maturin"
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "desksurf"
 version = "1.2.1"
-license = { text = "MIT" }
+description = "The OpenAI and Gemini SDK calls of DeskSurf, for its Rust worker"
+license = "MIT"
 requires-python = ">=3.12"
-dependencies = ["google-genai", "openai[realtime]>=3.74", "sounddevice", "numpy", "pillow", "mcp>=2.3", "webrtcvad-wheels"]
+dependencies = ["google-genai", "openai[realtime]>=3.74"]
 
-[tool.maturin]
-python-source = "python"
-python-packages = ["desksurf", "desksurf_sdk"]
-module-name = "desksurf._native"
+[project.optional-dependencies]
+dev = ["pillow", "pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-m 'not manual'"
-markers = ["manual: needs a real desktop, mic or API key; run with -m manual"]
+testpaths = ["tests/sdk"]

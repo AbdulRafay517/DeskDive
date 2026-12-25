@@ -39,7 +39,6 @@ $parent = Split-Path -Parent $output
 $staging = Join-Path $parent ('.desksurf-build-' + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $staging 'app'
 $runtime = Join-Path $payload 'runtime'
-$wheels = Join-Path $staging 'wheels'
 $artifacts = Join-Path $staging 'artifacts'
 Push-Location -LiteralPath $source
 try {
@@ -61,22 +60,14 @@ try {
         throw "The build and embedded interpreters need the same CPython major/minor version."
     }
 
-    Invoke-BuildCommand $python @(
-        '-I', '-m', 'maturin', 'build', '--release', '--locked', '--auditwheel', 'repair',
-        '--interpreter', $python, '--out', $wheels
-    )
-    # The worker executable links against the same Python, and loads it from the folder it is started in.
+    # The worker links against this Python, and loads the same version from the folder it is started in.
     $env:PYO3_PYTHON = $python
     Invoke-BuildCommand 'cargo' @('build', '--release', '--locked', '--bin', 'desksurf-core', '--target-dir', (Join-Path $source 'target'))
     Copy-Item -LiteralPath (Join-Path $source 'target\release\desksurf-core.exe') -Destination $runtime
-    $wheel = @(Get-ChildItem -LiteralPath $wheels -Filter '*.whl')
-    if ($wheel.Count -ne 1) {
-        throw 'Expected exactly one DeskSurf wheel.'
-    }
 
     $sitePackages = Join-Path $runtime 'Lib\site-packages'
     $pipArguments = @('-I', '-m', 'pip', '--isolated', 'install', '--only-binary=:all:',
-        '--target', $sitePackages, '--report', (Join-Path $staging 'python-dependencies.json'), $wheel[0].FullName)
+        '--target', $sitePackages, '--report', (Join-Path $staging 'python-dependencies.json'), $source)
     if ($Wheelhouse) {
         $pipArguments += @('--no-index', '--find-links', (Resolve-Path -LiteralPath $Wheelhouse).ProviderPath)
     }
@@ -89,10 +80,12 @@ try {
         'import site'
     )
     Set-Content -LiteralPath $pathFile -Value $runtimePaths -Encoding Ascii
-    # Import the wheel and runtime dependencies without starting a desktop session.
-    Invoke-BuildCommand $runtimePython @(
-        '-I', '-c', "from desksurf import _native, desktop_worker; from desksurf.session import run; import desksurf_sdk.openai_api, desksurf_sdk.gemini_api; assert hasattr(_native, 'set_agent_control')"
-    )
+    # Load both SDK wrappers, then let the worker start and answer, without starting a desktop session.
+    Invoke-BuildCommand $runtimePython @('-I', '-c', 'import desksurf_sdk.openai_api, desksurf_sdk.gemini_api')
+    $said = '{"version":1,"id":1,"command":"shutdown"}' | & (Join-Path $runtime 'desksurf-core.exe') '--desktop-worker'
+    if ($LASTEXITCODE -ne 0 -or "$said" -notmatch '"type":"hello"') {
+        throw 'The packaged worker does not start.'
+    }
 
     # The package id names the install folder (%LOCALAPPDATA%\DeskSurf.App), which uninstall deletes.
     # It must differ from %LOCALAPPDATA%\DeskSurf, where settings live, so they survive.

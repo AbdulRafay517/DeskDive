@@ -6,6 +6,15 @@ All notable changes to DeskSurf are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The background worker is now one Rust program, `desksurf-core.exe`. Python only wraps the OpenAI and Gemini SDKs. What DeskSurf does, says and logs stays the same, except as listed here.
+- A tool call with a missing or wrong argument is answered with `bad_arguments`, naming the argument, and nothing is clicked or typed.
+
+### Fixed
+
+- A session ends with an error when the microphone is unplugged or stops working, instead of going on without hearing anything.
+
 ## [1.2.1] - 2026-12-25
 
 ### Fixed

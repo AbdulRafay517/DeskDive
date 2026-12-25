@@ -6,10 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use _native::core::control::{Controller, SessionRunner};
-use _native::core::desk::{Desk, RealDesk};
-use _native::core::overlay_host::{host_overlay_enabled, OverlayHost};
-use _native::core::{log, protocol, session};
+use desksurf_native::core::control::{Controller, SessionRunner};
+use desksurf_native::core::desk::{Desk, RealDesk};
+use desksurf_native::core::overlay_host::{host_overlay_enabled, OverlayHost};
+use desksurf_native::core::{log, protocol, session};
 use tokio::task::LocalSet;
 
 // How long a desktop call that hangs may hold up the end of the process.
@@ -24,7 +24,7 @@ fn start_logs() {
 }
 
 async fn serve(desk: Arc<dyn Desk>, overlay: Arc<OverlayHost>, runner: Rc<dyn SessionRunner>) -> i32 {
-    let (input, output) = match _native::take_stdio() {
+    let (input, output) = match desksurf_native::take_stdio() {
         Ok(pipes) => pipes,
         Err(error) => {
             eprintln!("desksurf: {error}");
@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     };
     let desk: Arc<dyn Desk> = Arc::new(RealDesk);
     let overlay = Arc::new(OverlayHost::new(desk.clone(), host_overlay_enabled()));
-    _native::tools::set_presenter(Some(overlay.clone()));
+    desksurf_native::tools::set_presenter(Some(overlay.clone()));
     let runner = Rc::new(session::Runner::new(desk.clone(), overlay.clone()));
     let code = if std::env::args().skip(1).eq(["--desktop-worker"]) {
         LocalSet::new().block_on(&runtime, serve(desk, overlay, runner))

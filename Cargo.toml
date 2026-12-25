@@ -4,10 +4,6 @@ version = "1.2.1"
 license = "MIT"
 edition = "2021"
 
-[lib]
-name = "_native"
-crate-type = ["cdylib", "rlib"]
-
 [[bin]]
 name = "desksurf-core"
 path = "src/main.rs"

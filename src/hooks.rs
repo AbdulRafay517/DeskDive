@@ -211,12 +211,6 @@ pub(crate) fn abort_decision() {
     }
 }
 
-pub(crate) fn reset_gate() {
-    let mut s = state();
-    s.gate.reset();
-    s.events.clear();
-}
-
 pub(crate) fn set_agent_control(enabled: bool) {
     let _admission = INPUT_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = state();

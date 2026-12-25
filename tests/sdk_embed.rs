@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use _native::core::sdk::{self, Kind, SdkError};
+use desksurf_native::core::sdk::{self, Kind, SdkError};
 use pyo3::prelude::*;
 use serde_json::json;
 
@@ -110,7 +110,7 @@ fn both_wrappers_load() {
 #[test]
 #[ignore = "started by python_starts_while_the_control_channel_is_being_read"]
 fn read_the_control_channel_and_start_python() {
-    let (input, _output) = _native::take_stdio().unwrap();
+    let (input, _output) = desksurf_native::take_stdio().unwrap();
     let (first, read) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(input).lines() {

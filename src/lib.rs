@@ -9,7 +9,6 @@ mod hooks;
 mod input;
 mod ink;
 mod overlay;
-mod py;
 pub mod tools;
 mod uia;
 
