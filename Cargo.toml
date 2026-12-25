@@ -48,6 +48,7 @@ windows-capture = "2.0.1"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 uiautomation = "0.26"
 webrtc-vad = "0.4"
+rmcp = { version = "3.17", default-features = false, features = ["transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 
 [dev-dependencies]

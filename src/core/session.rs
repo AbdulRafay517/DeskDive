@@ -14,6 +14,7 @@ use tokio::time::sleep;
 
 use super::agent::Agent;
 use super::audio::Mic;
+use super::browser;
 use super::brain::{load_sdk, make_brain, Brain};
 use super::control::{supervise, LocalFuture, SessionControl, SessionError, SessionResult, SessionRunner};
 use super::desk::Desk;
@@ -155,11 +156,6 @@ fn log_model(settings: &Settings) {
     log::info(LOG, "model selected", fields);
 }
 
-async fn connect_browser(_url: Option<&str>) -> Option<Rc<dyn Browser>> {
-    log::info(LOG, "browser tools off", json!({}));
-    None
-}
-
 /// Starts the native stack and finds out which tools this machine has.
 async fn prepare(settings: &Settings, ctx: ToolContext) -> Result<ToolContext, SessionError> {
     ctx.on_desk(|desk| desk.start()).await?.map_err(|error| SessionError::failed("RuntimeError", error))?;
@@ -167,7 +163,7 @@ async fn prepare(settings: &Settings, ctx: ToolContext) -> Result<ToolContext, S
         log::error(LOG, "failed to load start apps", json!({"exc": error}));
         Vec::new()
     });
-    let browser = connect_browser(settings.browser_mcp_url.as_deref()).await;
+    let browser = browser::connect(settings.browser_mcp_url.as_deref()).await.map(|bridge| Rc::new(bridge) as Rc<dyn Browser>);
     let helpers = ctx.desk.helpers();
     let elevated = ctx.desk.is_elevated();
     let powershell = ctx.desk.has_powershell() && !elevated;

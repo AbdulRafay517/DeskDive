@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 pub mod agent;
 pub mod audio;
 pub mod brain;
+pub mod browser;
 pub mod control;
 pub mod desk;
 pub mod dispatch;
