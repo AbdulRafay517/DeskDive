@@ -28,6 +28,8 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 // Two frames are compared cell by cell on this grid: 20x20 px cells on a 1280x720 frame.
 const GRID: (u32, u32) = (64, 36);
 const CELL_DELTA: u8 = 24;
+// Dark or dimmed screens change by less. Up to CHANGED_CELLS such cells are noise.
+const FAINT_DELTA: u8 = 12;
 // A spinner, caret or the cursor stays at or below this many cells; a new button or dialog does not.
 const CHANGED_CELLS: usize = 6;
 const MAX_EDGE: u32 = STORED_EDGE;
@@ -507,8 +509,14 @@ pub(crate) fn region_luma(left: i32, top: i32, right: i32, bottom: i32) -> Optio
     (n > 0).then(|| sum / n as f32 / 255.0)
 }
 
+fn cells_over(delta: u8, a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > delta).count()
+}
+
+// How many cells differ. Faint differences count only when they cover more than a caret or spinner would.
 fn count_changed(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > CELL_DELTA).count()
+    let faint = cells_over(FAINT_DELTA, a, b);
+    if faint > CHANGED_CELLS { faint } else { cells_over(CELL_DELTA, a, b) }
 }
 
 pub(crate) fn grid_luma(rgb: &[u8], width: u32, height: u32, cols: u32, rows: u32) -> Vec<u8> {
@@ -586,23 +594,33 @@ struct Settle {
     after_ms: f64,
     still_ms: f64,
     still_since: f64,
+    ignored_cells: usize,
+    reacted: bool,
 }
 
 impl Settle {
     fn new(after_ms: f64, still_ms: f64, now_ms: f64) -> Self {
-        Self { after_ms, still_ms, still_since: now_ms }
+        Self { after_ms, still_ms, still_since: now_ms, ignored_cells: CHANGED_CELLS, reacted: false }
+    }
+
+    // From here on, the smallest change counts as the reaction.
+    fn accept_any_change(&mut self) {
+        self.ignored_cells = 0;
     }
 
     fn has_reacted(&self, composed_ms: f64, vs_baseline: usize) -> bool {
-        composed_ms > self.after_ms && vs_baseline > CHANGED_CELLS
+        composed_ms > self.after_ms && vs_baseline > self.ignored_cells
     }
 
     // Takes the newest frame, with how many cells differ from the baseline and from the screen as it last moved.
     fn observe(&mut self, composed_ms: f64, vs_baseline: usize, vs_previous: usize, now_ms: f64) -> bool {
-        if vs_previous > CHANGED_CELLS {
+        let reacted = self.has_reacted(composed_ms, vs_baseline);
+        // A reaction can start too small to count as movement: the first frame of a fade.
+        if vs_previous > CHANGED_CELLS || (reacted && !self.reacted) {
             self.still_since = now_ms;
         }
-        self.has_reacted(composed_ms, vs_baseline) && now_ms - self.still_since >= self.still_ms
+        self.reacted = reacted;
+        reacted && now_ms - self.still_since >= self.still_ms
     }
 }
 
@@ -626,13 +644,21 @@ impl Motion {
     }
 }
 
-fn wait_for_reaction(after_ms: f64, baseline: &[u8], still_ms: f64, timeout_ms: f64) -> Result<(Arc<Shot>, bool), String> {
+fn wait_for_reaction(
+    after_ms: f64,
+    baseline: &[u8],
+    still_ms: f64,
+    timeout_ms: f64,
+    mut patience_ms: f64,
+) -> Result<(Arc<Shot>, bool), String> {
     let started = qpc_ms();
-    let deadline = started + timeout_ms;
+    let mut deadline = started + timeout_ms;
     let mut settle = Settle::new(after_ms, still_ms, started);
     let mut motion = Motion::new(baseline);
+    let mut extended = false;
     let mut seen = 0;
     let mut vs_baseline = 0;
+    let mut plain_vs_baseline = 0;
     loop {
         let slot = ensure_session(&mut lock(&SESSION))?;
         let delivered = lock(&slot.raw).stamp.seq;
@@ -659,26 +685,43 @@ fn wait_for_reaction(after_ms: f64, baseline: &[u8], still_ms: f64, timeout_ms: 
         if shot.stamp.seq != seen {
             vs_previous = motion.cells_moved(&shot.grid);
             vs_baseline = count_changed(baseline, &shot.grid);
+            plain_vs_baseline = cells_over(CELL_DELTA, baseline, &shot.grid);
         }
-        if settle.observe(shot.stamp.composed_ms, vs_baseline, vs_previous, now) {
-            return Ok((shot, true));
+        // Moving the mouse to a target alone causes faint changes, so before the time limit only a plain one is a reaction.
+        let reaction = if extended { vs_baseline } else { plain_vs_baseline };
+        if settle.observe(shot.stamp.composed_ms, reaction, vs_previous, now) {
+            return Ok((shot, vs_baseline > CHANGED_CELLS));
         }
         // Out of time: hand over the newest frame, but only once every frame already delivered has been processed.
         if now >= deadline && (shot.stamp.seq >= delivered || expired) {
-            let changed = settle.has_reacted(shot.stamp.composed_ms, vs_baseline);
-            return Ok((shot, changed));
+            let is_new = shot.stamp.composed_ms > after_ms;
+            if patience_ms > 0.0 && !(is_new && vs_baseline > 0) {
+                deadline = now + std::mem::take(&mut patience_ms);
+                extended = true;
+                settle.accept_any_change();
+                continue;
+            }
+            return Ok((shot, is_new && vs_baseline > CHANGED_CELLS));
         }
         seen = shot.stamp.seq;
     }
 }
 
 /// Waits for the screen to react to an action sent at after_ms and then hold still. Returns the newest frame and
-/// whether it differs from the baseline.
+/// whether it differs from the baseline. While nothing at all has changed, waits up to patience_ms beyond timeout_ms.
 #[pyfunction]
-#[pyo3(signature = (after_ms, baseline, still_ms = 200, timeout_ms = 700))]
-pub fn await_screen(py: Python<'_>, after_ms: f64, baseline: &Frame, still_ms: u32, timeout_ms: u32) -> PyResult<(Frame, bool)> {
+#[pyo3(signature = (after_ms, baseline, still_ms = 200, timeout_ms = 700, patience_ms = 0))]
+pub fn await_screen(
+    py: Python<'_>,
+    after_ms: f64,
+    baseline: &Frame,
+    still_ms: u32,
+    timeout_ms: u32,
+    patience_ms: u32,
+) -> PyResult<(Frame, bool)> {
     py.detach(|| {
-        let (shot, changed) = wait_for_reaction(after_ms, &baseline.grid, still_ms.into(), timeout_ms.into())?;
+        let (shot, changed) = 
+            wait_for_reaction(after_ms, &baseline.grid, still_ms.into(), timeout_ms.into(), patience_ms.into())?;
         Ok((shot.frame(MAX_EDGE, QUALITY)?, changed))
     })
     .map_err(|e: String| PyRuntimeError::new_err(e))
@@ -723,6 +766,18 @@ mod tests {
     }
 
     #[test]
+    fn faint_changes_count_once_they_cover_more_than_a_caret() {
+        let a = vec![20u8; 64 * 36];
+        let mut b = a.clone();
+        b[..6].fill(33);
+        assert_eq!(count_changed(&a, &b), 0);
+        b[..18].fill(33);
+        assert_eq!(count_changed(&a, &b), 18);
+        b.fill(32); // delta 12: still noise, however much of the screen it covers
+        assert_eq!(count_changed(&a, &b), 0);
+    }
+
+    #[test]
     fn grid_luma_supports_the_64x36_grid() {
         let rgb = vec![200u8; 128 * 72 * 3];
         assert_eq!(grid_luma(&rgb, 128, 72, 64, 36).len(), 64 * 36);
@@ -754,6 +809,18 @@ mod tests {
     }
 
     #[test]
+    fn a_late_reaction_may_be_small_but_must_hold_still_from_when_it_starts() {
+        let mut s = Settle::new(1000.0, 200.0, 1000.0);
+        assert!(!s.observe(1050.0, 1, 1, 1700.0));
+        s.accept_any_change();
+        assert!(!s.observe(1050.0, 0, 0, 1710.0));
+        assert!(!s.observe(1750.0, 1, 1, 1760.0)); // the first frame of a fade
+        assert!(!s.observe(1800.0, 30, 30, 1810.0));
+        assert!(!s.observe(1800.0, 30, 0, 2000.0));
+        assert!(s.observe(1800.0, 30, 0, 2011.0));
+    }
+
+    #[test]
     fn mip_level_keeps_the_long_edge_at_or_above_the_stored_edge() {
         assert_eq!(mip_level(3840, 2400, 1280), 1); // 1920x1200
         assert_eq!(mip_level(5120, 2880, 1280), 2); // 1280x720
@@ -780,9 +847,9 @@ mod tests {
     #[test]
     fn a_slow_fade_counts_as_movement() {
         let mut motion = Motion::new(&[0; 100]);
-        // 15 a frame: too little to see from one frame to the next, plain to see over two.
-        let moved: Vec<bool> = (1u8..=6).map(|i| motion.cells_moved(&[i * 15; 100]) > CHANGED_CELLS).collect();
+        // 8 a frame: too little to see from one frame to the next, plain to see over two.
+        let moved: Vec<bool> = (1u8..=6).map(|i| motion.cells_moved(&[i * 8; 100]) > CHANGED_CELLS).collect();
         assert_eq!(moved, [false, true, false, true, false, true]);
-        assert_eq!(motion.cells_moved(&[90; 100]), 0);
+        assert_eq!(motion.cells_moved(&[48; 100]), 0);
     }
 }

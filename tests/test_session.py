@@ -83,8 +83,10 @@ def _fake_capture(monkeypatch: pytest.MonkeyPatch, jpeg: bytes, *, changed: bool
     """Returns the await_screen calls. The screen before an action is b"baseline"; the one after it is jpeg."""
     awaited: list[tuple] = []
 
-    def await_screen(after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int) -> tuple[FrameLike, bool]:
-        awaited.append((after_ms, baseline.jpeg, still_ms, timeout_ms))
+    def await_screen(
+        after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int, patience_ms: int,
+    ) -> tuple[FrameLike, bool]:
+        awaited.append((after_ms, baseline.jpeg, still_ms, timeout_ms, patience_ms))
         return fake_frame(jpeg, cells=40 if changed else 0), changed
 
     native = SimpleNamespace(capture_frame=lambda: fake_frame(b"baseline"), await_screen=await_screen, now_ms=lambda: 5.0)
@@ -249,8 +251,14 @@ def _image(response: types.FunctionResponse) -> bytes | None:
 def test_screen_after_uses_await_screen(monkeypatch: pytest.MonkeyPatch) -> None:
     awaited = _fake_capture(monkeypatch, b"after")
     response = _respond(monkeypatch, "click", {"ok": True})
-    assert awaited == [(5.0, b"baseline", 200, 700)]
+    assert awaited == [(5.0, b"baseline", 200, 700, 800)]
     assert _image(response) == b"after" and response.response == {"ok": True}
+
+
+def test_a_command_gets_no_extra_time_to_show_on_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    awaited = _fake_capture(monkeypatch, b"after")
+    _respond(monkeypatch, "run_powershell", {"exit_code": 0})
+    assert awaited == [(5.0, b"baseline", 200, 700, 0)]
 
 
 def test_unchanged_screen_is_reported_to_the_live_model(monkeypatch: pytest.MonkeyPatch) -> None:

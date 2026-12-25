@@ -21,6 +21,7 @@ _MARK_S = 8.0
 _WAIT_MAX_S = 4.0
 _WAIT_HARD_MAX_S = 10.0
 STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
+PATIENCE_MS = 800  # how much longer to wait while nothing at all has changed: a busy app can take over a second to react
 _RAYCAST_OPEN_MS = 350  # longest wait for Raycast's window, which must be there before it takes typing
 _RAYCAST_RESULTS_MS = 750  # and for the results of what was typed
 _RAYCAST_STILL_MS = 500  # they arrive in parts, and Enter runs whatever is on top
@@ -565,6 +566,10 @@ def shows_on_screen(name: str) -> bool:
     """Whether a tool's effect is expected on the desktop, so that an unchanged screen says something about it."""
     # The overlay is left out of screen captures. A command answers with its output, and wait reports on its own.
     return name not in _OBSERVES | _DRAWS | {"wait", "run_powershell", "request_confirmation"}
+
+
+def patience_ms(name: str, result: Result) -> int:
+    return PATIENCE_MS if shows_on_screen(name) and not result.get("error") else 0
 
 
 def label_unchanged(name: str, result: Result, before: FrameLike | None, after: FrameLike) -> Result:

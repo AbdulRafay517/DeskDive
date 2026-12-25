@@ -29,6 +29,7 @@ from desksurf.tools import (
     dispatch,
     label_unchanged,
     only_observes,
+    patience_ms,
     shows_on_screen,
 )
 
@@ -332,6 +333,7 @@ class Agent:
         # long enough to show. Calls that show nothing leave these alone, so the action before them is still awaited.
         before: FrameLike | None = None
         sent_ms = ready_at = 0.0
+        patience = 0
         while (call := await calls.get()) is not None:
             if not outcomes:
                 self._working = True
@@ -343,7 +345,7 @@ class Agent:
             if stop_reason is None:
                 if last_ran is not None and not only_observes(call.name) and not only_observes(last_ran.name):
                     if last_ran.name == "type_text":
-                        await self._await_screen(before, sent_ms, ready_at)  # suggestions and search results follow the text
+                        await self._await_screen(before, sent_ms, ready_at, patience)  # suggestions and search results follow the text
                     else:
                         await asyncio.sleep(_BATCH_STEP_S)
                 if _needs_screen_before(call.name):
@@ -385,6 +387,7 @@ class Agent:
             last_ran = call
             if settle_s:
                 ready_at = time.monotonic() + settle_s
+                patience = patience_ms(call.name, result)
             if result.get("error"):
                 stop_reason = f"earlier tool {call.name} failed"
             elif call.name == "request_confirmation" and not result.get("approved"):
@@ -393,15 +396,15 @@ class Agent:
                 stop_reason = self._interrupted_batch()
 
         if last_ran is not None:
-            await self._show_result(outcomes, last_ran, before, sent_ms, ready_at)
+            await self._show_result(outcomes, last_ran, before, sent_ms, ready_at, patience)
         return outcomes
 
     async def _show_result(
-        self, outcomes: list[Outcome], last_ran: Call, before: FrameLike | None, sent_ms: float, ready_at: float,
+        self, outcomes: list[Outcome], last_ran: Call, before: FrameLike | None, sent_ms: float, ready_at: float, patience: int,
     ) -> None:
         """Attach the screen as the last call to run left it, once it has settled."""
         ended = time.monotonic()
-        frame, changed = await self._await_screen(before, sent_ms, ready_at)
+        frame, changed = await self._await_screen(before, sent_ms, ready_at, patience)
         logger.info("screen settled", extra={
             "tool": last_ran.name, "settle_ms": round((time.monotonic() - ended) * 1000), "changed": changed,
         })
@@ -426,14 +429,21 @@ class Agent:
         self._seen = await self._capture() or self.ctx.frame
         return self._seen.jpeg if self._seen else None
 
-    async def _await_screen(self, before: FrameLike | None, sent_ms: float, ready_at: float) -> tuple[FrameLike | None, bool]:
-        """The screen once it has reacted to an action and held still, or at ready_at, and whether it changed."""
+    async def _await_screen(
+        self, before: FrameLike | None, sent_ms: float, ready_at: float, patience: int,
+    ) -> tuple[FrameLike | None, bool]:
+        """The screen once it has reacted to an action and held still, or at ready_at, and whether it changed.
+
+        A screen on which nothing has changed by ready_at gets up to patience milliseconds more.
+        """
         left_s = max(0.0, ready_at - time.monotonic())
         if before is None:
             await asyncio.sleep(left_s)
             return await self._capture(), False
         try:
-            frame, changed = await self.ctx.to_thread(_native.await_screen, sent_ms, before, STILL_MS, round(left_s * 1000))
+            frame, changed = await self.ctx.to_thread(
+                _native.await_screen, sent_ms, before, STILL_MS, round(left_s * 1000), patience,
+            )
         except RuntimeError:
             logger.warning("waiting for the screen failed", exc_info=True)
             return None, False

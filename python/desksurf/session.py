@@ -39,6 +39,7 @@ from desksurf.tools import (
     label_unchanged,
     only_observes,
     optional_declarations,
+    patience_ms,
     runs_in_background,
     shows_on_screen,
 )
@@ -338,7 +339,7 @@ async def _screen_before(name: str, ctx: ToolContext) -> FrameLike | None:
         return None
 
 
-async def _screen_after(ctx: ToolContext, before: FrameLike | None, sent_ms: float) -> FrameLike | None:
+async def _screen_after(ctx: ToolContext, before: FrameLike | None, sent_ms: float, patience: int) -> FrameLike | None:
     """The screen once it has reacted to a call and held still."""
     # Measured on gemini-4-live: frames streamed while a call is pending do reach the model, but at one frame a second
     # the newest can predate the action. This one is taken after the action has settled, so the model judges the step
@@ -347,7 +348,9 @@ async def _screen_after(ctx: ToolContext, before: FrameLike | None, sent_ms: flo
         if before is None:
             frame = await ctx.to_thread(_native.capture_frame)
         else:
-            frame, _ = await ctx.to_thread(_native.await_screen, sent_ms, before, STILL_MS, _SETTLE_MS)
+            frame, _ = await ctx.to_thread(
+                _native.await_screen, sent_ms, before, STILL_MS, _SETTLE_MS, patience,
+            )
     except RuntimeError:
         logger.warning("frame capture after tool failed", exc_info=True)
         return None
@@ -364,7 +367,7 @@ async def _with_screen(
     name: str, result: dict[str, object], ctx: ToolContext, before: FrameLike | None, sent_ms: float,
 ) -> tuple[dict[str, object], list[types.FunctionResponsePart] | None]:
     """A call's result and the screenshot to send with it."""
-    frame = await _screen_after(ctx, before, sent_ms)
+    frame = await _screen_after(ctx, before, sent_ms, patience_ms(name, result))
     if frame is None:
         return result, None
     image = types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg")

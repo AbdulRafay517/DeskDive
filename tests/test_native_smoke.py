@@ -207,6 +207,27 @@ def test_await_screen_returns_the_screen_after_a_change(window: tk.Toplevel) -> 
     assert shade > 235 if is_dark else shade < 20
 
 
+def test_await_screen_waits_longer_only_while_nothing_has_changed(window: tk.Toplevel) -> None:
+    _native.start()
+    time.sleep(0.3)
+    left, top, size = 200, 200, 600
+    is_dark = _shade_at(_native.capture_frame(), left + size // 2, top + size // 2) < 128
+    window.geometry(f"{size}x{size}+{left}+{top}")
+    window.configure(bg="#ffffff" if is_dark else "#000000")
+    window.update()
+    before = _native.capture_frame()
+    started = time.perf_counter()
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(_native.await_screen, _native.now_ms(), before, 200, 200, 4000)
+        time.sleep(0.8)  # well after the time limit
+        window.deiconify()
+        while not waiting.done():
+            window.update()
+            time.sleep(0.005)
+    assert waiting.result()[1] is True
+    assert time.perf_counter() - started < 3.0  # the reaction ends the wait, not the end of the extra time
+
+
 @pytest.mark.manual
 def test_capture_lag_is_under_150_ms(window: tk.Toplevel) -> None:
     # From a window changing colour to await_screen handing over a frame that shows it.

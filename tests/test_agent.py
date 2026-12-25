@@ -61,8 +61,10 @@ def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dic
     def capture_frame() -> FrameLike:
         return fake_frame(jpeg, seq=next(seqs), cells=calls["cells"])
 
-    def await_screen(after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int) -> tuple[FrameLike, bool]:
-        calls["awaited"].append((after_ms, baseline.seq, still_ms, timeout_ms))
+    def await_screen(
+        after_ms: float, baseline: FrameLike, still_ms: int, timeout_ms: int, patience_ms: int,
+    ) -> tuple[FrameLike, bool]:
+        calls["awaited"].append((after_ms, baseline.seq, still_ms, timeout_ms, patience_ms))
         after = fake_frame(jpeg, seq=next(seqs), cells=40 if calls["changed"] else calls["cells"])
         return after, calls["changed"]
 
@@ -626,9 +628,9 @@ def test_unchanged_screen_is_reported_to_the_model(monkeypatch: pytest.MonkeyPat
     native["changed"] = False
     brain, _ = _run_steps(monkeypatch, [[CLICK]], _ctx())
     assert _results(brain) == [[("click", {"ok": True, "screen": "unchanged"}, b"after")]]
-    [(_, baseline, still_ms, timeout_ms)] = native["awaited"]
+    [(_, baseline, still_ms, timeout_ms, patience_ms)] = native["awaited"]
     assert baseline == 2  # the frame captured just before the click, after the one sent with the request
-    assert still_ms == 200 and 600 <= timeout_ms <= 700
+    assert still_ms == 200 and 600 <= timeout_ms <= 700 and patience_ms == 800
 
 
 def test_changed_screen_result_is_not_labelled(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -651,14 +653,17 @@ def test_shell_result_does_not_wait_for_the_screen(monkeypatch: pytest.MonkeyPat
     assert native["awaited"] == []
 
 
-def test_a_failed_action_is_not_labelled_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    _fake_native(monkeypatch)["changed"] = False
+def test_a_failed_action_is_not_labelled_unchanged_or_waited_for_longer(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = _fake_native(monkeypatch)
+    native["changed"] = False
+    monkeypatch.setattr(agent_mod, "_SETTLE_S", 0.7)
 
     async def dispatch(*_: Any) -> dict[str, Any]:
         return {"error": "blocked"}
 
     monkeypatch.setattr(agent_mod, "dispatch", dispatch)
     assert _act(Agent(FakeBrain(None), _ctx()), CLICK)[0].result == {"error": "blocked"}
+    assert [patience for *_, patience in native["awaited"]] == [0]
 
 
 def test_a_skipped_call_does_not_move_the_baseline_of_the_action_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -678,7 +683,7 @@ def test_a_skipped_call_does_not_move_the_baseline_of_the_action_before_it(monke
 
     _act(agent, CLICK, ENTER)
     assert dispatched == ["click"]
-    assert [baseline for _, baseline, _, _ in native["awaited"]] == [1]
+    assert [baseline for _, baseline, *_ in native["awaited"]] == [1]
 
 
 def test_a_new_request_is_sent_with_a_fresh_capture(monkeypatch: pytest.MonkeyPatch) -> None:
