@@ -119,9 +119,9 @@ fn ratio(a: &str, b: &str) -> f64 {
 fn matching(a: &[char], b: &[char]) -> usize {
     let (mut start_a, mut start_b, mut size) = (0, 0, 0);
     let mut runs = vec![0; b.len() + 1]; // runs[j + 1]: length of the common run ending at a[i], b[j]
-    for i in 0..a.len() {
+    for (i, letter) in a.iter().enumerate() {
         for j in (0..b.len()).rev() {
-            runs[j + 1] = if a[i] == b[j] { runs[j] + 1 } else { 0 };
+            runs[j + 1] = if *letter == b[j] { runs[j] + 1 } else { 0 };
         }
         for (j, &run) in runs[1..].iter().enumerate() {
             if run > size {
