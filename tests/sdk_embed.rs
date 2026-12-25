@@ -2,7 +2,9 @@
 //! development guide.
 
 use std::ffi::CString;
-use std::time::Duration;
+use std::io::{BufRead, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use _native::core::sdk::{self, Kind, SdkError};
 use pyo3::prelude::*;
@@ -103,4 +105,42 @@ fn both_wrappers_load() {
     sdk::Wrapper::live("key").unwrap();
     let error = sdk::Wrapper::generate("key", "gemini-4-hydrogen", "not json").err().unwrap();
     assert_eq!(error.kind, Kind::Runtime);
+}
+
+#[test]
+#[ignore = "started by python_starts_while_the_control_channel_is_being_read"]
+fn read_the_control_channel_and_start_python() {
+    let (input, _output) = _native::take_stdio().unwrap();
+    let (first, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(input).lines() {
+            let _ = first.send(line);
+        }
+    });
+    read.recv().unwrap().unwrap();
+    sdk::start().unwrap();
+    std::process::exit(7);
+}
+
+/// Python looks at the standard handles when it starts. Windows makes that wait for a read of the same pipe to end.
+#[test]
+fn python_starts_while_the_control_channel_is_being_read() {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "read_the_control_channel_and_start_python"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "hello").unwrap();
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break Some(status),
+            None if start.elapsed() > Duration::from_secs(30) => break None,
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let _ = child.kill();
+    assert_eq!(status.and_then(|status| status.code()), Some(7));
 }
