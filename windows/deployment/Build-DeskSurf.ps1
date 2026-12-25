@@ -15,13 +15,13 @@ $python = (Resolve-Path -LiteralPath $BuildPython).ProviderPath
 $embeddedZip = (Resolve-Path -LiteralPath $EmbeddedPythonZip).ProviderPath
 # Velopack release directory. It may already hold earlier releases, which vpk uses to build delta updates.
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$projectVersion = ([regex]::Match((Get-Content -Raw (Join-Path $source 'pyproject.toml')), '(?m)^version = "([^"]+)"')).Groups[1].Value
+$projectVersion = ([regex]::Match((Get-Content -Raw (Join-Path $source 'python\pyproject.toml')), '(?m)^version = "([^"]+)"')).Groups[1].Value
 if (-not $Version) {
     $Version = $projectVersion
 }
 # Test builds carry a pre-release suffix (1.2.3-rc.1); the core version must match the source.
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$' -or $Version.Split('-')[0] -ne $projectVersion) {
-    throw "Version $Version does not match pyproject.toml version $projectVersion."
+    throw "Version $Version does not match python/pyproject.toml version $projectVersion."
 }
 
 function Invoke-BuildCommand {
@@ -62,12 +62,13 @@ try {
 
     # The worker links against this Python, and loads the same version from the folder it is started in.
     $env:PYO3_PYTHON = $python
-    Invoke-BuildCommand 'cargo' @('build', '--release', '--locked', '--bin', 'desksurf-core', '--target-dir', (Join-Path $source 'target'))
-    Copy-Item -LiteralPath (Join-Path $source 'target\release\desksurf-core.exe') -Destination $runtime
+    Invoke-BuildCommand 'cargo' @('build', '--release', '--locked', '--bin', 'desksurf-core', '--manifest-path', (Join-Path $source 'worker\Cargo.toml'),
+        '--target-dir', (Join-Path $source 'worker\target'))
+    Copy-Item -LiteralPath (Join-Path $source 'worker\target\release\desksurf-core.exe') -Destination $runtime
 
     $sitePackages = Join-Path $runtime 'Lib\site-packages'
     $pipArguments = @('-I', '-m', 'pip', '--isolated', 'install', '--only-binary=:all:',
-        '--target', $sitePackages, '--report', (Join-Path $staging 'python-dependencies.json'), $source)
+        '--target', $sitePackages, '--report', (Join-Path $staging 'python-dependencies.json'), (Join-Path $source 'python'))
     if ($Wheelhouse) {
         $pipArguments += @('--no-index', '--find-links', (Resolve-Path -LiteralPath $Wheelhouse).ProviderPath)
     }

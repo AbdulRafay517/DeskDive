@@ -23,7 +23,7 @@ DeskSurf.App.exe (C#, WinUI 3)                 desksurf-core.exe --desktop-worke
 ```
 
 - **Windows app** (`windows/DeskSurf.App`). A WinUI 3 tray app. It renders all desktop overlays (the activity indicator, freehand replies and notices, screen annotations, and confirmation prompts) in WinUI 3 from worker state and overlay messages while staying click-through and excluded from screen capture, registers the global start-agent shortcut, stores settings and keys (keys are encrypted with `ProtectedData` for the current user), and starts the worker from its bundled runtime. It talks to the worker over a line-delimited JSON protocol on stdin and stdout. Velopack handles install, update and uninstall.
-- **Worker** (`src`, crate `desksurf_native`, program `desksurf-core`). Everything else. `src/core` holds the protocol, settings, logging, session control, the tool registry, the prompt, the agent loop, model history, the microphone, the live session and the browser bridge. `src/tools` executes the tools the model calls and checks their arguments before anything is touched. The modules beside them do the desktop driving: they capture the screen, detect changes in it, inject mouse and keyboard input, list and focus windows, start apps, query UI Automation, run low-level hooks (including confirmation `Enter`/`Esc` decisions), and draw the native click-through GDI overlay when the Windows app does not. Every injected input passes through the **gate**, a state machine that blocks agent input while the user is active and turns a double <kbd>Esc</kbd> into a cancel.
+- **Worker** (`worker`, crate `desksurf_native`, program `desksurf-core`). Everything else: the model session, tools, voice, the browser bridge and driving the desktop. Every injected input passes through the **gate**, a state machine that blocks agent input while the user is active and turns a double <kbd>Esc</kbd> into a cancel.
 - **SDK wrappers** (`python/desksurf_sdk`). Thin classes around the OpenAI and Gemini Python SDKs: open a connection, send, receive, close. The worker loads the bundled Python into its own process and awaits their methods. No history, retries or decisions belong here, and no SDK type leaves it.
 
 A session runs on one thread as asynchronous tasks. Blocking desktop calls run on other threads through `SessionControl::run_blocking`, which refuses new ones once the user has taken control back. However a session ends, also by a panic, `control::supervise` hands the desktop back.
@@ -37,21 +37,42 @@ Two rules shape most of the code:
 
 ## Repository layout
 
+Each language has a folder of its own, with its manifest, sources and tests.
+
 | Path | Contents |
 | --- | --- |
-| `src/core/` | The worker: protocol, sessions, agent, models, voice, browser bridge |
-| `src/tools/` | Executes the tools the model calls |
-| `src/*.rs` | Desktop driving: capture, input, hooks, UI Automation, native overlay |
-| `python/desksurf_sdk/` | Wrappers around the OpenAI and Gemini SDKs |
-| `tests/*.rs` | Tests of the built worker, of the embedded Python and, marked `ignored`, of a real desktop |
-| `tests/sdk/` | Pytest suite of the SDK wrappers |
-| `tests/golden/` | Tool declarations, instructions and other outputs that must not change by accident |
-| `windows/DeskSurf.App/` | WinUI 3 tray app |
+| `worker/` | The worker (Rust): `src/`, and `tests/` with tests of the built program, of the embedded Python and, marked `ignored`, of a real desktop |
+| `worker/tests/golden/` | Tool declarations, instructions and other outputs that must not change by accident |
+| `python/` | The SDK wrappers: `desksurf_sdk/`, one module per provider, and `tests/` |
+| `windows/DeskSurf.App/` | The WinUI 3 tray app (C#) |
 | `windows/deployment/` | `Build-DeskSurf.ps1`, which builds the Velopack installer, and `make_icon.py`, which regenerates the app icon and the README image |
 | `.github/workflows/` | CI and release pipelines |
 | `docs/` | User and developer documentation |
 
-A change to a tool declaration or to the prompt also changes a file in `tests/golden/`: update it in the same commit, so that the review shows what the model will read.
+### Worker
+
+A module of `worker/src` uses only the ones below it in this table. `settings.rs` is plain data that any of them may read.
+
+| Module | Contents | Add here |
+| --- | --- | --- |
+| `protocol.rs` | The JSON protocol with the Windows app | A new command or event |
+| `session/` | One session: start, `control` (who may act), `dispatch` (runs a tool call), `agent/` (standard backend), `live/` (Gemini Live) | A new kind of session |
+| `voice/` | Microphone, speech detection, transcription | Another way to hear the user |
+| `model/` | Model history and requests, one file per provider; `sdk` calls Python; `prompt` | A new model provider |
+| `tools/` | The tools: declarations (`tools.json`, `registry`), argument checks (`args`), what they do (`mod`), `shell`, `apps`, `browser`, and `desk`, the desktop as a trait that tests can replace | A new tool |
+| `support/` | Logging, JSON, base64 | Small helpers without any knowledge of DeskSurf |
+| `desktop/` | Seeing and driving the desktop: `capture`, `input`, `hooks`, `gate`, `uia`, `window`, `system`, `overlay/` | A new Windows API |
+
+A change to a tool declaration or to the prompt also changes a file in `worker/tests/golden/`: update it in the same commit, so that the review shows what the model will read.
+
+### Windows app
+
+| Folder | Contents |
+| --- | --- |
+| `Overlay/` | Status indicator, captions, marks and confirmation prompts |
+| `Settings/` | Settings and setup windows, the settings store, the model list |
+| `Shell/` | Tray icon and global shortcut |
+| top level | Program start, the connection to the worker, updates |
 
 ## Set up a development environment
 
@@ -69,7 +90,7 @@ git clone https://github.com/AbdulRafay517/DeskSurf.git
 cd DeskSurf
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e .[dev]
+python -m pip install -e ./python[dev]
 ```
 
 The worker loads Python into its own process. Tell it where that Python and its packages are; the installed app needs none of this, because there Python sits beside the worker.
@@ -87,7 +108,7 @@ Run a session in the terminal, with settings from environment variables:
 
 ```powershell
 $env:OPENAI_API_KEY = '...'
-cargo run --release
+cargo run --release --manifest-path worker\Cargo.toml
 ```
 
 Logs go to stderr as JSON lines. Press <kbd>Esc</kbd> twice or <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop.
@@ -101,16 +122,19 @@ dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64
 ## Run tests and linters
 
 ```powershell
+cd worker
 cargo test --locked
 cargo clippy --locked
-python -m pytest              # the SDK wrappers
-ruff check python tests
+cd ..
+python -m pytest python       # the SDK wrappers
+ruff check python
 dotnet build windows\DeskSurf.App\DeskSurf.App.csproj -c Release -p:Platform=x64 -warnaserror
 ```
 
 CI runs all of these on every pull request. The tests below need a real desktop. They move the mouse, type and open small windows, so leave the PC alone while they run:
 
 ```powershell
+cd worker
 cargo test --release --locked --test desktop_smoke -- --ignored --test-threads=1
 ```
 
@@ -131,7 +155,7 @@ You also need:
     -Version 1.0.0-rc.1
 ```
 
-`-Version` defaults to the version in `pyproject.toml`. A pre-release suffix is allowed, but the core version must match `pyproject.toml`. `-Wheelhouse` points pip at a folder of cached wheels for offline builds; it must also hold `setuptools`, which packs the SDK wrappers.
+`-Version` defaults to the version in `python/pyproject.toml`. A pre-release suffix is allowed, but the core version must match it. `-Wheelhouse` points pip at a folder of cached wheels for offline builds; it must also hold `setuptools`, which packs the SDK wrappers.
 
 The output folder holds:
 
@@ -156,8 +180,8 @@ DeskSurf follows [Semantic Versioning](https://semver.org).
 
 The version lives in three files, which must agree:
 
-- `pyproject.toml` (`version`), the source of truth the build checks
-- `Cargo.toml` (`version`), plus the matching entry in `Cargo.lock`
+- `python/pyproject.toml` (`version`), the source of truth the build checks
+- `worker/Cargo.toml` (`version`), plus the matching entry in `worker/Cargo.lock`
 - `windows/DeskSurf.App/DeskSurf.App.csproj` (`<Version>`), used for local builds; release builds take the version from the tag
 
 ### Changelog
