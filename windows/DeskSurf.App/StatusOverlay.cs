@@ -50,6 +50,7 @@ internal sealed class StatusOverlay : Window
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
         OverlayWindow.KeepRestored(AppWindow, presenter);
+        OverlayWindow.RefuseCloseRequests(AppWindow);
         DispatcherQueue.EnsureSystemDispatcherQueue();
         SystemBackdrop = new ClearBackdrop();
 
