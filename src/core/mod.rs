@@ -2,6 +2,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+pub mod agent;
 pub mod audio;
 pub mod brain;
 pub mod control;
