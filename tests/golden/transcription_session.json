@@ -1,0 +1,17 @@
+{
+ "type": "transcription",
+ "audio": {
+  "input": {
+   "format": {
+    "type": "audio/pcm",
+    "rate": 24000
+   },
+   "transcription": {
+    "model": "gpt-live-transcribe",
+    "language": "en",
+    "prompt": "Windows desktop voice commands. Common apps and sites: Spotify, Brave, Chrome, Edge, YouTube, Discord, VS Code, PowerShell, Raycast, Terminal, Explorer, Notepad, Slack, GitHub."
+   },
+   "turn_detection": null
+  }
+ }
+}

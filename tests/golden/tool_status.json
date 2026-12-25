@@ -1,0 +1,208 @@
+[
+ [
+  "show_text",
+  {
+   "text": "hi"
+  },
+  ""
+ ],
+ [
+  "request_confirmation",
+  {
+   "action": "send"
+  },
+  ""
+ ],
+ [
+  "launch_app",
+  {
+   "name": "Notepad"
+  },
+  "Opening Notepad"
+ ],
+ [
+  "launch_app",
+  {},
+  "Opening app"
+ ],
+ [
+  "launch_app",
+  {
+   "name": "a name that is far too long to fit in the caption"
+  },
+  "Opening a name that is far too long to …"
+ ],
+ [
+  "launch_app",
+  {
+   "name": "  two\n words "
+  },
+  "Opening two words"
+ ],
+ [
+  "run_powershell",
+  {
+   "command": "x"
+  },
+  "Running command"
+ ],
+ [
+  "wait",
+  {},
+  "Waiting for screen"
+ ],
+ [
+  "look",
+  {},
+  "Checking screen"
+ ],
+ [
+  "list_windows",
+  {},
+  "Checking windows"
+ ],
+ [
+  "focus_window",
+  {
+   "id": 1
+  },
+  "Switching window"
+ ],
+ [
+  "close_window",
+  {
+   "id": 1
+  },
+  "Closing window"
+ ],
+ [
+  "hover",
+  {
+   "x": 1,
+   "y": 1
+  },
+  "Hovering"
+ ],
+ [
+  "raycast",
+  {
+   "query": "calc"
+  },
+  "Raycast: calc"
+ ],
+ [
+  "raycast",
+  {},
+  "Opening Raycast"
+ ],
+ [
+  "click_named",
+  {
+   "name": "Save"
+  },
+  "Clicking Save"
+ ],
+ [
+  "click_named",
+  {},
+  "Clicking"
+ ],
+ [
+  "click",
+  {
+   "x": 1,
+   "y": 1
+  },
+  "Clicking"
+ ],
+ [
+  "click_all",
+  {
+   "points": [
+    1,
+    1
+   ]
+  },
+  "Clicking"
+ ],
+ [
+  "type_text",
+  {
+   "text": "secret"
+  },
+  "Typing"
+ ],
+ [
+  "press_keys",
+  {
+   "combo": "ctrl+s"
+  },
+  "Pressing ctrl+s"
+ ],
+ [
+  "press_keys",
+  {},
+  "Pressing keys"
+ ],
+ [
+  "scroll",
+  {
+   "x": 1,
+   "y": 1,
+   "notches": 1
+  },
+  "Scrolling"
+ ],
+ [
+  "find_element",
+  {
+   "name": "Save"
+  },
+  "Looking for Save"
+ ],
+ [
+  "find_element",
+  {},
+  "Looking for control"
+ ],
+ [
+  "new_page",
+  {},
+  "Opening page"
+ ],
+ [
+  "navigate_page",
+  {},
+  "Opening page"
+ ],
+ [
+  "read_page",
+  {},
+  "Reading page"
+ ],
+ [
+  "click_element",
+  {},
+  "Updating page"
+ ],
+ [
+  "fill_element",
+  {},
+  "Updating page"
+ ],
+ [
+  "point_at",
+  {},
+  "Running point at"
+ ],
+ [
+  "annotate",
+  {},
+  "Running annotate"
+ ],
+ [
+  "some_browser_tool",
+  {},
+  "Running some browser tool"
+ ]
+]

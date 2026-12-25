@@ -1,0 +1,20 @@
+{
+ "name": "run_powershell",
+ "description": "Run a PowerShell command or script hidden in the background, without admin rights. It acts on what the command names, whichever window is in front. Returns exit_code, output and errors (each cut at 4000 characters), or error refused for a command that asks for admin rights or stops explorer.exe, or error timeout after 30 s.",
+ "parameters": {
+  "type": "OBJECT",
+  "properties": {
+   "command": {
+    "type": "STRING",
+    "description": "PowerShell command or script; it runs non-interactively and cannot answer prompts"
+   },
+   "next_step": {
+    "type": "STRING",
+    "description": "For an unfinished request, the next user-requested step after checking this result"
+   }
+  },
+  "required": [
+   "command"
+  ]
+ }
+}
