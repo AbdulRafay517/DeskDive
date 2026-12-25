@@ -99,7 +99,7 @@ def _named_in_full(name: str, said: str, app_names: list[str], *, finished: bool
 
 
 def _is_rate_limit(error: Exception) -> bool:
-    return getattr(error, "code", None) == 429 or getattr(error, "status_code", None) == 429
+    return any(getattr(error, name, None) == 429 for name in ("code", "status_code", "status"))
 
 
 class Agent:

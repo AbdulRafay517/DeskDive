@@ -18,11 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from desksurf_sdk.errors import SdkError
+from desksurf_sdk.openai_api import Responses
 from google import genai
 from google.genai import errors, types
-from openai import AsyncOpenAI
-from openai.resources.responses.responses import AsyncResponsesConnection
-from websockets.exceptions import ConnectionClosed
 
 from desksurf import _native, overlay
 from desksurf.logging_config import TRANSCRIPT
@@ -171,15 +170,20 @@ def _save_shot(items: list[dict[str, Any]]) -> str | None:
     return name
 
 
-def _openai_error(event: Any) -> ModelError:
-    if event.type == "error":
-        error = getattr(event, "error", None) or event
-        return ModelError(error.message, code=error.code, status_code=getattr(event, "status", None))
-    error = event.response.error
+def _openai_error(event: dict[str, Any]) -> ModelError:
+    if event["type"] == "error":
+        error = event.get("error") or event
+        return ModelError(error.get("message") or "", code=error.get("code"), status_code=event.get("status"))
+    response = event["response"]
+    error = response.get("error")
     if error is not None:
-        limited = error.code == "rate_limit_exceeded"
-        return ModelError(error.message, code=error.code, status_code=429 if limited else None)
-    return ModelError(f"response {event.response.status}: {event.response.incomplete_details}")
+        limited = error.get("code") == "rate_limit_exceeded"
+        return ModelError(error.get("message") or "", code=error.get("code"), status_code=429 if limited else None)
+    return ModelError(f"response {response.get('status')}: {response.get('incomplete_details')}")
+
+
+def _error_type(error: Exception) -> str:
+    return error.origin if isinstance(error, SdkError) else type(error).__name__
 
 
 def _worth_retrying(error: Exception) -> bool:
@@ -189,26 +193,27 @@ def _worth_retrying(error: Exception) -> bool:
 
 
 async def _receive_reply(
-    connection: AsyncResponsesConnection, output: list[dict[str, Any]], on_text: OnText, on_call: OnCall,
-) -> Any:
+    client: Responses, output: list[dict[str, Any]], on_text: OnText, on_call: OnCall,
+) -> dict[str, Any]:
     """Read one reply into output, handing over its text and calls as they arrive. Returns the finished response."""
     caption = ""
     while True:
-        event: Any = await connection.recv()
-        if event.type == "response.output_text.delta":
-            caption += event.delta
+        event: dict[str, Any] = json.loads(await client.recv())
+        kind = event["type"]
+        if kind == "response.output_text.delta":
+            caption += event["delta"]
             on_text(caption)
-        elif event.type == "response.output_item.done":
-            item = event.item
-            if item.type != "function_call":
-                output.append(item.model_dump(exclude_none=True))
-            elif item.status in (None, "completed"):
-                call = Call(item.call_id, item.name, json.loads(item.arguments or "{}"))
-                output.append(item.model_dump(exclude_none=True))
+        elif kind == "response.output_item.done":
+            item = event["item"]
+            if item["type"] != "function_call":
+                output.append(item)
+            elif item.get("status") in (None, "completed"):
+                call = Call(item["call_id"], item["name"], json.loads(item.get("arguments") or "{}"))
+                output.append(item)
                 on_call(call)
-        elif event.type == "response.completed":
-            return event.response
-        elif event.type in {"response.failed", "response.incomplete", "error"}:
+        elif kind == "response.completed":
+            return event["response"]
+        elif kind in {"response.failed", "response.incomplete", "error"}:
             raise _openai_error(event)
 
 
@@ -219,7 +224,7 @@ class OpenAIBrain:
     """
 
     def __init__(
-        self, client: AsyncOpenAI, model: str, instructions: str, declarations: list[dict], reasoning: str, *, fast: bool = False,
+        self, client: Responses, model: str, instructions: str, declarations: list[dict], reasoning: str, *, fast: bool = False,
     ) -> None:
         self.client = client
         self.model = model
@@ -237,8 +242,6 @@ class OpenAIBrain:
             "context_management": [{"type": "compaction", "compact_threshold": COMPACT_TOKENS}],
             **({"service_tier": "priority"} if fast else {}),
         }
-        self._connection: AsyncResponsesConnection | None = None
-        self._connecting = asyncio.Lock()
         self._replying = asyncio.Lock()  # one reply at a time on the connection
         self._previous: str | None = None  # the response to continue from; None sends the whole history
         self._sent = 0  # how many items the server already has
@@ -294,39 +297,29 @@ class OpenAIBrain:
         chain = {"previous_response_id": self._previous} if self._previous else {}
         return {**self._request, **chain, "input": self.items[self._sent :]}
 
-    async def _connect(self) -> AsyncResponsesConnection:
-        async with self._connecting:
-            if self._connection is None:
-                # Pings notice a connection that died while the PC slept, instead of waiting on it.
-                options: Any = {"ping_interval": 10, "ping_timeout": 20}
-                self._connection = await self.client.responses.connect(websocket_connection_options=options).enter()
-            return self._connection
-
     async def warm(self) -> None:
         started = time.monotonic()
         try:
-            connection = await self._connect()
+            await self.client.connect()
             async with self._replying:
                 if self.items:
                     return  # the user was quicker: their request does the warming
                 # A throwaway request. The provider then holds the instructions and tools ready, which the first
                 # request of a session otherwise waits a second or two for. It joins neither history nor chain.
                 request: Any = {**self._request, "input": _WARM_INPUT, "tool_choice": "none"}
-                await connection.send(request)
-                await _receive_reply(connection, [], lambda text: None, lambda call: None)
+                await self.client.send(json.dumps(request))
+                await _receive_reply(self.client, [], lambda text: None, lambda call: None)
             logger.info("model warmed", extra={"total_ms": round((time.monotonic() - started) * 1000)})
         except Exception as error:  # noqa: BLE001 - the first request connects again and reports what is wrong
             self._disconnect()
-            logger.warning("could not warm the model up", extra={"error_type": type(error).__name__})
+            logger.warning("could not warm the model up", extra={"error_type": _error_type(error)})
 
     def _disconnect(self) -> None:
         # Closing ends a reply still being written. It waits for the server, so it must not hold up the next request.
         self._previous = None
-        if self._connection is not None:
-            task = asyncio.create_task(self._connection.close())
-            self._closing.add(task)
-            task.add_done_callback(self._closed)
-            self._connection = None
+        task = asyncio.create_task(self.client.disconnect())
+        self._closing.add(task)
+        task.add_done_callback(self._closed)
 
     def _closed(self, task: asyncio.Task[None]) -> None:
         self._closing.discard(task)
@@ -347,11 +340,13 @@ class OpenAIBrain:
             try:
                 await self._stream(output, on_text, on_call)
                 return
-            except (ModelError, ConnectionClosed, OSError) as error:
+            except (ModelError, SdkError) as error:
+                if isinstance(error, SdkError) and error.kind != "connection":
+                    raise
                 if wait_s is None or _through_last_call(output) or not _worth_retrying(error):
                     raise
                 code = error.code if isinstance(error, ModelError) else None
-                logger.warning("model request interrupted, retrying", extra={"error_type": type(error).__name__, "code": code})
+                logger.warning("model request interrupted, retrying", extra={"error_type": _error_type(error), "code": code})
                 await asyncio.sleep(wait_s)
                 output.clear()
 
@@ -365,12 +360,12 @@ class OpenAIBrain:
         try:
             async with self._replying:
                 started = time.monotonic()  # a warm-up still in flight is not part of this reply's time
-                connection = await self._connect()
-                request: Any = self._next_request()
-                await connection.send(request)
+                await self.client.connect()
+                request = self._next_request()
+                await self.client.send(json.dumps(request))
                 if not transcript.disabled:
                     transcript.info("request", extra={"input": _readable(request["input"]), "shot": _save_shot(request["input"])})
-                response = await _receive_reply(connection, output, on_text, timed)
+                response = await _receive_reply(self.client, output, on_text, timed)
         except BaseException:
             self._disconnect()
             self._remember(_through_last_call(output))
@@ -378,16 +373,16 @@ class OpenAIBrain:
         if not transcript.disabled:
             transcript.info("reply", extra={"output": _readable(output)})
         self._remember(output)
-        self._previous = response.id
+        self._previous = response["id"]
         self._sent = len(self.items)
-        usage = response.usage
+        usage = response.get("usage") or {}
         logger.info("model reply", extra={
             "first_call_ms": first_call_ms[0] if first_call_ms else None,
             "total_ms": round((time.monotonic() - started) * 1000),
             "sent_items": len(request["input"]),
-            "input_tokens": usage.input_tokens if usage else None,
-            "cached_tokens": usage.input_tokens_details.cached_tokens if usage else None,
-            "service_tier": response.service_tier,
+            "input_tokens": usage.get("input_tokens"),
+            "cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens"),
+            "service_tier": response.get("service_tier"),
         })
 
     async def close(self) -> None:
@@ -557,5 +552,5 @@ def _is_user_message(content: types.Content) -> bool:
 
 def make_brain(settings: Settings, instructions: str, declarations: list[dict]) -> Brain:
     if settings.provider == "openai":
-        return OpenAIBrain(AsyncOpenAI(api_key=settings.api_key), settings.model, instructions, declarations, settings.reasoning, fast=settings.fast)
+        return OpenAIBrain(Responses(settings.api_key), settings.model, instructions, declarations, settings.reasoning, fast=settings.fast)
     return GeminiBrain(genai.Client(api_key=settings.api_key), settings.model, instructions, declarations)

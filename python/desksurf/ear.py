@@ -6,14 +6,14 @@ over as audio for a model that can hear (Gemini).
 """
 
 import asyncio
-import base64
+import json
 import logging
 from collections.abc import Callable
 from contextlib import aclosing
 
 import numpy as np
-from openai import AsyncOpenAI, OpenAIError
-from websockets.exceptions import ConnectionClosed
+from desksurf_sdk.errors import SdkError
+from desksurf_sdk.openai_api import Transcription
 
 from desksurf.audio import speech_events, utterances
 from desksurf.brains import Heard
@@ -74,21 +74,25 @@ def settled_words(text: str) -> str:
 async def hear_with_openai(
     api_key: str, model: str, sink: Sink, on_words: OnWords | None = None, on_ready: OnReady | None = None,
 ) -> None:
-    async with AsyncOpenAI(api_key=api_key) as client:
+    api = Transcription(api_key)
+    try:
         while True:
             try:
-                async with client.realtime.connect(extra_query={"intent": "transcription"}) as conn:
-                    await conn.session.update(session=transcription_session(model))  # type: ignore[arg-type]
-                    logger.info("live transcription on", extra={"model": model})
-                    async with asyncio.TaskGroup() as tg:
-                        tg.create_task(_send_speech(conn, on_ready))
-                        tg.create_task(_receive_transcripts(conn, sink, on_words))
-            except* (OpenAIError, OSError, ConnectionClosed) as group:
-                logger.warning("live transcription dropped, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
+                await api.connect(json.dumps(transcription_session(model)))
+                logger.info("live transcription on", extra={"model": model})
+                async with asyncio.TaskGroup() as tg:
+                    tg.create_task(_send_speech(api, on_ready))
+                    tg.create_task(_receive_transcripts(api, sink, on_words))
+            except* SdkError as group:
+                first = group.exceptions[0]
+                error_type = first.origin if isinstance(first, SdkError) else type(first).__name__
+                logger.warning("live transcription dropped, reconnecting", extra={"error_type": error_type})
             await asyncio.sleep(_RECONNECT_S)
+    finally:
+        await api.close()
 
 
-async def _send_speech(conn, on_ready: OnReady | None = None) -> None:
+async def _send_speech(api: Transcription, on_ready: OnReady | None = None) -> None:
     sent = 0
     async with aclosing(speech_events(on_open=on_ready)) as events:
         async for kind, pcm in events:
@@ -96,33 +100,35 @@ async def _send_speech(conn, on_ready: OnReady | None = None) -> None:
                 logger.info("speech started" if kind == "start" else "speech ended")
             audio = to_realtime_rate(pcm)
             if audio:
-                await conn.input_audio_buffer.append(audio=base64.b64encode(audio).decode())
+                await api.append(audio)
                 sent += len(audio)
             if kind == "end":
                 if sent >= _MIN_COMMIT_BYTES:
-                    await conn.input_audio_buffer.commit()
+                    await api.commit()
                 else:
-                    await conn.input_audio_buffer.clear()
+                    await api.clear()
                 sent = 0
 
 
-async def _receive_transcripts(conn, sink: Sink, on_words: OnWords | None = None) -> None:
+async def _receive_transcripts(api: Transcription, sink: Sink, on_words: OnWords | None = None) -> None:
     so_far: dict[str, str] = {}
-    async for event in conn:
-        if event.type == "conversation.item.input_audio_transcription.delta":
-            so_far[event.item_id] = so_far.get(event.item_id, "") + event.delta
+    while True:
+        event = json.loads(await api.recv())
+        item = event.get("item_id", "")
+        if event["type"] == "conversation.item.input_audio_transcription.delta":
+            so_far[item] = so_far.get(item, "") + (event.get("delta") or "")
             if on_words is not None:
-                on_words(settled_words(so_far[event.item_id]))
-        elif event.type == "conversation.item.input_audio_transcription.completed":
-            so_far.pop(event.item_id, None)
-            text = event.transcript.strip()
+                on_words(settled_words(so_far[item]))
+        elif event["type"] == "conversation.item.input_audio_transcription.completed":
+            so_far.pop(item, None)
+            text = event["transcript"].strip()
             if text:
                 logger.info("heard", extra={"text": text, "words": len(text.split())})
                 sink(Heard(text=text))
             elif on_words is not None:
                 on_words("")
-        elif event.type == "error":
-            logger.warning("live transcription error", extra={"error": event.error.message})
+        elif event["type"] == "error":
+            logger.warning("live transcription error", extra={"error": event["error"]["message"]})
 
 
 async def hear_audio(sink: Sink, on_ready: OnReady | None = None) -> None:

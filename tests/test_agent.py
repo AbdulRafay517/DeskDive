@@ -1,5 +1,7 @@
 import asyncio
 import itertools
+import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -28,9 +30,10 @@ from desksurf.ear import (
 )
 from desksurf.settings import DEFAULT_OPENAI_MODEL, Settings
 from desksurf.tools import FrameLike, ToolContext
+from desksurf_sdk.errors import SdkError
+from desksurf_sdk.openai_api import Transcription
 from fakes import fake_frame
 from google.genai import errors, types
-from websockets.exceptions import ConnectionClosedError
 
 
 @dataclass(frozen=True)
@@ -807,22 +810,20 @@ def test_stop_wins_over_a_stale_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     assert dispatched == []
 
 
-class _Item(SimpleNamespace):
-    def model_dump(self, **_: Any) -> dict[str, Any]:
-        return dict(vars(self))
+def _call_item(call_id: str) -> dict[str, Any]:
+    item = {"type": "function_call", "call_id": call_id, "name": "look", "arguments": "{}", "status": "completed"}
+    return {"type": "response.output_item.done", "item": item}
 
 
-def _call_item(call_id: str) -> SimpleNamespace:
-    item = _Item(type="function_call", call_id=call_id, name="look", arguments="{}", status="completed")
-    return SimpleNamespace(type="response.output_item.done", item=item)
+def _other_item(kind: str) -> dict[str, Any]:
+    return {"type": "response.output_item.done", "item": {"type": kind}}
 
 
-def _other_item(kind: str) -> SimpleNamespace:
-    return SimpleNamespace(type="response.output_item.done", item=_Item(type=kind))
+def _completed(response_id: str) -> dict[str, Any]:
+    return {"type": "response.completed", "response": {"id": response_id}}
 
 
-def _completed(response_id: str) -> SimpleNamespace:
-    return SimpleNamespace(type="response.completed", response=SimpleNamespace(id=response_id, usage=None, service_tier=None))
+DROPPED = SdkError("connection", "gone", origin="ConnectionClosedError")
 
 
 class _FakeOpenAI:
@@ -832,29 +833,27 @@ class _FakeOpenAI:
         self.scripts = list(connections)
         self.sent: list[dict[str, Any]] = []
         self.closed = 0
-        self.responses = SimpleNamespace(connect=self._connect)
+        self._script: Iterator[Any] | None = None
 
-    def _connect(self, **_: Any) -> Any:
-        script = iter(self.scripts.pop(0))
+    async def connect(self) -> None:
+        if self._script is None:
+            self._script = iter(self.scripts.pop(0))
 
-        async def recv() -> Any:
-            event = next(script)
-            if event is None:
-                await asyncio.Future()
-            if isinstance(event, Exception):
-                raise event
-            return event
+    async def send(self, request: str) -> None:
+        self.sent.append(json.loads(request))
 
-        async def send(request: dict[str, Any]) -> None:
-            self.sent.append(request)
+    async def recv(self) -> str:
+        assert self._script is not None
+        event = next(self._script)
+        if event is None:
+            await asyncio.Future()
+        if isinstance(event, Exception):
+            raise event
+        return json.dumps(event)
 
-        async def close() -> None:
-            self.closed += 1
-
-        async def enter() -> Any:
-            return SimpleNamespace(recv=recv, send=send, close=close)
-
-        return SimpleNamespace(enter=enter)
+    async def disconnect(self) -> None:
+        self.closed += self._script is not None
+        self._script = None
 
 
 def _openai(client: _FakeOpenAI, **kwargs: Any) -> OpenAIBrain:
@@ -894,7 +893,7 @@ def test_openai_fast_mode_and_compaction_are_requested() -> None:
 
 
 def test_openai_resends_the_history_after_a_dropped_connection() -> None:
-    client = _FakeOpenAI([_completed("r1"), ConnectionClosedError(None, None)], [_completed("r2")])
+    client = _FakeOpenAI([_completed("r1"), DROPPED], [_completed("r2")])
     brain = _openai(client)
 
     async def scenario() -> None:
@@ -909,11 +908,11 @@ def test_openai_resends_the_history_after_a_dropped_connection() -> None:
 
 
 def test_openai_does_not_retry_once_a_call_was_handed_over() -> None:
-    client = _FakeOpenAI([_other_item("reasoning"), _call_item("c1"), _other_item("reasoning"), ConnectionClosedError(None, None)])
+    client = _FakeOpenAI([_other_item("reasoning"), _call_item("c1"), _other_item("reasoning"), DROPPED])
     brain = _openai(client)
     brain.hear([Heard(text="hi")], [], None)
     calls: list[Call] = []
-    with pytest.raises(ConnectionClosedError):
+    with pytest.raises(SdkError):
         asyncio.run(brain.think(_ignore, calls.append))
     assert len(calls) == len(client.sent) == 1
     # The trailing reasoning item is dropped: the API rejects reasoning without the item it led to.
@@ -971,8 +970,7 @@ def test_openai_cuts_oversized_tool_results() -> None:
 
 def test_openai_retries_an_overloaded_server(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(brains_mod, "_RETRY_AFTER_S", (0.0, 0.0))
-    error = SimpleNamespace(message="overloaded", code="server_is_overloaded")
-    overloaded = SimpleNamespace(type="error", error=error, status=503)
+    overloaded = {"type": "error", "error": {"message": "overloaded", "code": "server_is_overloaded"}, "status": 503}
     client = _FakeOpenAI([overloaded], [overloaded], [_completed("r1")])
     brain = _openai(client)
     brain.hear([Heard(text="hi")], [], None)
@@ -981,11 +979,20 @@ def test_openai_retries_an_overloaded_server(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_openai_does_not_retry_a_rejected_request() -> None:
-    error = SimpleNamespace(message="bad request", code="invalid_value")
-    client = _FakeOpenAI([SimpleNamespace(type="error", error=error, status=400)])
+    rejected = {"type": "error", "error": {"message": "bad request", "code": "invalid_value"}, "status": 400}
+    client = _FakeOpenAI([rejected])
     brain = _openai(client)
     brain.hear([Heard(text="hi")], [], None)
     with pytest.raises(brains_mod.ModelError):
+        asyncio.run(brain.think(_ignore, _ignore))
+    assert len(client.sent) == 1
+
+
+def test_openai_does_not_retry_an_error_the_sdk_reports() -> None:
+    client = _FakeOpenAI([SdkError("api", "slow down", status=429)])
+    brain = _openai(client)
+    brain.hear([Heard(text="hi")], [], None)
+    with pytest.raises(SdkError):
         asyncio.run(brain.think(_ignore, _ignore))
     assert len(client.sent) == 1
 
@@ -1034,14 +1041,23 @@ def test_words_are_passed_on_while_the_user_speaks() -> None:
     kind = "conversation.item.input_audio_transcription."
     seen: list[str] = []
 
-    async def events():
-        for word in ("Open", " Notepad", " and", " type"):
-            yield SimpleNamespace(type=kind + "delta", item_id="a", delta=word)
-        yield SimpleNamespace(type=kind + "completed", item_id="a", transcript="Open Notepad and type hi.")
-        yield SimpleNamespace(type=kind + "delta", item_id="b", delta="Hm")
-        yield SimpleNamespace(type=kind + "completed", item_id="b", transcript=" ")
+    events: list[dict[str, Any] | Exception] = [
+        *({"type": kind + "delta", "item_id": "a", "delta": word} for word in ("Open", " Notepad", " and", " type")),
+        {"type": kind + "completed", "item_id": "a", "transcript": "Open Notepad and type hi."},
+        {"type": kind + "delta", "item_id": "b", "delta": "Hm"},
+        {"type": kind + "completed", "item_id": "b", "transcript": " "},
+        DROPPED,
+    ]
 
-    asyncio.run(_receive_transcripts(events(), lambda h: seen.append(f"final: {h.text}"), seen.append))
+    async def recv() -> str:
+        event = events.pop(0)
+        if isinstance(event, Exception):
+            raise event
+        return json.dumps(event)
+
+    api = cast(Transcription, SimpleNamespace(recv=recv))
+    with pytest.raises(SdkError):
+        asyncio.run(_receive_transcripts(api, lambda h: seen.append(f"final: {h.text}"), seen.append))
     # A transcript that turns out empty clears what was heard, so nothing keeps waiting for it.
     assert seen == ["", "Open", "Open Notepad", "Open Notepad and", "final: Open Notepad and type hi.", "", ""]
 
