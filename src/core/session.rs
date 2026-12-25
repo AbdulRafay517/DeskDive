@@ -24,7 +24,7 @@ use super::log;
 use super::overlay_host::OverlayHost;
 use super::prompt::build_instruction;
 use super::registry;
-use super::sdk::{LiveApi, SdkError, TranscriptionApi, Wrapper};
+use super::sdk::{self, LiveApi, SdkError, TranscriptionApi, Wrapper};
 use super::settings::Settings;
 use crate::capture::Frame;
 use crate::tools::apps::which;
@@ -96,6 +96,13 @@ async fn run(settings: &Settings, ctx: ToolContext) -> SessionResult {
 
 async fn run_backend(settings: &Settings, ctx: ToolContext, closers: &Closers) -> SessionResult {
     log_model(settings);
+    let modules = sdk_modules(settings);
+    // Before the screen capture starts, which would compete with it for the processor.
+    let load = move || {
+        sdk::start()?;
+        modules.into_iter().try_for_each(sdk::import)
+    };
+    ctx.control.run_blocking(load).await??;
     let ctx = prepare(settings, ctx).await?;
     let open_mic = || -> LocalFuture<'static, _> { Box::pin(Mic::open()) };
     if settings.backend == "live" {
@@ -128,6 +135,13 @@ async fn run_backend(settings: &Settings, ctx: ToolContext, closers: &Closers) -
 async fn close(closing: impl Future<Output = Result<(), SdkError>>) {
     // Taking back control must not wait for a server that does not answer.
     let _ = tokio::time::timeout(Duration::from_secs(1), closing).await;
+}
+
+/// The SDK wrappers a session with these settings uses.
+fn sdk_modules(settings: &Settings) -> Vec<&'static str> {
+    let gemini = (settings.provider() == "gemini").then_some("desksurf_sdk.gemini_api");
+    let hears_with_openai = settings.backend == "standard" && settings.openai_api_key.is_some();
+    gemini.into_iter().chain(hears_with_openai.then_some("desksurf_sdk.openai_api")).collect()
 }
 
 fn log_model(settings: &Settings) {
@@ -317,6 +331,14 @@ mod tests {
 
     fn logged() -> Vec<String> {
         log::recorded::take().into_iter().map(|(msg, _)| msg).collect()
+    }
+
+    #[test]
+    fn a_session_loads_only_the_sdks_it_uses() {
+        let (openai, gemini) = ("desksurf_sdk.openai_api", "desksurf_sdk.gemini_api");
+        assert_eq!(sdk_modules(&settings("gpt-6.1-terra")), [openai]);
+        assert_eq!(sdk_modules(&settings("gemini-4-live")), [gemini]);
+        assert_eq!(sdk_modules(&settings("gemini-4-hydrogen")), [gemini, openai]);
     }
 
     #[test]
