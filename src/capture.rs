@@ -6,8 +6,6 @@ use std::time::Duration;
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use jpeg_encoder::{ColorType, Encoder};
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
 use windows062::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Resource, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
@@ -49,7 +47,7 @@ fn next(counter: &AtomicU64) -> u64 {
 }
 
 // Milliseconds on the performance counter, the clock Windows stamps captured frames with.
-fn qpc_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     let (mut ticks, mut per_second) = (0i64, 0i64);
     // SAFETY: both calls only write the i64 they are given, and cannot fail on Windows XP or later.
@@ -60,44 +58,50 @@ fn qpc_ms() -> f64 {
     ticks as f64 * 1000.0 / per_second.max(1) as f64
 }
 
-#[pyfunction]
-pub fn now_ms() -> f64 {
-    qpc_ms()
-}
-
-#[pyclass(frozen)]
+/// One screenshot, with what is needed to compare it with another and to map points on it to the screen.
+#[derive(Clone)]
 pub struct Frame {
     encoded: Arc<Encoded>,
     grid: Vec<u8>,
-    #[pyo3(get)]
-    seq: u64,
-    #[pyo3(get)]
-    composed_ms: f64,
-    #[pyo3(get)]
-    geometry: u64,
-    #[pyo3(get)]
-    width: u32,
-    #[pyo3(get)]
-    height: u32,
-    #[pyo3(get)]
-    screen_left: i32,
-    #[pyo3(get)]
-    screen_top: i32,
-    #[pyo3(get)]
-    screen_width: u32,
-    #[pyo3(get)]
-    screen_height: u32,
+    pub seq: u64,
+    pub composed_ms: f64,
+    pub geometry: u64,
+    pub width: u32,
+    pub height: u32,
+    pub screen_left: i32,
+    pub screen_top: i32,
+    pub screen_width: u32,
+    pub screen_height: u32,
 }
 
-#[pymethods]
 impl Frame {
-    #[getter]
-    fn jpeg(&self) -> &[u8] {
+    pub fn jpeg(&self) -> &[u8] {
         &self.encoded.jpeg
     }
 
-    fn changed_cells(&self, other: &Frame) -> usize {
+    pub fn changed_cells(&self, other: &Frame) -> usize {
         count_changed(&self.grid, &other.grid)
+    }
+
+    /// A frame for tests. Its first `cells` grid cells are lit, so it differs by that many from an unlit one.
+    #[cfg(test)]
+    pub fn fake(jpeg: &[u8], seq: u64, cells: usize, screen: (u32, u32)) -> Self {
+        let (width, height) = (1280, 720);
+        let mut grid = vec![0; (GRID.0 * GRID.1) as usize];
+        grid[..cells].fill(200);
+        Self {
+            encoded: Arc::new(Encoded { max_edge: MAX_EDGE, quality: QUALITY, jpeg: jpeg.to_vec(), width, height }),
+            grid,
+            seq,
+            composed_ms: seq as f64,
+            geometry: 1,
+            width,
+            height,
+            screen_left: 0,
+            screen_top: 0,
+            screen_width: screen.0,
+            screen_height: screen.1,
+        }
     }
 }
 
@@ -365,7 +369,7 @@ impl GraphicsCaptureApiHandler for Grabber {
         if self.size.replace((width, height)).is_some_and(|size| size != (width, height)) {
             self.geometry = next(&GEOMETRY);
         }
-        let composed_ms = frame.timestamp().map_or_else(|_| qpc_ms(), |t| t.Duration as f64 / 10_000.0);
+        let composed_ms = frame.timestamp().map_or_else(|_| now_ms(), |t| t.Duration as f64 / 10_000.0);
         let slot = self.slot.clone();
         let mut raw = lock(&slot.raw);
         (raw.width, raw.height) = self.read(frame, &mut raw.bgra)?;
@@ -554,17 +558,13 @@ pub(crate) fn grid_luma(rgb: &[u8], width: u32, height: u32, cols: u32, rows: u3
     out
 }
 
-#[pyfunction]
-#[pyo3(signature = (cols = 16, rows = 9))]
-pub fn backdrop_luma(py: Python<'_>, cols: u32, rows: u32) -> Option<Vec<u8>> {
-    py.detach(|| {
-        let slot = SESSION.try_lock().ok()?.as_ref()?.1.clone();
-        let shot = slot.shot.try_lock().ok()?.as_ref()?.as_ref().ok()?.clone();
-        if shot.width == 0 || shot.height == 0 {
-            return None;
-        }
-        Some(grid_luma(&shot.rgb, shot.width, shot.height, cols, rows))
-    })
+pub(crate) fn backdrop_luma(cols: u32, rows: u32) -> Option<Vec<u8>> {
+    let slot = SESSION.try_lock().ok()?.as_ref()?.1.clone();
+    let shot = slot.shot.try_lock().ok()?.as_ref()?.as_ref().ok()?.clone();
+    if shot.width == 0 || shot.height == 0 {
+        return None;
+    }
+    Some(grid_luma(&shot.rgb, shot.width, shot.height, cols, rows))
 }
 
 fn encode(shot: &Shot, max_edge: u32, quality: u8) -> Result<Encoded, String> {
@@ -651,7 +651,7 @@ fn wait_for_reaction(
     timeout_ms: f64,
     mut patience_ms: f64,
 ) -> Result<(Arc<Shot>, bool), String> {
-    let started = qpc_ms();
+    let started = now_ms();
     let mut deadline = started + timeout_ms;
     let mut settle = Settle::new(after_ms, still_ms, started);
     let mut motion = Motion::new(baseline);
@@ -662,7 +662,7 @@ fn wait_for_reaction(
     loop {
         let slot = ensure_session(&mut lock(&SESSION))?;
         let delivered = lock(&slot.raw).stamp.seq;
-        let poll = Duration::from_secs_f64((deadline - qpc_ms()).max(1.0) / 1000.0).min(SCREEN_POLL);
+        let poll = Duration::from_secs_f64((deadline - now_ms()).max(1.0) / 1000.0).min(SCREEN_POLL);
         let (guard, _) = slot
             .shot_ready
             .wait_timeout_while(lock(&slot.shot), poll, |shot| match shot {
@@ -673,7 +673,7 @@ fn wait_for_reaction(
             .unwrap_or_else(|p| p.into_inner());
         let current = guard.clone().transpose()?;
         drop(guard);
-        let now = qpc_ms();
+        let now = now_ms();
         let expired = now >= deadline + DRAIN_MS;
         let Some(shot) = current else {
             if expired {
@@ -709,29 +709,20 @@ fn wait_for_reaction(
 
 /// Waits for the screen to react to an action sent at after_ms and then hold still. Returns the newest frame and
 /// whether it differs from the baseline. While nothing at all has changed, waits up to patience_ms beyond timeout_ms.
-#[pyfunction]
-#[pyo3(signature = (after_ms, baseline, still_ms = 200, timeout_ms = 700, patience_ms = 0))]
-pub fn await_screen(
-    py: Python<'_>,
+pub(crate) fn await_screen(
     after_ms: f64,
     baseline: &Frame,
     still_ms: u32,
     timeout_ms: u32,
     patience_ms: u32,
-) -> PyResult<(Frame, bool)> {
-    py.detach(|| {
-        let (shot, changed) = 
-            wait_for_reaction(after_ms, &baseline.grid, still_ms.into(), timeout_ms.into(), patience_ms.into())?;
-        Ok((shot.frame(MAX_EDGE, QUALITY)?, changed))
-    })
-    .map_err(|e: String| PyRuntimeError::new_err(e))
+) -> Result<(Frame, bool), String> {
+    let (shot, changed) =
+        wait_for_reaction(after_ms, &baseline.grid, still_ms.into(), timeout_ms.into(), patience_ms.into())?;
+    Ok((shot.frame(MAX_EDGE, QUALITY)?, changed))
 }
 
-#[pyfunction]
-#[pyo3(signature = (max_edge = MAX_EDGE, quality = QUALITY))]
-pub fn capture_frame(py: Python<'_>, max_edge: u32, quality: u8) -> PyResult<Frame> {
-    py.detach(|| latest_shot()?.frame(max_edge.max(1), quality.clamp(1, 100)))
-        .map_err(PyRuntimeError::new_err)
+pub(crate) fn capture_frame() -> Result<Frame, String> {
+    latest_shot()?.frame(MAX_EDGE, QUALITY)
 }
 
 #[cfg(test)]

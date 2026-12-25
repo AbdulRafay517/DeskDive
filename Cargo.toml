@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 arboard = "3.7"
 fast_image_resize = { version = "6.2.0", features = ["rayon"] }
 pyo3 = "0.30"
+serde_json = { version = "1", features = ["preserve_order"] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

@@ -3,8 +3,6 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
@@ -21,7 +19,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::desktop::foreground;
 use crate::gate::BlockReason;
 use crate::hooks::{gate_check, INPUT_ADMISSION};
-use crate::Blocked;
 
 const WHEEL_DELTA: i32 = 120;
 // How long the target app gets to read the clipboard before the user's text is restored. Nothing waits for this.
@@ -44,13 +41,6 @@ pub(crate) enum Fail {
 impl From<String> for Fail {
     fn from(s: String) -> Self {
         Fail::Os(s)
-    }
-}
-
-pub(crate) fn to_py(f: Fail) -> PyErr {
-    match f {
-        Fail::Blocked(reason) => Blocked::new_err(reason),
-        Fail::Os(msg) => PyRuntimeError::new_err(msg),
     }
 }
 
@@ -237,7 +227,7 @@ fn move_to(x: i32, y: i32) -> Result<(), String> {
     )])
 }
 
-fn click_inner(x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail> {
+pub(crate) fn click(x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail> {
     let (down, up) = match button {
         "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -333,117 +323,86 @@ fn swap_paste_guarded<E: From<String>>(
     Ok(())
 }
 
-#[pyfunction]
-#[pyo3(signature = (x, y, button = "left", double = false))]
-pub fn click(py: Python<'_>, x: i32, y: i32, button: &str, double: bool) -> PyResult<()> {
-    py.detach(|| click_inner(x, y, button, double)).map_err(to_py)
-}
-
-#[pyfunction]
-pub fn hover(py: Python<'_>, x: i32, y: i32) -> PyResult<()> {
-    py.detach(|| {
-        wait_for_user();
-        admit(|| move_to(x, y))
-    })
-    .map_err(to_py)
+pub(crate) fn hover(x: i32, y: i32) -> Result<(), Fail> {
+    wait_for_user();
+    admit(|| move_to(x, y))
 }
 
 /// Brings a window to the front, restoring it if minimized. Returns whether Windows reports it in front.
-#[pyfunction]
-pub fn focus_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
-    py.detach(|| {
-        let hwnd = HWND(handle as *mut _);
-        wait_for_user();
-        admit(|| {
-            // SAFETY: both calls accept any handle value; a stale one is ignored.
-            unsafe {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                }
-                SwitchToThisWindow(hwnd, true);
+pub(crate) fn focus_window(handle: isize) -> Result<bool, Fail> {
+    let hwnd = HWND(handle as *mut _);
+    wait_for_user();
+    admit(|| {
+        // SAFETY: both calls accept any handle value; a stale one is ignored.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
-            Ok(())
-        })?;
-        let deadline = Instant::now() + FOCUS_WAIT;
-        loop {
-            if foreground() == hwnd {
-                return Ok(true);
-            }
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-            sleep(Duration::from_millis(20));
+            SwitchToThisWindow(hwnd, true);
         }
-    })
-    .map_err(to_py)
+        Ok(())
+    })?;
+    let deadline = Instant::now() + FOCUS_WAIT;
+    loop {
+        if foreground() == hwnd {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        sleep(Duration::from_millis(20));
+    }
 }
 
 /// Asks one window to close, as its own close button does. Returns whether it is gone; it may be asking to save instead.
-#[pyfunction]
-pub fn close_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
-    py.detach(|| {
-        let hwnd = HWND(handle as *mut _);
-        wait_for_user();
-        admit(|| {
-            // SAFETY: both calls accept any handle value; a stale one is reported as an error.
-            unsafe {
-                // Disabled while a dialog of its own is open: that has to be answered first.
-                if IsWindowEnabled(hwnd).as_bool() {
-                    PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| format!("close window: {e}"))?;
-                }
+pub(crate) fn close_window(handle: isize) -> Result<bool, Fail> {
+    let hwnd = HWND(handle as *mut _);
+    wait_for_user();
+    admit(|| {
+        // SAFETY: both calls accept any handle value; a stale one is reported as an error.
+        unsafe {
+            // Disabled while a dialog of its own is open: that has to be answered first.
+            if IsWindowEnabled(hwnd).as_bool() {
+                PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| format!("close window: {e}"))?;
             }
-            Ok(())
-        })?;
-        let deadline = Instant::now() + CLOSE_WAIT;
-        // SAFETY: IsWindowVisible accepts any handle value. An app that keeps running may only hide its window.
-        while unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-            sleep(Duration::from_millis(20));
         }
-        Ok(true)
-    })
-    .map_err(to_py)
+        Ok(())
+    })?;
+    let deadline = Instant::now() + CLOSE_WAIT;
+    // SAFETY: IsWindowVisible accepts any handle value. An app that keeps running may only hide its window.
+    while unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        sleep(Duration::from_millis(20));
+    }
+    Ok(true)
 }
 
-#[pyfunction]
-pub fn scroll(py: Python<'_>, x: i32, y: i32, notches: i32) -> PyResult<()> {
-    py.detach(|| -> Result<(), Fail> {
-        wait_for_user();
-        admit(|| move_to(x, y))?;
-        let delta = notches.saturating_mul(WHEEL_DELTA);
-        admit(|| send(&[mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta)]))
-    })
-    .map_err(to_py)
+pub(crate) fn scroll(x: i32, y: i32, notches: i32) -> Result<(), Fail> {
+    wait_for_user();
+    admit(|| move_to(x, y))?;
+    let delta = notches.saturating_mul(WHEEL_DELTA);
+    admit(|| send(&[mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta)]))
 }
 
-#[pyfunction]
-pub fn press_keys(py: Python<'_>, combo: &str) -> PyResult<()> {
-    py.detach(|| {
-        let vks = parse_combo(combo)?;
-        if uses_clipboard(&vks) {
-            finish_paste();
-        }
-        wait_for_user();
-        press_vks(&vks)
-    })
-        .map_err(to_py)
+pub(crate) fn press_keys(combo: &str) -> Result<(), Fail> {
+    let vks = parse_combo(combo)?;
+    if uses_clipboard(&vks) {
+        finish_paste();
+    }
+    wait_for_user();
+    press_vks(&vks)
 }
 
 /// Pastes text into the focused control, over all of its existing text when replace is set.
-#[pyfunction]
-#[pyo3(signature = (text, replace = false))]
-pub fn paste_text(py: Python<'_>, text: &str, replace: bool) -> PyResult<()> {
-    py.detach(|| {
-        wait_for_user();
-        swap_paste_guarded(
-            text,
-            |cb, text| admit(|| cb.set_text(text).map_err(|e| e.to_string())),
-            || if replace { replace_with_paste() } else { press_vks(&[0x11, 0x56]) },
-        )
-    })
-    .map_err(to_py)
+pub(crate) fn paste_text(text: &str, replace: bool) -> Result<(), Fail> {
+    wait_for_user();
+    swap_paste_guarded(
+        text,
+        |cb, text| admit(|| cb.set_text(text).map_err(|e| e.to_string())),
+        || if replace { replace_with_paste() } else { press_vks(&[0x11, 0x56]) },
+    )
 }
 
 #[cfg(test)]

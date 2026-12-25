@@ -3,7 +3,6 @@ use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use pyo3::prelude::*;
 
 use crate::ink::{self, InkText, Mark, Shape};
 use windows::core::{w, PCWSTR};
@@ -1436,10 +1435,7 @@ fn set_caption(
     post_redraw();
 }
 
-#[pyfunction]
-#[pyo3(signature = (text, ms, x=None, y=None, anchor=None, kind=None, color=None))]
-pub fn overlay_text(
-    py: Python<'_>,
+pub(crate) fn show_text(
     text: &str,
     ms: u64,
     x: Option<i32>,
@@ -1458,9 +1454,9 @@ pub fn overlay_text(
     let text_rgb = parse_color(color);
     // The agent's words are written on the desktop; status and confirmation keep their pill so they stand out.
     if matches!(kind, CaptionKind::Reply | CaptionKind::Notice) {
-        py.detach(|| set_reply(text, ms, anchor, text_rgb));
+        set_reply(text, ms, anchor, text_rgb);
     } else {
-        py.detach(|| set_caption(text, ms, anchor, kind, text_rgb));
+        set_caption(text, ms, anchor, kind, text_rgb);
     }
 }
 
@@ -1487,77 +1483,61 @@ fn set_reply(text: Vec<u16>, ms: u64, anchor: Anchor, rgb: Option<(f32, f32, f32
     post_redraw();
 }
 
-#[pyfunction]
-#[pyo3(signature = (shape, points, ms, color=None, label=None, anchor=None))]
-pub fn overlay_mark(
-    py: Python<'_>,
+pub(crate) fn mark(
     shape: &str,
     points: Vec<(i32, i32)>,
     ms: u64,
     color: Option<&str>,
     label: Option<&str>,
     anchor: Option<&str>,
-) -> PyResult<()> {
-    let shape = Shape::parse(shape)
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("unknown shape: {shape}")))?;
+) -> Result<(), String> {
+    let shape = Shape::parse(shape).ok_or_else(|| format!("unknown shape: {shape}"))?;
     let rgb = parse_color(color);
     let label = label
         .filter(|t| !t.trim().is_empty())
         .map(|t| InkText::new(t.encode_utf16().collect(), rgb, ink::LABEL_LINES));
     let anchor = Anchor::parse(None, None, anchor);
     let now = Instant::now();
-    py.detach(|| {
-        let mut state = lock(&STATE);
-        if let Some(&(x, y)) = points.first() {
-            state.last_focus = Some((x, y, now));
-        }
-        let until = now + Duration::from_millis(ms);
-        state.marks.push(Mark::new(shape, points, rgb, anchor, label, now, until));
-        drop(state);
-        post_redraw();
-    });
+    let mut state = lock(&STATE);
+    if let Some(&(x, y)) = points.first() {
+        state.last_focus = Some((x, y, now));
+    }
+    let until = now + Duration::from_millis(ms);
+    state.marks.push(Mark::new(shape, points, rgb, anchor, label, now, until));
+    drop(state);
+    post_redraw();
     Ok(())
 }
 
 // Marks describe the screen as it was; the agent's next action wipes them with a short fade.
-#[pyfunction]
-pub fn overlay_clear_marks(py: Python<'_>) {
-    py.detach(|| {
-        let now = Instant::now();
-        let mut state = lock(&STATE);
-        state.marks.iter_mut().for_each(|m| m.fade_out(now));
-        drop(state);
-        post_redraw();
-    });
+pub(crate) fn clear_marks() {
+    let now = Instant::now();
+    let mut state = lock(&STATE);
+    state.marks.iter_mut().for_each(|m| m.fade_out(now));
+    drop(state);
+    post_redraw();
 }
 
-#[pyfunction]
-pub fn overlay_clear(py: Python<'_>) {
-    py.detach(|| {
-        let now = Instant::now();
-        let mut state = lock(&STATE);
-        let st = &mut *state;
-        st.marks.iter_mut().chain(st.reply.as_mut()).for_each(|m| m.fade_out(now));
-        st.caption = None;
-        // Keep the session indicator independent of temporary caption/circle clearing.
-        drop(state);
-        post_redraw();
-    });
+pub(crate) fn clear() {
+    let now = Instant::now();
+    let mut state = lock(&STATE);
+    let st = &mut *state;
+    st.marks.iter_mut().chain(st.reply.as_mut()).for_each(|m| m.fade_out(now));
+    st.caption = None;
+    // Keep the session indicator independent of temporary caption/circle clearing.
+    drop(state);
+    post_redraw();
 }
 
-#[pyfunction]
-#[pyo3(signature = (status=None, detail=None))]
-pub fn overlay_status(py: Python<'_>, status: Option<&str>, detail: Option<&str>) {
+pub(crate) fn set_status(status: Option<&str>, detail: Option<&str>) {
     let next = indicator(status, detail);
-    py.detach(|| {
-        let mut state = lock(&STATE);
-        if state.status == next {
-            return;
-        }
-        state.status = next;
-        drop(state);
-        post_redraw();
-    });
+    let mut state = lock(&STATE);
+    if state.status == next {
+        return;
+    }
+    state.status = next;
+    drop(state);
+    post_redraw();
 }
 
 #[cfg(test)]

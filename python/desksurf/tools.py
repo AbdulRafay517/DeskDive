@@ -26,7 +26,6 @@ _RAYCAST_OPEN_MS = 350  # longest wait for Raycast's window, which must be there
 _RAYCAST_RESULTS_MS = 750  # and for the results of what was typed
 _RAYCAST_STILL_MS = 500  # they arrive in parts, and Enter runs whatever is on top
 _WAIT_POLL_S = 0.25
-_CLICK_GAP_S = 0.08  # between the clicks of click_all, so that the app takes each one in
 CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret or the cursor stays at or below this; a new button or dialog does not
 
 
@@ -64,6 +63,13 @@ class ToolContext:
 
     def report(self, activity: str) -> None:
         self.activity.report(activity)
+
+    # Ends a running wait or click_all; with named_click, also a click_named still looking for its target.
+    def cancel_tool(self, *, named_click: bool = False) -> None:
+        self.superseded.set()
+        if named_click:
+            self.named_click_cancelled.set()
+        self.native.cancel_tool(named_click)
 
     def update_frame(self, frame: FrameLike) -> bool:
         """Replace the latest frame and invalidate stale baselines if capture geometry changed."""
@@ -319,67 +325,6 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True, "launched": match.app.name, "window_in_front": window}
 
 
-async def _list_windows(args: Args, ctx: ToolContext) -> Result:
-    windows = await ctx.to_thread(ctx.native.list_windows)
-    return {
-        "ok": True,
-        "windows": [
-            {"id": handle, "app": app, "title": title, "minimized": minimized, "in_front": in_front}
-            for handle, app, title, minimized, in_front in windows
-        ],
-    }
-
-
-async def _window_title(handle: int, ctx: ToolContext) -> str | None:
-    return next((title for found, _, title, *_ in await ctx.to_thread(ctx.native.list_windows) if found == handle), None)
-
-
-async def _focus_window(args: Args, ctx: ToolContext) -> Result:
-    handle = int(_num(args, "id"))
-    title = await _window_title(handle, ctx)
-    if title is None:
-        return {"error": "window_not_found"}
-    if not await ctx.to_thread(ctx.native.focus_window, handle):
-        return {"error": "not_in_front", "title": title}
-    return {"ok": True, "window_in_front": title}
-
-
-async def _close_window(args: Args, ctx: ToolContext) -> Result:
-    handle = int(_num(args, "id"))
-    title = await _window_title(handle, ctx)
-    if title is None:
-        return {"error": "window_not_found"}
-    return {"ok": True, "closed" if await ctx.to_thread(ctx.native.close_window, handle) else "still_open": title}
-
-
-async def _hover(args: Args, ctx: ToolContext) -> Result:
-    x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await ctx.to_thread(ctx.native.hover, x, y)
-    return {"ok": True}
-
-
-async def _click(args: Args, ctx: ToolContext) -> Result:
-    x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await ctx.to_thread(ctx.native.click, x, y, str(args.get("button", "left")), bool(args.get("double", False)))
-    return {"ok": True}
-
-
-async def _click_all(args: Args, ctx: ToolContext) -> Result:
-    flat = args["points"]
-    if not isinstance(flat, list) or not flat or len(flat) % 2:
-        return {"error": "points_not_in_pairs"}
-    frame = _need_frame(ctx)
-    points = [frame_to_screen(float(x), float(y), frame) for x, y in zip(flat[0::2], flat[1::2])]
-    ctx.superseded.clear()
-    for i, (x, y) in enumerate(points):
-        if i:
-            await asyncio.sleep(_CLICK_GAP_S)
-            if ctx.superseded.is_set():
-                return {"error": "interrupted", "clicked": i}
-        await ctx.to_thread(ctx.native.click, x, y)
-    return {"ok": True, "clicked": len(points)}
-
-
 def _on_frame(x: int, y: int, frame: FrameLike) -> bool:
     return (
         frame.screen_left <= x < frame.screen_left + frame.screen_width
@@ -409,22 +354,6 @@ async def _click_named(args: Args, ctx: ToolContext) -> Result:
     ((x, y),) = targets
     await ctx.to_thread(ctx.native.click, x, y, "left", bool(args.get("double", False)))
     return {"ok": True, "clicked": name}
-
-
-async def _scroll(args: Args, ctx: ToolContext) -> Result:
-    x, y = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await ctx.to_thread(ctx.native.scroll, x, y, int(_num(args, "notches")))
-    return {"ok": True}
-
-
-async def _press_keys(args: Args, ctx: ToolContext) -> Result:
-    await ctx.to_thread(ctx.native.press_keys, str(args["combo"]))
-    return {"ok": True}
-
-
-async def _type_text(args: Args, ctx: ToolContext) -> Result:
-    await ctx.to_thread(ctx.native.paste_text, str(args["text"]), bool(args.get("replace")))
-    return {"ok": True}
 
 
 async def _find_element(args: Args, ctx: ToolContext) -> Result:
@@ -522,10 +451,6 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
         await asyncio.sleep(_WAIT_POLL_S)
 
 
-async def _look(args: Args, ctx: ToolContext) -> Result:
-    return {"ok": True}  # the screenshot is attached to every tool result
-
-
 async def _point_at(args: Args, ctx: ToolContext) -> Result:
     point = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
     await ctx.to_thread(overlay.mark, ctx.native, "circle", [point], _POINT_MS)
@@ -573,6 +498,8 @@ _BACKGROUND = frozenset({"wait", "run_powershell", "launch_app"})
 # Tools that read the desktop and change nothing, so they need no place in the order of actions.
 _OBSERVES = frozenset({"look", "find_element", "list_windows"})
 
+_OWN = frozenset(d["name"] for d in [*TOOL_DECLARATIONS, POWERSHELL_DECLARATION, RAYCAST_DECLARATION])
+
 # Tools that draw on the overlay. Every other tool that is not an observation is an action, and an action wipes the
 # marks: they described the screen as it was before it.
 _DRAWS = frozenset({"show_text", "point_at", "annotate"})
@@ -596,7 +523,7 @@ def label_unchanged(name: str, result: Result, before: FrameLike | None, after: 
     """The result, saying so if the action worked as far as its tool knows but no part of the screen has changed."""
     # A single cell is enough here: a ticked box or a short word is an effect, though too small to be a new screen.
     # Browser tools answer from the page itself.
-    if before is None or name not in _HANDLERS or not shows_on_screen(name) or result.get("error"):
+    if before is None or name not in _OWN or not shows_on_screen(name) or result.get("error"):
         return result
     if after.changed_cells(before):
         return result
@@ -638,19 +565,9 @@ async def _raycast(args: Args, ctx: ToolContext) -> Result:
 
 _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
-    "list_windows": _list_windows,
-    "focus_window": _focus_window,
-    "close_window": _close_window,
-    "hover": _hover,
-    "click": _click,
-    "click_all": _click_all,
     "click_named": _click_named,
-    "scroll": _scroll,
-    "press_keys": _press_keys,
-    "type_text": _type_text,
     "find_element": _find_element,
     "show_text": _show_text,
-    "look": _look,
     "point_at": _point_at,
     "annotate": _annotate,
     "wait": _wait,
@@ -712,13 +629,21 @@ def tool_status(name: str, args: Args) -> str:
     return f"Running {name.replace('_', ' ')}"
 
 
+async def _run_in_rust(name: str, args: Args, ctx: ToolContext) -> Result:
+    result = await ctx.to_thread(ctx.native.run_tool, name, args, ctx.frame)
+    if result.get("error") == "failed":
+        logger.error("tool failed", extra={"tool": name})
+    return result
+
+
 async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
     if name != "wait":
         ctx.wait_baseline = None
     handler = _HANDLERS.get(name)
+    in_rust = handler is None and ctx.native.handles_tool(name)
     browser = ctx.browser
-    is_browser_tool = handler is None and browser is not None and name in browser.names
-    if handler is None and not is_browser_tool:
+    is_browser_tool = handler is None and not in_rust and browser is not None and name in browser.names
+    if handler is None and not in_rust and not is_browser_tool:
         return {"error": "unknown_tool"}
     try:
         if ctx.control is not None:
@@ -729,6 +654,8 @@ async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
         ):
             if not only_observes(name) and name not in _DRAWS and name != "wait":
                 overlay.clear_marks(ctx.native)
+            if in_rust:
+                return await _run_in_rust(name, args, ctx)
             if handler is None and browser is not None:
                 return await browser.call(name, args)
             assert handler is not None

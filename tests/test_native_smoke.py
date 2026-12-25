@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 from desksurf import _native
-from desksurf.coords import frame_to_screen
 from PIL import Image
 
 
@@ -329,12 +328,24 @@ def test_replacing_text_leaves_only_the_new_text(window: tk.Toplevel, frozen_s: 
     assert entry.get() == "new text"
 
 
+def test_bad_arguments_run_nothing() -> None:
+    _native.start()
+    _native.reset_gate()
+    frame = _native.capture_frame()
+    assert _native.run_tool("click", {"x": "left", "y": 5}, frame) == {
+        "error": "bad_arguments", "detail": "x: expected a number",
+    }
+    assert _native.run_tool("click", {"y": 5}, frame)["error"] == "bad_arguments"
+    assert _native.run_tool("click", {"x": "12", "y": 5.0}, None) == {"error": "no_frame"}
+    assert _native.run_tool("nope", {}, frame) == {"error": "unknown_tool"}
+
+
 def test_click_lands_where_the_model_points(window: tk.Toplevel) -> None:
     # Full path on the real display: a 0-1000 point -> screen pixels -> SendInput -> a window of our own.
     _native.start()
     _native.reset_gate()
     frame = _native.capture_frame()
-    sx, sy = frame_to_screen(500, 500, frame)
+    sx, sy = frame.screen_left + frame.screen_width // 2, frame.screen_top + frame.screen_height // 2
     window.geometry(f"400x300+{sx - 200}+{sy - 150}")
     hits: list[tuple[int, int]] = []
     window.bind("<Button-1>", lambda e: hits.append((e.x_root, e.y_root)))
@@ -342,7 +353,7 @@ def test_click_lands_where_the_model_points(window: tk.Toplevel) -> None:
     deadline = time.monotonic() + 0.5
     while time.monotonic() < deadline:
         window.update()
-    _native.click(sx, sy)
+    assert _native.run_tool("click", {"x": 500, "y": 500}, frame) == {"ok": True}
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline and not hits:
         window.update()

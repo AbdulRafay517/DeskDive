@@ -159,7 +159,7 @@ class Agent:
         elif self.busy and _CORRECTION.match(text):
             self._interrupt()
         elif self._acting == "wait":
-            self.ctx.superseded.set()  # waiting is never worth delaying what the user just said
+            self.ctx.cancel_tool()  # waiting is never worth delaying what the user just said
         self._inbox.append(heard)
         self._wake.set()
 
@@ -167,8 +167,7 @@ class Agent:
         if self._thinking is not None:
             self._thinking.cancel()
         if self._acting is not None:
-            self.ctx.named_click_cancelled.set()
-            self.ctx.superseded.set()
+            self.ctx.cancel_tool(named_click=True)
             _native.cancel_decision()
             overlay.clear(_native)
 

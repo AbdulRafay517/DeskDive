@@ -1,14 +1,12 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
 
 const MAX_DEPTH: u32 = 12;
 const BUDGET: Duration = Duration::from_millis(1500);
 
-type Hit = (String, String, i32, i32);
+pub(crate) type Hit = (String, String, i32, i32);
 
 fn automation() -> Result<UIAutomation, String> {
     // new() inits COM (MTA) on this thread; fall back if the thread is already STA.
@@ -57,7 +55,7 @@ fn hit(el: &UIElement, needle: &str) -> Option<Hit> {
     ))
 }
 
-fn search(name: &str, limit: usize) -> Result<Vec<Hit>, String> {
+pub(crate) fn find_elements(name: &str, limit: usize) -> Result<Vec<Hit>, String> {
     let ua = automation()?;
     let walker = ua
         .get_control_view_walker()
@@ -83,11 +81,4 @@ fn search(name: &str, limit: usize) -> Result<Vec<Hit>, String> {
     }
     hits.truncate(limit);
     Ok(hits)
-}
-
-#[pyfunction]
-#[pyo3(signature = (name, limit = 10))]
-pub fn find_elements(py: Python<'_>, name: String, limit: usize) -> PyResult<Vec<Hit>> {
-    py.detach(|| search(&name, limit))
-        .map_err(PyRuntimeError::new_err)
 }

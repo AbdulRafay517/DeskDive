@@ -7,15 +7,13 @@ mod hooks;
 mod input;
 mod ink;
 mod overlay;
+mod py;
+pub mod tools;
 mod uia;
 
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-
-pyo3::create_exception!(desksurf._native, Blocked, pyo3::exceptions::PyRuntimeError);
 
 static START: Once = Once::new();
 
@@ -34,52 +32,22 @@ fn start_all(steps: &[Step<'_>]) -> Result<(), String> {
     Ok(())
 }
 
-#[pyfunction]
-fn start(py: Python<'_>) -> PyResult<()> {
-    py.detach(|| {
-        START.call_once(|| {
-            // Fails harmlessly if the host process already fixed its DPI context.
-            // SAFETY: plain Win32 call with a constant context handle.
-            let _ = unsafe {
-                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-            };
-        });
-        start_all(&[
-            (&hooks::start_hooks, &hooks::stop_hooks),
-            (&capture::start_capture, &capture::stop_capture),
-            (&overlay::start_overlay, &overlay::stop_overlay),
-        ])
-    })
-    .map_err(PyRuntimeError::new_err)
+fn start() -> Result<(), String> {
+    START.call_once(|| {
+        // Fails harmlessly if the host process already fixed its DPI context.
+        // SAFETY: plain Win32 call with a constant context handle.
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    });
+    start_all(&[
+        (&hooks::start_hooks, &hooks::stop_hooks),
+        (&capture::start_capture, &capture::stop_capture),
+        (&overlay::start_overlay, &overlay::stop_overlay),
+    ])
 }
 
-#[pyfunction]
-fn stop(py: Python<'_>) -> PyResult<()> {
-    py.detach(|| {
-        input::finish_paste();
-        overlay::stop_overlay()
-            .and(capture::stop_capture())
-            .and(hooks::stop_hooks())
-    })
-        .map_err(PyRuntimeError::new_err)
-}
-
-#[pymodule]
-mod _native {
-    #[pymodule_export]
-    use super::capture::{await_screen, backdrop_luma, capture_frame, now_ms, Frame};
-    #[pymodule_export]
-    use super::desktop::{launch_app, list_windows, wait_for_new_window, window_in_front};
-    #[pymodule_export]
-    use super::hooks::{await_decision, cancel_decision, poll_event, reset_gate, set_agent_control};
-    #[pymodule_export]
-    use super::input::{click, close_window, focus_window, hover, paste_text, press_keys, scroll};
-    #[pymodule_export]
-    use super::overlay::{overlay_clear, overlay_clear_marks, overlay_mark, overlay_status, overlay_text};
-    #[pymodule_export]
-    use super::uia::find_elements;
-    #[pymodule_export]
-    use super::{start, stop, Blocked};
+fn stop() -> Result<(), String> {
+    input::finish_paste();
+    overlay::stop_overlay().and(capture::stop_capture()).and(hooks::stop_hooks())
 }
 
 #[cfg(test)]

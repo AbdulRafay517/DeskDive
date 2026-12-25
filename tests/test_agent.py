@@ -43,7 +43,7 @@ class Reply:
 
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
     frame = None if jpeg is None else fake_frame(jpeg)
-    return ToolContext(cast(ModuleType, SimpleNamespace()), frame, [])
+    return ToolContext(cast(ModuleType, SimpleNamespace(cancel_tool=lambda named_click: None)), frame, [])
 
 
 def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dict[str, Any]:

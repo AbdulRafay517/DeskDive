@@ -4,6 +4,7 @@ from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import pytest
+from desksurf import _native
 from desksurf import tools as tools_mod
 from desksurf.apps import StartApp
 from desksurf.browser import Browser, to_declarations
@@ -35,82 +36,19 @@ def make_ctx(frame: object = FRAME, **overrides: object) -> tuple[ToolContext, l
     names = ("click", "scroll", "press_keys", "paste_text", "overlay_text", "overlay_mark", "overlay_clear")
     fields = {n: rec(n) for n in names}
     fields["await_decision"] = lambda ms: True
+    fields["handles_tool"] = _native.handles_tool
+    fields["cancel_tool"] = lambda named_click: None
+    fields["run_tool"] = lambda name, args, seen: calls.append(("run_tool", name, args, seen)) or {"ok": True}
     fields["find_elements"] = lambda name, limit=10: [("Send", "Button", 1280, 720)]
     fields.update(overrides)
     native = SimpleNamespace(Blocked=Blocked, **fields)
     return ToolContext(cast(ModuleType, native), cast(FrameLike | None, frame), APPS), calls
 
 
-def test_click_converts_to_screen() -> None:
+def test_rust_runs_a_tool_on_the_frame_the_model_saw() -> None:
     ctx, calls = make_ctx()
     assert asyncio.run(dispatch("click", {"x": 500, "y": 500}, ctx)) == {"ok": True}
-    assert calls == [("click", 1280, 720, "left", False)]
-
-
-def test_hover_moves_to_the_same_point_as_click_without_clicking() -> None:
-    moves: list[tuple[int, int]] = []
-    ctx, calls = make_ctx(hover=lambda x, y: moves.append((x, y)))
-    assert asyncio.run(dispatch("hover", {"x": 500, "y": 500}, ctx)) == {"ok": True}
-    assert moves == [(1280, 720)] and calls == []
-
-
-def test_list_windows_result_shape_is_unchanged() -> None:
-    ctx, _ = make_ctx(list_windows=lambda: [(7, "Notepad", "a.txt", False, True)])
-    assert asyncio.run(dispatch("list_windows", {}, ctx)) == {
-        "ok": True, "windows": [{"id": 7, "app": "Notepad", "title": "a.txt", "minimized": False, "in_front": True}],
-    }
-
-
-def test_two_windows_of_one_app_are_listed_and_the_minimized_one_can_be_focused() -> None:
-    windows = [(11, "brave", "First", False, True), (22, "brave", "Second", True, False)]
-    focused: list[int] = []
-    ctx, _ = make_ctx(list_windows=lambda: windows, focus_window=lambda handle: focused.append(handle) or handle == 22)
-    listed = asyncio.run(dispatch("list_windows", {}, ctx))["windows"]
-    assert listed[1] == {"id": 22, "app": "brave", "title": "Second", "minimized": True, "in_front": False}
-    assert asyncio.run(dispatch("focus_window", {"id": 22}, ctx)) == {"ok": True, "window_in_front": "Second"}
-    assert asyncio.run(dispatch("focus_window", {"id": 11}, ctx))["error"] == "not_in_front"
-    assert asyncio.run(dispatch("focus_window", {"id": 99}, ctx)) == {"error": "window_not_found"}
-    assert focused == [22, 11]
-
-
-def test_closing_a_window_names_that_window_and_says_when_it_stays_open() -> None:
-    windows = [(11, "Code", "First", False, True), (22, "Code", "Second", True, False)]
-    closed: list[int] = []
-    ctx, _ = make_ctx(list_windows=lambda: windows, close_window=lambda handle: closed.append(handle) or handle == 22)
-    assert asyncio.run(dispatch("close_window", {"id": 22}, ctx)) == {"ok": True, "closed": "Second"}
-    assert asyncio.run(dispatch("close_window", {"id": 11}, ctx)) == {"ok": True, "still_open": "First"}
-    assert asyncio.run(dispatch("close_window", {"id": 99}, ctx)) == {"error": "window_not_found"}
-    assert closed == [22, 11]
-
-
-def test_click_all_clicks_every_point_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tools_mod, "_CLICK_GAP_S", 0)
-    ctx, calls = make_ctx()
-    result = asyncio.run(dispatch("click_all", {"points": [500, 500, 250, 0, 500, 500]}, ctx))
-    assert result == {"ok": True, "clicked": 3}
-    assert calls == [("click", 1280, 720), ("click", 640, 0), ("click", 1280, 720)]
-
-
-def test_click_all_stops_as_soon_as_the_user_interrupts(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tools_mod, "_CLICK_GAP_S", 0)
-    clicks: list[tuple[int, int]] = []
-
-    def click(x: int, y: int) -> None:
-        clicks.append((x, y))
-        ctx.superseded.set()
-
-    ctx, _ = make_ctx(click=click)
-    ctx.superseded.set()  # left over from an earlier interruption: must not stop this one
-    result = asyncio.run(dispatch("click_all", {"points": [0, 0, 500, 500]}, ctx))
-    assert result == {"error": "interrupted", "clicked": 1}
-    assert len(clicks) == 1
-
-
-@pytest.mark.parametrize("points", [[], [500], [1, 2, 3], "1,2"])
-def test_click_all_rejects_points_that_are_not_pairs(points: object) -> None:
-    ctx, calls = make_ctx()
-    assert asyncio.run(dispatch("click_all", {"points": points}, ctx))["error"] == "points_not_in_pairs"
-    assert calls == []
+    assert calls == [("run_tool", "click", {"x": 500, "y": 500}, FRAME)]
 
 
 def test_click_named_uses_the_exact_accessibility_target() -> None:
@@ -137,19 +75,6 @@ def test_click_named_refuses_uncertain_targets(hits: list[tuple[str, str, int, i
     ctx, calls = make_ctx(find_elements=lambda name, limit: hits)
     assert asyncio.run(dispatch("click_named", {"name": "Target"}, ctx)) == {"error": error}
     assert calls == []
-
-
-def test_blocked_reported_not_raised() -> None:
-    def boom(*_: object) -> None:
-        raise Blocked("user_active")
-
-    ctx, _ = make_ctx(click=boom)
-    assert asyncio.run(dispatch("click", {"x": 1, "y": 1}, ctx)) == {"error": "blocked", "reason": "user_active"}
-
-
-def test_click_without_frame() -> None:
-    ctx, _ = make_ctx(frame=None)
-    assert asyncio.run(dispatch("click", {"x": 1, "y": 1}, ctx)) == {"error": "no_frame"}
 
 
 def test_ambiguous_app() -> None:
@@ -205,7 +130,7 @@ def test_actions_wipe_marks_but_drawing_and_looking_do_not() -> None:
     asyncio.run(dispatch("look", {}, ctx))
     assert ("clear_marks",) not in calls
     asyncio.run(dispatch("click", {"x": 500, "y": 500}, ctx))
-    assert calls[-2:] == [("clear_marks",), ("click", 1280, 720, "left", False)]
+    assert calls[-2:] == [("clear_marks",), ("run_tool", "click", {"x": 500, "y": 500}, FRAME)]
 
 
 def test_find_element_maps_to_frame() -> None:
@@ -227,11 +152,6 @@ def test_find_element_without_frame() -> None:
 def test_empty_app_name_not_found() -> None:
     ctx, _ = make_ctx()
     assert asyncio.run(dispatch("launch_app", {"name": "  "}, ctx)) == {"error": "not_found"}
-
-
-def test_unexpected_error_is_contained() -> None:
-    ctx, _ = make_ctx()
-    assert asyncio.run(dispatch("click", {"y": 1}, ctx))["error"] == "failed"
 
 
 def test_declarations_match_dispatch() -> None:
@@ -330,18 +250,6 @@ def test_wait_ends_when_a_newer_call_replaces_it() -> None:
     assert "interrupted" in asyncio.run(scenario())
 
 
-def test_type_text_replace_is_one_native_call() -> None:
-    ctx, calls = make_ctx()
-    assert asyncio.run(dispatch("type_text", {"text": "Jat Abrar-ul-Haq", "replace": True}, ctx)) == {"ok": True}
-    assert calls == [("paste_text", "Jat Abrar-ul-Haq", True)]
-
-
-def test_type_text_inserts_by_default() -> None:
-    ctx, calls = make_ctx()
-    asyncio.run(dispatch("type_text", {"text": "hello"}, ctx))
-    assert calls == [("paste_text", "hello", False)]
-
-
 def _raycast_ctx() -> tuple[ToolContext, list[tuple], list[tuple]]:
     awaited: list[tuple] = []
     seqs = itertools.count(1)
@@ -397,12 +305,6 @@ def test_powershell_unavailable_when_disabled() -> None:
     ctx, _ = make_ctx()
     ctx.powershell = False
     assert asyncio.run(dispatch("run_powershell", {"command": "Get-Date"}, ctx))["error"] == "unavailable"
-
-
-def test_look_touches_nothing() -> None:
-    ctx, calls = make_ctx()
-    assert asyncio.run(dispatch("look", {}, ctx)) == {"ok": True}
-    assert calls == []
 
 
 @pytest.mark.parametrize("title", ["Untitled - Notepad", None])

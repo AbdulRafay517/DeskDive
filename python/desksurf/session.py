@@ -228,11 +228,11 @@ def _cancel_calls(ids: set[str], tools: _Tools, ctx: ToolContext) -> None:
         tools.continuation_call = None
     acting = tools.acting.running
     if acting is not None and acting.name == "click_named" and acting.id in ids:
-        ctx.named_click_cancelled.set()
+        ctx.cancel_tool(named_click=True)
     if any(lane.running is not None and lane.running.id in ids for lane in tools.lanes):
         # The running actions that can still be stopped: a pending confirmation and a wait.
         _native.cancel_decision()
-        ctx.superseded.set()
+        ctx.cancel_tool()
     logger.info("tool calls cancelled", extra={"ids": sorted(ids)})
 
 
@@ -246,7 +246,7 @@ def _enqueue(call: types.FunctionCall, tools: _Tools, ctx: ToolContext) -> None:
         tools.continuation_ready = False
     # A wait still running when the model sends its next action would hold that action back for up to 10 s; the model
     # has moved on, so the wait ends now.
-    ctx.superseded.set()
+    ctx.cancel_tool()
 
 
 def _next_step(call: types.FunctionCall) -> str:

@@ -4,7 +4,6 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use pyo3::prelude::*;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -171,17 +170,14 @@ pub(crate) fn stop_hooks() -> Result<(), String> {
         .map_err(|_| "hook thread panicked".to_string())
 }
 
-#[pyfunction]
-pub fn poll_event(py: Python<'_>) -> Option<&'static str> {
-    py.detach(|| {
-        state().events.pop_front().map(|e| match e {
-            GateEvent::Cancel => "cancel",
-            GateEvent::UserTookOver => "user_took_over",
-        })
+pub(crate) fn poll_event() -> Option<&'static str> {
+    state().events.pop_front().map(|e| match e {
+        GateEvent::Cancel => "cancel",
+        GateEvent::UserTookOver => "user_took_over",
     })
 }
 
-fn wait_decision(timeout_ms: u64) -> bool {
+pub(crate) fn wait_decision(timeout_ms: u64) -> bool {
     let mut s = state();
     if matches!(s.gate.check(now_ms()), Err(BlockReason::UserControl)) {
         return false;
@@ -197,13 +193,8 @@ fn wait_decision(timeout_ms: u64) -> bool {
     s.decision.take().unwrap_or(false)
 }
 
-#[pyfunction]
-pub fn await_decision(py: Python<'_>, timeout_ms: u64) -> bool {
-    py.detach(|| wait_decision(timeout_ms))
-}
-
 // Answers a pending await_decision with "no"; a no-op when nothing is waiting.
-fn abort_decision() {
+pub(crate) fn abort_decision() {
     let mut s = state();
     if s.deciding {
         s.deciding = false;
@@ -212,33 +203,22 @@ fn abort_decision() {
     }
 }
 
-#[pyfunction]
-pub fn cancel_decision(py: Python<'_>) {
-    py.detach(abort_decision);
+pub(crate) fn reset_gate() {
+    let mut s = state();
+    s.gate.reset();
+    s.events.clear();
 }
 
-#[pyfunction]
-pub fn reset_gate(py: Python<'_>) {
-    py.detach(|| {
-        let mut s = state();
-        s.gate.reset();
-        s.events.clear();
-    });
-}
-
-#[pyfunction]
-pub fn set_agent_control(py: Python<'_>, enabled: bool) {
-    py.detach(|| {
-        let _admission = INPUT_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = state();
-        s.gate.set_agent_control(enabled);
-        s.events.clear();
-        if !enabled && s.deciding {
-            s.deciding = false;
-            s.decision = Some(false);
-            DECIDED.notify_all();
-        }
-    });
+pub(crate) fn set_agent_control(enabled: bool) {
+    let _admission = INPUT_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = state();
+    s.gate.set_agent_control(enabled);
+    s.events.clear();
+    if !enabled && s.deciding {
+        s.deciding = false;
+        s.decision = Some(false);
+        DECIDED.notify_all();
+    }
 }
 
 #[cfg(test)]

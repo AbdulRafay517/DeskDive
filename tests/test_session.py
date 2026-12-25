@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import mcp
 import pytest
+from desksurf import _native
 from desksurf import session as sess
 from desksurf.browser import Browser
 from desksurf.coords import FrameLike
@@ -30,9 +31,17 @@ class FakeSession:
         self.full.append(function_responses)
 
 
+def _tools_native(**fields: Any) -> ModuleType:
+    """The parts of the native module that dispatch uses. Every tool Rust runs succeeds."""
+    return cast(ModuleType, SimpleNamespace(**{
+        "Blocked": RuntimeError, "handles_tool": _native.handles_tool, "cancel_tool": lambda named_click: None,
+        "run_tool": lambda name, args, seen: {"ok": True}, **fields,
+    }))
+
+
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
     frame = None if jpeg is None else fake_frame(jpeg)
-    return ToolContext(cast(ModuleType, SimpleNamespace()), frame, [])
+    return ToolContext(_tools_native(), frame, [])
 
 
 @pytest.mark.parametrize(("model", "backend", "expected"), [
@@ -97,8 +106,7 @@ def _fake_capture(monkeypatch: pytest.MonkeyPatch, jpeg: bytes, *, changed: bool
 def test_worker_skips_cancelled_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_capture(monkeypatch, b"after")
     pressed: list[str] = []
-    native = SimpleNamespace(Blocked=RuntimeError, press_keys=pressed.append)
-    ctx = ToolContext(cast(ModuleType, native), None, [])
+    ctx = ToolContext(_tools_native(run_tool=lambda name, args, seen: pressed.append(args["combo"]) or {"ok": True}), None, [])
     fake = FakeSession()
 
     async def scenario() -> None:
@@ -206,8 +214,7 @@ def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyP
     # Measured: frames streamed while a call is pending reach the model, but the newest can predate the action, so the
     # result carries the screen as it is after the action.
     _fake_capture(monkeypatch, b"after-click")
-    native = SimpleNamespace(Blocked=RuntimeError, press_keys=lambda combo: None)
-    ctx = ToolContext(cast(ModuleType, native), None, [])
+    ctx = ToolContext(_tools_native(), None, [])
     fake = FakeSession()
 
     async def scenario() -> None:
@@ -374,7 +381,7 @@ def _waiting_worker(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeSession, ToolC
     _fake_capture(monkeypatch, b"after")
     monkeypatch.setattr(sess._native, "overlay_text", lambda t, ms, **kw: None, raising=False)
     monkeypatch.setattr(sess._native, "cancel_decision", lambda: None, raising=False)
-    ctx = ToolContext(cast(ModuleType, SimpleNamespace(Blocked=RuntimeError)), fake_frame(b"before"), [])
+    ctx = ToolContext(_tools_native(), fake_frame(b"before"), [])
     return FakeSession(), ctx, sess._Tools(), sess._Turn()
 
 
@@ -398,7 +405,6 @@ def test_user_turn_during_a_pending_wait_leaves_it_running(monkeypatch: pytest.M
 
 def test_next_action_ends_a_pending_wait_without_a_second_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     fake, ctx, tools, turn = _waiting_worker(monkeypatch)
-    cast(SimpleNamespace, ctx.native).press_keys = lambda combo: None
 
     async def scenario() -> None:
         worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
