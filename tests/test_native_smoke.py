@@ -274,6 +274,35 @@ def test_waiting_for_a_new_window_ignores_the_old_one_and_gives_up() -> None:
     assert time.perf_counter() - started < 0.5
 
 
+def test_closing_a_window_leaves_the_other_window_of_the_app_open(tk_app: tk.Tk) -> None:
+    _native.start()
+    _native.reset_gate()
+    names = ("DeskSurf close test 1", "DeskSurf close test 2", "DeskSurf close test 3")
+    windows = [tk.Toplevel(tk_app) for _ in names]
+    for name, top in zip(names, windows):
+        top.title(name)
+        top.geometry("300x80+400+300")
+    windows[2].protocol("WM_DELETE_WINDOW", lambda: None)  # like an app asking to save
+
+    def close(name: str) -> bool:
+        tk_app.update()
+        handle = next(handle for handle, _, title, *_ in _native.list_windows() if title == name)
+        with ThreadPoolExecutor(1) as pool:
+            closing = pool.submit(_native.close_window, handle)
+            while not closing.done():
+                tk_app.update()
+                time.sleep(0.005)
+        return closing.result()
+
+    assert close(names[0]) is True
+    assert close(names[2]) is False
+    tk_app.update()
+    assert [title for _, _, title, *_ in _native.list_windows() if title in names[:2]] == [names[1]]
+    for top in windows[1:]:
+        top.destroy()
+    tk_app.update()
+
+
 @pytest.mark.parametrize("frozen_s", [0.0, 0.9], ids=["quick app", "slow app"])
 def test_replacing_text_leaves_only_the_new_text(window: tk.Toplevel, frozen_s: float) -> None:
     _native.start()

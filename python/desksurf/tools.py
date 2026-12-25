@@ -122,6 +122,14 @@ TOOL_DECLARATIONS: list[dict] = [
         ["id"],
     ),
     _decl(
+        "close_window",
+        "Close one open window, whichever window is in front, as its own close button does. The app's other windows stay open. "
+        "Returns closed with the window's title, or still_open with it when the window has not closed: the app may be asking "
+        "to save.",
+        {"id": {**_INT, "description": "The window's id from list_windows"}},
+        ["id"],
+    ),
+    _decl(
         "hover",
         "Move the mouse to a point and leave it there without clicking, to show a tooltip, preview or hover menu.",
         {"x": _X, "y": _Y},
@@ -322,14 +330,26 @@ async def _list_windows(args: Args, ctx: ToolContext) -> Result:
     }
 
 
+async def _window_title(handle: int, ctx: ToolContext) -> str | None:
+    return next((title for found, _, title, *_ in await ctx.to_thread(ctx.native.list_windows) if found == handle), None)
+
+
 async def _focus_window(args: Args, ctx: ToolContext) -> Result:
     handle = int(_num(args, "id"))
-    title = next((title for found, _, title, *_ in await ctx.to_thread(ctx.native.list_windows) if found == handle), None)
+    title = await _window_title(handle, ctx)
     if title is None:
         return {"error": "window_not_found"}
     if not await ctx.to_thread(ctx.native.focus_window, handle):
         return {"error": "not_in_front", "title": title}
     return {"ok": True, "window_in_front": title}
+
+
+async def _close_window(args: Args, ctx: ToolContext) -> Result:
+    handle = int(_num(args, "id"))
+    title = await _window_title(handle, ctx)
+    if title is None:
+        return {"error": "window_not_found"}
+    return {"ok": True, "closed" if await ctx.to_thread(ctx.native.close_window, handle) else "still_open": title}
 
 
 async def _hover(args: Args, ctx: ToolContext) -> Result:
@@ -620,6 +640,7 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
     "list_windows": _list_windows,
     "focus_window": _focus_window,
+    "close_window": _close_window,
     "hover": _hover,
     "click": _click,
     "click_all": _click_all,
@@ -660,6 +681,8 @@ def tool_status(name: str, args: Args) -> str:
         return "Checking windows"
     if name == "focus_window":
         return "Switching window"
+    if name == "close_window":
+        return "Closing window"
     if name == "hover":
         return "Hovering"
     if name == "raycast":

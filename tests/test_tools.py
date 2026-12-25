@@ -73,6 +73,16 @@ def test_two_windows_of_one_app_are_listed_and_the_minimized_one_can_be_focused(
     assert focused == [22, 11]
 
 
+def test_closing_a_window_names_that_window_and_says_when_it_stays_open() -> None:
+    windows = [(11, "Code", "First", False, True), (22, "Code", "Second", True, False)]
+    closed: list[int] = []
+    ctx, _ = make_ctx(list_windows=lambda: windows, close_window=lambda handle: closed.append(handle) or handle == 22)
+    assert asyncio.run(dispatch("close_window", {"id": 22}, ctx)) == {"ok": True, "closed": "Second"}
+    assert asyncio.run(dispatch("close_window", {"id": 11}, ctx)) == {"ok": True, "still_open": "First"}
+    assert asyncio.run(dispatch("close_window", {"id": 99}, ctx)) == {"error": "window_not_found"}
+    assert closed == [22, 11]
+
+
 def test_click_all_clicks_every_point_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tools_mod, "_CLICK_GAP_S", 0)
     ctx, calls = make_ctx()

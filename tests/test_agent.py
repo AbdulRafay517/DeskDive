@@ -786,7 +786,7 @@ def test_an_action_after_a_lookup_is_still_checked(monkeypatch: pytest.MonkeyPat
     assert outcomes[1].result == SKIPPED_AS_STALE
 
 
-@pytest.mark.parametrize("name", ["launch_app", "focus_window"])
+@pytest.mark.parametrize("name", ["launch_app", "focus_window", "close_window"])
 def test_calls_that_name_their_target_run_on_a_changed_screen(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     _fake_native(monkeypatch)["cells"] = 40
     _, dispatched = _run_steps(monkeypatch, [[Call("c1", name, {})]], _ctx())

@@ -12,6 +12,7 @@ All notable changes to DeskSurf are documented here. The format follows
 
 - DeskSurf no longer repeats an action, and so undoes it, because an app was slow to show the result. It waits for the screen to react and settle, up to 1.5 seconds when nothing happens at first, notices faint changes on dark screens, tells the model when nothing has changed yet, and looks again before acting if the screen changed after the model last saw it.
 - A request now goes out with a screenshot taken at that moment instead of one up to a second old.
+- Asked to close a window, DeskSurf closes only that window. It used to close by app name, which could close the wrong window or every window of the app.
 - Asking DeskSurf to close its own window no longer destroys the overlay, which left the status and confirmation prompts invisible until a restart.
 - No step relies on a fixed pause for the app to react any more, including grouped actions and looks at the screen with Gemini Live. After typing, your clipboard comes back two seconds later instead of half a second, in the background, so a slow app no longer pastes your old text instead.
 - Replacing the text in a field selects and pastes in one step, so nothing you type can land in between.

@@ -6,15 +6,15 @@ use std::time::{Duration, Instant};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, IsIconic, ShowWindowAsync, SwitchToThisWindow,
+    GetSystemMetrics, IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SwitchToThisWindow, WM_CLOSE,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
 };
 
@@ -33,6 +33,8 @@ const PASTE_MIN: Duration = Duration::from_millis(500);
 const USER_WAIT: Duration = Duration::from_secs(5);
 // How long a window gets to come to the front.
 const FOCUS_WAIT: Duration = Duration::from_secs(1);
+// The longest a window gets to close before it is reported as still open.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 pub(crate) enum Fail {
     Blocked(&'static str),
@@ -372,6 +374,35 @@ pub fn focus_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
             }
             sleep(Duration::from_millis(20));
         }
+    })
+    .map_err(to_py)
+}
+
+/// Asks one window to close, as its own close button does. Returns whether it is gone; it may be asking to save instead.
+#[pyfunction]
+pub fn close_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
+    py.detach(|| {
+        let hwnd = HWND(handle as *mut _);
+        wait_for_user();
+        admit(|| {
+            // SAFETY: both calls accept any handle value; a stale one is reported as an error.
+            unsafe {
+                // Disabled while a dialog of its own is open: that has to be answered first.
+                if IsWindowEnabled(hwnd).as_bool() {
+                    PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| format!("close window: {e}"))?;
+                }
+            }
+            Ok(())
+        })?;
+        let deadline = Instant::now() + CLOSE_WAIT;
+        // SAFETY: IsWindowVisible accepts any handle value. An app that keeps running may only hide its window.
+        while unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(20));
+        }
+        Ok(true)
     })
     .map_err(to_py)
 }

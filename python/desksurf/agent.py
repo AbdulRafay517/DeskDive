@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 MAX_STEPS = 30  # per instruction; anything the user says resets the count
 _SETTLE_S = 0.7  # longest wait for a click, key press or typed text to show its result before the model sees the screen
-_NAMES_ITS_TARGET = frozenset({"launch_app", "focus_window"})  # right whatever is on the screen
+_NAMES_ITS_TARGET = frozenset({"launch_app", "focus_window", "close_window"})  # right whatever is on the screen
 _STALE_RECHECKS = 1  # in a row; after that the agent acts anyway, or a playing video would keep it from ever acting
 _STALE_REASON = "screen changed since you looked"
 _NOTICE_MS = 4000
