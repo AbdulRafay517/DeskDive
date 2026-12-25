@@ -19,13 +19,13 @@ jobs:
           python-version: "3.12"
       - name: Install the SDK wrappers
         run: python -m pip install .[dev]
-      - name: Rust tests and lints
+      - name: Rust tests
         # The tests of the worker start Python inside the test process, which finds its library through this.
         env:
           PYTHONHOME: ${{ env.pythonLocation }}
-        run: |
-          cargo test --locked
-          cargo clippy --locked
+        run: cargo test --locked
+      - name: Rust lints
+        run: cargo clippy --locked
       - name: Ruff
         run: ruff check python tests
       - name: Pytest

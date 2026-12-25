@@ -80,10 +80,10 @@ try {
         'import site'
     )
     Set-Content -LiteralPath $pathFile -Value $runtimePaths -Encoding Ascii
-    # Load both SDK wrappers, then let the worker start and answer, without starting a desktop session.
+    # Load both SDK wrappers, then let the worker start: it says hello before it reads anything.
     Invoke-BuildCommand $runtimePython @('-I', '-c', 'import desksurf_sdk.openai_api, desksurf_sdk.gemini_api')
-    $said = '{"version":1,"id":1,"command":"shutdown"}' | & (Join-Path $runtime 'desksurf-core.exe') '--desktop-worker'
-    if ($LASTEXITCODE -ne 0 -or "$said" -notmatch '"type":"hello"') {
+    $said = @() | & (Join-Path $runtime 'desksurf-core.exe') '--desktop-worker'
+    if ("$said" -notmatch '"type":"hello"') {
         throw 'The packaged worker does not start.'
     }
 

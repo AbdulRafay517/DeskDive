@@ -131,7 +131,7 @@ You also need:
     -Version 1.0.0-rc.1
 ```
 
-`-Version` defaults to the version in `pyproject.toml`. A pre-release suffix is allowed, but the core version must match `pyproject.toml`. `-Wheelhouse` points pip at a folder of cached wheels for offline builds.
+`-Version` defaults to the version in `pyproject.toml`. A pre-release suffix is allowed, but the core version must match `pyproject.toml`. `-Wheelhouse` points pip at a folder of cached wheels for offline builds; it must also hold `setuptools`, which packs the SDK wrappers.
 
 The output folder holds:
 
