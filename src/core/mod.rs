@@ -9,6 +9,7 @@ pub mod overlay_host;
 pub mod protocol;
 pub mod pyjson;
 pub mod sdk;
+pub mod session;
 pub mod settings;
 #[cfg(test)]
 mod testing;

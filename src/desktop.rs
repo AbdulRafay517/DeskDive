@@ -1,11 +1,17 @@
 use std::ffi::c_void;
+use std::fs::File;
+use std::io;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HWND, LPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Console::{SetStdHandle, STD_OUTPUT_HANDLE};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -118,6 +124,23 @@ pub(crate) fn wait_for_new_window(before: isize, timeout: Duration) -> Option<St
         sleep(WINDOW_POLL);
     }
     None
+}
+
+fn take_handle(handle: BorrowedHandle<'_>) -> io::Result<File> {
+    let own = handle.try_clone_to_owned()?;
+    // SAFETY: the handle is open while it is borrowed.
+    unsafe { SetHandleInformation(HANDLE(handle.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }?;
+    Ok(own.into())
+}
+
+/// Takes stdin and stdout over for the control channel: no child process inherits them, and whatever else writes to
+/// standard output writes to stderr instead.
+pub fn take_stdio() -> io::Result<(File, File)> {
+    let input = take_handle(io::stdin().as_handle())?;
+    let output = take_handle(io::stdout().as_handle())?;
+    // SAFETY: stderr stays open for as long as the process runs.
+    unsafe { SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(io::stderr().as_raw_handle())) }?;
+    Ok((input, output))
 }
 
 fn open(app_id: &str) -> Result<(), String> {

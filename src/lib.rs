@@ -34,6 +34,8 @@ fn start_all(steps: &[Step<'_>]) -> Result<(), String> {
     Ok(())
 }
 
+pub use desktop::take_stdio;
+
 fn start() -> Result<(), String> {
     START.call_once(|| {
         // Fails harmlessly if the host process already fixed its DPI context.

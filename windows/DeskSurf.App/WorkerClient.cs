@@ -47,7 +47,9 @@ internal sealed class WorkerClient : IAsyncDisposable
         _onState = onState;
         _onOverlay = onOverlay;
         string root = AppContext.BaseDirectory;
-        ProcessStartInfo start = new(Path.Combine(root, "runtime", "python.exe"))
+        // The Rust worker is still being tried out; the Python worker stays the default.
+        bool rust = Environment.GetEnvironmentVariable("DESKSURF_CORE") == "rust";
+        ProcessStartInfo start = new(Path.Combine(root, "runtime", rust ? "desksurf-core.exe" : "python.exe"))
         {
             WorkingDirectory = root,
             UseShellExecute = false,
@@ -59,9 +61,12 @@ internal sealed class WorkerClient : IAsyncDisposable
             StandardOutputEncoding = new UTF8Encoding(false, true),
         };
         start.Environment["DESKSURF_HOST_OVERLAY"] = hostOverlay ? "1" : "0";
-        start.ArgumentList.Add("-u");
-        start.ArgumentList.Add("-m");
-        start.ArgumentList.Add("desksurf");
+        if (!rust)
+        {
+            start.ArgumentList.Add("-u");
+            start.ArgumentList.Add("-m");
+            start.ArgumentList.Add("desksurf");
+        }
         start.ArgumentList.Add("--desktop-worker");
         _process = Process.Start(start) ?? throw new IOException("DeskSurf worker failed to start.");
         // Drain diagnostics without surfacing data from the worker or its providers.

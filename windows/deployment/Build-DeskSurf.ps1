@@ -65,6 +65,10 @@ try {
         '-I', '-m', 'maturin', 'build', '--release', '--locked', '--auditwheel', 'repair',
         '--interpreter', $python, '--out', $wheels
     )
+    # The worker executable links against the same Python, and loads it from the folder it is started in.
+    $env:PYO3_PYTHON = $python
+    Invoke-BuildCommand 'cargo' @('build', '--release', '--locked', '--bin', 'desksurf-core', '--target-dir', (Join-Path $source 'target'))
+    Copy-Item -LiteralPath (Join-Path $source 'target\release\desksurf-core.exe') -Destination $runtime
     $wheel = @(Get-ChildItem -LiteralPath $wheels -Filter '*.whl')
     if ($wheel.Count -ne 1) {
         throw 'Expected exactly one DeskSurf wheel.'
@@ -87,7 +91,7 @@ try {
     Set-Content -LiteralPath $pathFile -Value $runtimePaths -Encoding Ascii
     # Import the wheel and runtime dependencies without starting a desktop session.
     Invoke-BuildCommand $runtimePython @(
-        '-I', '-c', "from desksurf import _native, desktop_worker; from desksurf.session import run; assert hasattr(_native, 'set_agent_control')"
+        '-I', '-c', "from desksurf import _native, desktop_worker; from desksurf.session import run; import desksurf_sdk.openai_api, desksurf_sdk.gemini_api; assert hasattr(_native, 'set_agent_control')"
     )
 
     # The package id names the install folder (%LOCALAPPDATA%\DeskSurf.App), which uninstall deletes.

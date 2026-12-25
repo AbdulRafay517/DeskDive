@@ -8,6 +8,10 @@ edition = "2021"
 name = "_native"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "desksurf-core"
+path = "src/main.rs"
+
 [dependencies]
 arboard = "3.7"
 fast_image_resize = { version = "6.2.0", features = ["rayon"] }
