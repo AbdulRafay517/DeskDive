@@ -19,9 +19,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from desksurf_sdk.errors import SdkError
+from desksurf_sdk.gemini_api import Generate
 from desksurf_sdk.openai_api import Responses
-from google import genai
-from google.genai import errors, types
 
 from desksurf import _native, overlay
 from desksurf.logging_config import TRANSCRIPT
@@ -392,11 +391,11 @@ class OpenAIBrain:
         await self.client.close()
 
 
-def retry_delay(error: errors.APIError) -> float | None:
+def retry_delay(status: int | None, details: Any) -> float | None:
     """Seconds to wait before retrying a per-minute quota error, or None if waiting will not help."""
-    if error.code != 429:
+    if status != 429:
         return None
-    body = error.details.get("error", {}) if isinstance(error.details, dict) else {}
+    body = details.get("error", {}) if isinstance(details, dict) else {}
     delay = None
     for detail in body.get("details") or []:
         kind = detail.get("@type", "")
@@ -413,31 +412,36 @@ def retry_delay(error: errors.APIError) -> float | None:
     return delay + 1.0  # the server rounds the delay down
 
 
+def _image(jpeg: bytes) -> dict[str, Any]:
+    return {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(jpeg).decode()}}
+
+
+def generate_config(model: str, instructions: str, declarations: list[dict]) -> dict[str, Any]:
+    thinking = {"thinking_config": {"thinking_level": "LOW"}} if model.removeprefix("models/") == DEFAULT_STANDARD_MODEL else {}
+    return {
+        "system_instruction": instructions,
+        "tools": [{"function_declarations": declarations}],
+        "automatic_function_calling": {"disable": True},
+        **thinking,
+    }
+
+
 class GeminiBrain:
-    def __init__(self, client: genai.Client, model: str, instructions: str, declarations: list[dict]) -> None:
-        self.client = client.aio
+    def __init__(self, client: Generate, model: str) -> None:
+        self.client = client
         self.model = model
-        self.config = types.GenerateContentConfig(
-            system_instruction=instructions,
-            tools=[types.Tool(function_declarations=[types.FunctionDeclaration.model_validate(d) for d in declarations])],
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            thinking_config=(
-                types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
-                if model.removeprefix("models/") == DEFAULT_STANDARD_MODEL else None
-            ),
-        )
-        self.history: list[types.Content] = []
+        self.history: list[dict[str, Any]] = []  # Content items as JSON: images and thought signatures are base64
 
     async def warm(self) -> None:
         pass  # plain HTTP requests: nothing to open ahead of time
 
     def hear(self, heard: list[Heard], notes: list[str], jpeg: bytes | None) -> None:
-        parts = [types.Part(text=n) for n in notes]
+        parts: list[dict[str, Any]] = [{"text": n} for n in notes]
         for h in heard:
             if h.text:
-                parts.append(types.Part(text=h.text))
+                parts.append({"text": h.text})
             elif h.audio:
-                parts.append(types.Part.from_bytes(data=h.audio, mime_type="audio/wav"))
+                parts.append({"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(h.audio).decode()}})
         if not parts:
             return
         if len(self.history) > _TRIM_AT:
@@ -445,36 +449,35 @@ class GeminiBrain:
             while self.history and not _is_user_message(self.history[0]):
                 self.history.pop(0)
         if jpeg is not None:
-            parts.append(types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"))
-        self.history.append(types.Content(role="user", parts=parts))
+            parts.append(_image(jpeg))
+        self.history.append({"role": "user", "parts": parts})
 
     def results(self, outcomes: list[Outcome]) -> None:
-        self.history.append(types.Content(role="user", parts=[
-            types.Part(function_response=types.FunctionResponse(
-                id=o.call.id or None, name=o.call.name, response=o.result,
-                parts=[types.FunctionResponsePart(
-                    inline_data=types.FunctionResponseBlob(data=o.jpeg, mime_type="image/jpeg"),
-                )] if o.jpeg is not None else None,
-            ))
+        self.history.append({"role": "user", "parts": [
+            {"function_response": {
+                **({"id": o.call.id} if o.call.id else {}), "name": o.call.name, "response": o.result,
+                **({"parts": [_image(o.jpeg)]} if o.jpeg is not None else {}),
+            }}
             for o in outcomes
-        ]))
+        ]})
 
     def _prune(self) -> None:
         kept = 0
         for content in reversed(self.history):
-            if content.role != "user":
+            if content["role"] != "user":
                 continue
-            for i, part in enumerate(content.parts or []):
-                response = part.function_response
-                if response is not None and response.parts:
+            parts = content["parts"]
+            for i, part in enumerate(parts):
+                response = part.get("function_response")
+                if response is not None and response.get("parts"):
                     kept += 1
                     if kept > KEEP_SCREENSHOTS:
-                        response.parts = None
-                        response.response = {**(response.response or {}), "screenshot": _OLD_SCREENSHOT}
-                elif part.inline_data is not None and (part.inline_data.mime_type or "").startswith("image/"):
+                        del response["parts"]
+                        response["response"] = {**response["response"], "screenshot": _OLD_SCREENSHOT}
+                elif part.get("inline_data", {}).get("mime_type", "").startswith("image/"):
                     kept += 1
-                    if kept > KEEP_SCREENSHOTS and content.parts is not None:
-                        content.parts[i] = types.Part(text=_OLD_SCREENSHOT)
+                    if kept > KEEP_SCREENSHOTS:
+                        parts[i] = {"text": _OLD_SCREENSHOT}
 
     async def think(self, on_text: OnText, on_call: OnCall) -> None:
         self._prune()
@@ -483,8 +486,9 @@ class GeminiBrain:
             try:
                 await self._stream(on_text, on_call)
                 return
-            except errors.APIError as error:
-                delay = retry_delay(error) if len(self.history) == handed_over else None
+            except SdkError as error:
+                details = json.loads(error.details) if error.details else None
+                delay = retry_delay(error.status, details) if len(self.history) == handed_over else None
                 if delay is None or attempt == _RATE_LIMIT_RETRIES:
                     raise
                 logger.warning("model rate limited", extra={"model": self.model, "retry_in_s": round(delay)})
@@ -497,60 +501,52 @@ class GeminiBrain:
                 await asyncio.sleep(delay)
 
     async def _stream(self, on_text: OnText, on_call: OnCall) -> None:
-        parts: list[types.Part] = []
+        parts: list[dict[str, Any]] = []
         finish_reason = None
         started = time.monotonic()
         try:
             finish_reason = await self._receive(parts, on_text, on_call)
         finally:
-            if finish_reason != types.FinishReason.STOP:
-                last_call = max((i for i, part in enumerate(parts) if part.function_call), default=-1)
+            if finish_reason != "STOP":
+                last_call = max((i for i, part in enumerate(parts) if part.get("function_call")), default=-1)
                 parts = parts[: last_call + 1]
             if parts:
                 # Keeps the function calls with their thought signatures.
-                self.history.append(types.Content(role="model", parts=parts))
-        if finish_reason != types.FinishReason.STOP:
+                self.history.append({"role": "model", "parts": parts})
+        if finish_reason != "STOP":
             logger.warning("model response incomplete", extra={"finish_reason": finish_reason})
         logger.info("model reply", extra={"total_ms": round((time.monotonic() - started) * 1000)})
 
-    async def _receive(self, parts: list[types.Part], on_text: OnText, on_call: OnCall) -> types.FinishReason | None:
+    async def _receive(self, parts: list[dict[str, Any]], on_text: OnText, on_call: OnCall) -> str | None:
         """Read one reply into parts, handing over its text and calls as they arrive. Returns why it ended."""
         caption = ""
         finish_reason = None
-        stream = await self.client.models.generate_content_stream(model=self.model, config=self.config, contents=self.history)
         try:
-            async for chunk in stream:
-                if not chunk.candidates:
-                    continue
-                finish_reason = chunk.candidates[0].finish_reason or finish_reason
-                for part in _parts(chunk.candidates[0]):
+            await self.client.start(json.dumps(self.history, default=str))
+            while (chunk := await self.client.next()) is not None:
+                reply = json.loads(chunk)
+                finish_reason = reply["finish_reason"] or finish_reason
+                for part in reply["parts"]:
                     parts.append(part)
-                    if part.function_call:
-                        call = part.function_call
-                        on_call(Call(call.id or "", call.name or "", dict(call.args or {})))
-                    elif part.text and not part.thought:
-                        caption += part.text
+                    if call := part.get("function_call"):
+                        on_call(Call(call.get("id") or "", call.get("name") or "", dict(call.get("args") or {})))
+                    elif part.get("text") and not part.get("thought"):
+                        caption += part["text"]
                         on_text(caption)
         finally:
-            await stream.aclose()
+            await self.client.stop()
         return finish_reason
 
     async def close(self) -> None:
-        try:
-            await self.client.aio.aclose()
-        finally:
-            self.client.close()
+        await self.client.close()
 
 
-def _parts(candidate: types.Candidate) -> list[types.Part]:
-    return (candidate.content.parts or []) if candidate.content else []
-
-
-def _is_user_message(content: types.Content) -> bool:
-    return content.role == "user" and not any(p.function_response for p in content.parts or [])
+def _is_user_message(content: dict[str, Any]) -> bool:
+    return content["role"] == "user" and not any(p.get("function_response") for p in content["parts"])
 
 
 def make_brain(settings: Settings, instructions: str, declarations: list[dict]) -> Brain:
     if settings.provider == "openai":
         return OpenAIBrain(Responses(settings.api_key), settings.model, instructions, declarations, settings.reasoning, fast=settings.fast)
-    return GeminiBrain(genai.Client(api_key=settings.api_key), settings.model, instructions, declarations)
+    config = json.dumps(generate_config(settings.model, instructions, declarations))
+    return GeminiBrain(Generate(settings.api_key, settings.model, config), settings.model)

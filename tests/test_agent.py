@@ -33,7 +33,6 @@ from desksurf.tools import FrameLike, ToolContext
 from desksurf_sdk.errors import SdkError
 from desksurf_sdk.openai_api import Transcription
 from fakes import fake_frame
-from google.genai import errors, types
 
 
 @dataclass(frozen=True)
@@ -152,23 +151,24 @@ def test_openai_brain_prunes_old_screenshots() -> None:
 
 
 def test_retry_delay_respects_per_minute_and_rejects_per_day() -> None:
-    per_min = errors.APIError(429, {
+    per_min = {
         "error": {"code": 429, "details": [
             {"@type": "type.googleapis.com/google.rpc.QuotaFailure",
              "violations": [{"quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},
             {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "12s"},
         ]},
-    })
-    assert retry_delay(per_min) == 13.0
+    }
+    assert retry_delay(429, per_min) == 13.0
 
-    per_day = errors.APIError(429, {
+    per_day = {
         "error": {"code": 429, "details": [
             {"@type": "type.googleapis.com/google.rpc.QuotaFailure",
              "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},
             {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "12s"},
         ]},
-    })
-    assert retry_delay(per_day) is None
+    }
+    assert retry_delay(429, per_day) is None
+    assert retry_delay(503, per_min) is None
 
 
 def test_agent_continues_working_while_user_adds_speech(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1244,27 +1244,83 @@ def test_stop_works_while_an_early_action_is_running(monkeypatch: pytest.MonkeyP
     assert "Stopped." in calls["captions"]
 
 
+class _FakeGemini:
+    """Plays one script of chunks per request. An exception is raised."""
+
+    def __init__(self, *requests: list[Any]) -> None:
+        self.scripts = list(requests)
+        self.sent: list[list[dict[str, Any]]] = []
+        self.stopped = 0
+
+    async def start(self, contents: str) -> None:
+        self.sent.append(json.loads(contents))
+        self._script = iter(self.scripts.pop(0))
+
+    async def next(self) -> str | None:
+        chunk = next(self._script, None)
+        if isinstance(chunk, Exception):
+            raise chunk
+        return None if chunk is None else json.dumps(chunk)
+
+    async def stop(self) -> None:
+        self.stopped += 1
+
+
+def _chunk(*parts: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
+    return {"finish_reason": finish, "parts": list(parts)}
+
+
+LOOK = {"function_call": {"id": "c1", "name": "look", "args": {}}, "thought_signature": "AP8Q"}
+
+
 @pytest.mark.parametrize(("finish", "kept"), [
-    (types.FinishReason.STOP, ["call", "after"]),
-    (types.FinishReason.MAX_TOKENS, ["call"]),  # cut short: keep the call that ran, drop what followed it
+    ("STOP", [LOOK, {"text": "after"}]),
+    ("MAX_TOKENS", [LOOK]),  # cut short: keep the call that ran, drop what followed it
 ])
-def test_gemini_hands_over_calls_and_keeps_only_a_usable_reply(finish: types.FinishReason, kept: list[str]) -> None:
-    def chunk(part: types.Part, reason: types.FinishReason | None = None) -> types.GenerateContentResponse:
-        content = types.Content(role="model", parts=[part])
-        return types.GenerateContentResponse(candidates=[types.Candidate(content=content, finish_reason=reason)])
-
-    async def stream(**_: Any):
-        async def chunks():
-            yield types.GenerateContentResponse()
-            yield chunk(types.Part(function_call=types.FunctionCall(id="c1", name="look", args={})))
-            yield chunk(types.Part(text="after"), finish)
-
-        return chunks()
-
-    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=stream)))
-    brain = GeminiBrain(cast(Any, client), "gemini-4-hydrogen", "sys", [])
+def test_gemini_hands_over_calls_and_keeps_only_a_usable_reply(finish: str, kept: list[dict[str, Any]]) -> None:
+    client = _FakeGemini([_chunk(), _chunk(LOOK), _chunk({"text": "hm", "thought": True}, {"text": "after"}, finish=finish)])
+    if finish == "STOP":
+        kept = [LOOK, {"text": "hm", "thought": True}, {"text": "after"}]
+    brain = GeminiBrain(cast(Any, client), "gemini-4-hydrogen")
     texts: list[str] = []
     calls: list[Call] = []
     asyncio.run(brain.think(texts.append, calls.append))
     assert (texts, calls) == (["after"], [Call("c1", "look", {})])
-    assert ["call" if part.function_call else part.text for part in brain.history[-1].parts or []] == kept
+    assert brain.history[-1] == {"role": "model", "parts": kept}
+    assert client.stopped == 1
+
+
+def test_gemini_waits_out_a_per_minute_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    notices: list[tuple[str, int]] = []
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(brains_mod.asyncio, "sleep", sleep)
+    monkeypatch.setattr(brains_mod, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: notices.append((t, ms))))
+    details = {"error": {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "12s"}]}}
+    limited = SdkError("api", "quota", status=429, details=json.dumps(details))
+    brain = GeminiBrain(cast(Any, _FakeGemini([limited], [_chunk({"text": "ok"}, finish="STOP")])), "gemini-4-hydrogen")
+    asyncio.run(brain.think(_ignore, _ignore))
+    assert slept == [13.0] and notices == [("Gemini rate limit reached. Continuing in 13 s.", 13000)]
+
+    brain = GeminiBrain(cast(Any, _FakeGemini(*[[limited]] * 4)), "gemini-4-hydrogen")
+    with pytest.raises(SdkError):
+        asyncio.run(brain.think(_ignore, _ignore))
+    assert len(slept) == 1 + 3
+
+
+def test_gemini_prunes_old_screenshots() -> None:
+    brain = GeminiBrain(cast(Any, None), "gemini-4-hydrogen")
+    brain.hear([Heard(text="go")], [], b"first")
+    for i in range(KEEP_SCREENSHOTS):
+        brain.results([Outcome(Call(str(i), "look", {}), {"ok": True}, b"shot")])
+    brain.results([Outcome(Call("", "look", {}), {"ok": True}, b"last")])
+    brain._prune()
+    assert brain.history[0]["parts"] == [{"text": "go"}, {"text": "[older screenshot removed]"}]
+    assert brain.history[1]["parts"][0]["function_response"] == {
+        "id": "0", "name": "look", "response": {"ok": True, "screenshot": "[older screenshot removed]"},
+    }
+    assert "id" not in brain.history[-1]["parts"][0]["function_response"]
+    assert all("parts" in content["parts"][0]["function_response"] for content in brain.history[2:])

@@ -7,7 +7,6 @@ from contextlib import aclosing, nullcontext
 import sounddevice as sd
 
 MIC_RATE = 16000
-MIC_MIME = f"audio/pcm;rate={MIC_RATE}"
 _MIC_BLOCK = MIC_RATE * 40 // 1000
 VAD_FRAME_BYTES = MIC_RATE * 20 // 1000 * 2  # 20 ms of 16-bit mono
 _START_FRAMES = 2  # voiced frames in a row that start speech

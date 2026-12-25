@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -7,16 +8,15 @@ from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from typing import Any
 
-from google import genai
-from google.genai import errors, types
-from google.genai.live import AsyncSession
-from websockets.exceptions import ConnectionClosed
+from desksurf_sdk.errors import SdkError
+from desksurf_sdk.gemini_api import Live
 
 from desksurf import _native, overlay
 from desksurf import browser as browser_mod
 from desksurf.agent import Agent
-from desksurf.audio import MIC_MIME, mic_chunks
+from desksurf.audio import mic_chunks
 from desksurf.brains import make_brain
 from desksurf.control import SessionControl
 from desksurf.ear import hear_audio, hear_with_openai
@@ -61,6 +61,10 @@ _CONTINUE_NOTE = (
 _INTERRUPTED_NOTE = "[connection dropped mid-action; unfinished actions were abandoned — check the screen before continuing]"
 
 
+# A tool call from the model: {"id", "name", "args"}.
+FunctionCall = dict[str, Any]
+
+
 class _Reconnect(Exception):
     pass
 
@@ -92,8 +96,8 @@ class _Turn:
 
 @dataclass
 class _Lane:
-    queue: asyncio.Queue[types.FunctionCall] = field(default_factory=asyncio.Queue)
-    running: types.FunctionCall | None = None
+    queue: asyncio.Queue[FunctionCall] = field(default_factory=asyncio.Queue)
+    running: FunctionCall | None = None
 
     @property
     def busy(self) -> bool:
@@ -109,7 +113,7 @@ class _Tools:
     observing: _Lane = field(default_factory=_Lane)
     cancelled: set[str] = field(default_factory=set)
     replied_at: float = 0.0  # last tool result sent
-    continuation_call: types.FunctionCall | None = None
+    continuation_call: FunctionCall | None = None
     continuation_ready: bool = False
     continuation_used: bool = False  # one recovery wake per user request
 
@@ -127,10 +131,9 @@ def _abort_pending() -> None:
     overlay.clear(_native)
 
 
-def _declaration(decl: dict, ctx: ToolContext | None) -> types.FunctionDeclaration:
+def _declaration(decl: dict, ctx: ToolContext | None) -> dict:
     # Stated for every tool: which behavior an undeclared function gets differs between Live models.
-    behavior = types.Behavior.NON_BLOCKING if runs_in_background(decl["name"], ctx) else types.Behavior.BLOCKING
-    return types.FunctionDeclaration.model_validate({**decl, "behavior": behavior})
+    return {**decl, "behavior": "NON_BLOCKING" if runs_in_background(decl["name"], ctx) else "BLOCKING"}
 
 
 def _declarations(ctx: ToolContext | None) -> list[dict]:
@@ -147,25 +150,25 @@ def _instruction(ctx: ToolContext | None, *, standard: bool = False) -> str:
     )
 
 
-def _config(handle: str | None, ctx: ToolContext | None = None) -> types.LiveConnectConfig:
-    return types.LiveConnectConfig(
-        response_modalities=[types.Modality.AUDIO],
-        system_instruction=_instruction(ctx),
-        tools=[types.Tool(function_declarations=[_declaration(d, ctx) for d in _declarations(ctx)])],
-        context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
-        session_resumption=types.SessionResumptionConfig(handle=handle),
-        input_audio_transcription=types.AudioTranscriptionConfig(),
-        output_audio_transcription=types.AudioTranscriptionConfig(),
-    )
+def _config(handle: str | None, ctx: ToolContext | None = None) -> dict[str, Any]:
+    return {
+        "response_modalities": ["AUDIO"],
+        "system_instruction": _instruction(ctx),
+        "tools": [{"function_declarations": [_declaration(d, ctx) for d in _declarations(ctx)]}],
+        "context_window_compression": {"sliding_window": {}},
+        "session_resumption": {"handle": handle} if handle else {},
+        "input_audio_transcription": {},
+        "output_audio_transcription": {},
+    }
 
 
-async def _mic_loop(session: AsyncSession) -> None:
+async def _mic_loop(session: Live) -> None:
     async with aclosing(mic_chunks()) as chunks:
         async for chunk in chunks:
-            await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type=MIC_MIME))
+            await session.send_audio(chunk)
 
 
-async def _frame_loop(session: AsyncSession | None, ctx: ToolContext) -> None:
+async def _frame_loop(session: Live | None, ctx: ToolContext) -> None:
     while True:
         try:
             frame = await ctx.to_thread(_native.capture_frame)
@@ -174,7 +177,7 @@ async def _frame_loop(session: AsyncSession | None, ctx: ToolContext) -> None:
         else:
             ctx.update_frame(frame)
             if session is not None:
-                await session.send_realtime_input(video=types.Blob(data=frame.jpeg, mime_type="image/jpeg"))
+                await session.send_frame(frame.jpeg)
         await asyncio.sleep(_FRAME_PERIOD_S)
 
 
@@ -183,9 +186,9 @@ def _caption_ms(text: str) -> int:
 
 
 # Live models only answer in audio; the audio is dropped and its transcript is shown as a caption instead.
-def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools, ctx: ToolContext) -> None:
-    confirming = tools.acting.running is not None and tools.acting.running.name == "request_confirmation"
-    heard = content.input_transcription.text if content.input_transcription else None
+def _handle_content(content: dict[str, Any], turn: _Turn, tools: _Tools, ctx: ToolContext) -> None:
+    confirming = tools.acting.running is not None and tools.acting.running.get("name") == "request_confirmation"
+    heard = content.get("input_transcription", {}).get("text")
     if heard:
         ctx.report("thinking")
         logger.info("user", extra={"text": heard})
@@ -197,44 +200,44 @@ def _handle_content(content: types.LiveServerContent, turn: _Turn, tools: _Tools
         # one keeps running and the model answers beside it. That call's result still belongs to the task, so the
         # task counts as acted on and the screen watch can arm after the spoken reply.
         turn.used_tools = tools.busy
-    chunk = content.output_transcription.text if content.output_transcription else None
+    chunk = content.get("output_transcription", {}).get("text")
     if chunk:  # speaking does not stop the watch: a model that says "opening Spotify" and stops still needs waking
         turn.caption += chunk
         logger.info("model", extra={"text": chunk})
         if not confirming:  # the confirmation prompt owns the caption until the user decides
             overlay.text(_native, turn.caption.strip(), _caption_ms(turn.caption), kind="reply")
-    if content.turn_complete and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
+    if content.get("turn_complete") and turn.used_tools and turn.wakes_left > 0 and ctx.frame is not None:
         turn.watch_until = time.monotonic() + _WATCH_WINDOW_S
         turn.watch_baseline = ctx.frame
         turn.watch_geometry_revision = ctx.geometry_revision
-    if content.interrupted:
+    if content.get("interrupted"):
         logger.info("model interrupted")
         tools.continuation_call = None
-    if content.interrupted or content.turn_complete:
+    if content.get("interrupted") or content.get("turn_complete"):
         ctx.report("listening")
         turn.caption = ""
 
 
 def _cancel_calls(ids: set[str], tools: _Tools, ctx: ToolContext) -> None:
     tools.cancelled |= ids
-    if tools.continuation_call is not None and tools.continuation_call.id in ids:
+    if tools.continuation_call is not None and tools.continuation_call.get("id") in ids:
         tools.continuation_call = None
     acting = tools.acting.running
-    if acting is not None and acting.name == "click_named" and acting.id in ids:
+    if acting is not None and acting.get("name") == "click_named" and acting.get("id") in ids:
         _native.cancel_tool(named_click=True)
-    if any(lane.running is not None and lane.running.id in ids for lane in tools.lanes):
+    if any(lane.running is not None and lane.running.get("id") in ids for lane in tools.lanes):
         # The running actions that can still be stopped: a pending confirmation and a wait.
         _native.cancel_decision()
         _native.cancel_tool()
     logger.info("tool calls cancelled", extra={"ids": sorted(ids)})
 
 
-def _enqueue(call: types.FunctionCall, tools: _Tools, ctx: ToolContext) -> None:
-    if only_observes(call.name or ""):
+def _enqueue(call: FunctionCall, tools: _Tools, ctx: ToolContext) -> None:
+    if only_observes(call.get("name", "")):
         tools.observing.queue.put_nowait(call)
         return
     tools.acting.queue.put_nowait(call)
-    if call.name not in {"show_text", "point_at"}:
+    if call.get("name") not in {"show_text", "point_at"}:
         tools.continuation_call = call if _next_step(call) else None
         tools.continuation_ready = False
     # A wait still running when the model sends its next action would hold that action back for up to 10 s; the model
@@ -242,42 +245,43 @@ def _enqueue(call: types.FunctionCall, tools: _Tools, ctx: ToolContext) -> None:
     _native.cancel_tool()
 
 
-def _next_step(call: types.FunctionCall) -> str:
-    if call.name in {"run_powershell", "launch_app"}:
-        step = (call.args or {}).get("next_step")
+def _next_step(call: FunctionCall) -> str:
+    if call.get("name") in {"run_powershell", "launch_app"}:
+        step = call.get("args", {}).get("next_step")
         if isinstance(step, str):
             return step.strip()
     return ""
 
 
-def _handle_message(msg: types.LiveServerMessage, turn: _Turn, tools: _Tools, resume: _Resume, ctx: ToolContext) -> None:
-    update = msg.session_resumption_update
-    if update and update.resumable and update.new_handle:
-        resume.handle = update.new_handle
+def _handle_message(msg: dict[str, Any], turn: _Turn, tools: _Tools, resume: _Resume, ctx: ToolContext) -> None:
+    update = msg.get("session_resumption_update", {})
+    if update.get("resumable") and update.get("new_handle"):
+        resume.handle = update["new_handle"]
         logger.debug("resumption handle updated")
-    if msg.go_away is not None:
-        logger.info("go_away received", extra={"time_left": msg.go_away.time_left})
+    go_away = msg.get("go_away")
+    if go_away is not None:
+        logger.info("go_away received", extra={"time_left": go_away.get("time_left")})
         raise _Reconnect
-    if msg.tool_call or msg.server_content:
+    tool_call, content = msg.get("tool_call"), msg.get("server_content")
+    if tool_call is not None or content is not None:
         turn.active_at = time.monotonic()
-    if msg.tool_call:
+    if tool_call is not None:
         turn.used_tools = True
         turn.stop_watching()
-        for call in msg.tool_call.function_calls or []:
+        for call in tool_call.get("function_calls", []):
             _enqueue(call, tools, ctx)
-    if msg.tool_call_cancellation:
-        _cancel_calls(set(msg.tool_call_cancellation.ids or []), tools, ctx)
-    if msg.server_content:
-        _handle_content(msg.server_content, turn, tools, ctx)
+    if cancellation := msg.get("tool_call_cancellation"):
+        _cancel_calls(set(cancellation.get("ids", [])), tools, ctx)
+    if content is not None:
+        _handle_content(content, turn, tools, ctx)
 
 
-async def _receive_loop(session: AsyncSession, tools: _Tools, resume: _Resume, ctx: ToolContext, turn: _Turn) -> None:
-    while True:  # receive() ends after each model turn
-        async for msg in session.receive():
-            _handle_message(msg, turn, tools, resume, ctx)
+async def _receive_loop(session: Live, tools: _Tools, resume: _Resume, ctx: ToolContext, turn: _Turn) -> None:
+    while True:
+        _handle_message(json.loads(await session.recv()), turn, tools, resume, ctx)
 
 
-async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, turn: _Turn) -> None:
+async def _watch_loop(session: Live, tools: _Tools, ctx: ToolContext, turn: _Turn) -> None:
     previous: FrameLike | None = None
     while True:
         await asyncio.sleep(_WATCH_POLL_S)
@@ -298,7 +302,7 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
             tools.continuation_used = True
             turn.stop_watching()
             logger.info("tool continuation stalled; waking the model")
-            await _say(session, _CONTINUE_NOTE)
+            await session.say(_CONTINUE_NOTE)
             continue
         if ctx.frame is None or baseline is None or working or now > turn.watch_until:
             previous = None
@@ -312,7 +316,7 @@ async def _watch_loop(session: AsyncSession, tools: _Tools, ctx: ToolContext, tu
             turn.stop_watching()
             turn.wakes_left -= 1
             logger.info("screen settled after the model stopped; waking it", extra={"wakes_left": turn.wakes_left})
-            await _say(session, _WAKE_NOTE)
+            await session.say(_WAKE_NOTE)
 
 
 def _loggable(args: dict[str, object]) -> dict[str, object]:
@@ -354,45 +358,44 @@ async def _let_action_show(lane: _Lane, tools: _Tools, ctx: ToolContext) -> None
     """Holds a look back until the action it was sent along with has shown. A long-running call does not hold it."""
     while lane is tools.observing and tools.acting.busy:
         running = tools.acting.running
-        if running is not None and runs_in_background(running.name or "", ctx):
+        if running is not None and runs_in_background(running.get("name", ""), ctx):
             return
         await asyncio.sleep(_POLL_PERIOD_S)
 
 
 async def _with_screen(
     name: str, result: dict[str, object], ctx: ToolContext, before: FrameLike | None, sent_ms: float,
-) -> tuple[dict[str, object], list[types.FunctionResponsePart] | None]:
+) -> tuple[dict[str, object], bytes | None]:
     """A call's result and the screenshot to send with it."""
     frame = await _screen_after(ctx, before, sent_ms, patience_ms(name, result))
     if frame is None:
         return result, None
-    image = types.FunctionResponseBlob(data=frame.jpeg, mime_type="image/jpeg")
-    return label_unchanged(name, result, before, frame), [types.FunctionResponsePart(inline_data=image)]
+    return label_unchanged(name, result, before, frame), frame.jpeg
 
 
-def _scheduling(name: str, result: dict[str, object], ctx: ToolContext) -> types.FunctionResponseScheduling | None:
+def _scheduling(name: str, result: dict[str, object], ctx: ToolContext) -> str | None:
     if not runs_in_background(name, ctx):
         return None  # a blocking call: the model is waiting for this result and nothing else
     if "interrupted" in result:
         # A wait the model replaced with a newer action. That action's result gives the model its turn; this is only
         # recorded, so it cannot start a second, competing turn.
-        return types.FunctionResponseScheduling.SILENT
+        return "SILENT"
     # The result must give the model a turn, or the task stops here. WHEN_IDLE and not INTERRUPT: the only thing the
     # model can be doing while a background call runs is answering the user, and a tool result must not cut that off.
-    return types.FunctionResponseScheduling.WHEN_IDLE
+    return "WHEN_IDLE"
 
 
-async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: ToolContext) -> None:
+async def _tool_worker(session: Live, lane: _Lane, tools: _Tools, ctx: ToolContext) -> None:
     while True:
         call = await lane.queue.get()
-        name = call.name or ""
+        name, call_id = call.get("name", ""), call.get("id")
         lane.running = call
         before = await _screen_before(name, ctx)
-        if call.id in tools.cancelled:
+        if call_id in tools.cancelled:
             logger.info("tool call skipped: cancelled", extra={"tool": name})
             lane.running = None
             continue
-        args = dict(call.args or {})
+        args = dict(call.get("args") or {})
         started = time.monotonic()
         sent_ms = _native.now_ms()
         result = await dispatch(name, args, ctx)
@@ -407,30 +410,23 @@ async def _tool_worker(session: AsyncSession, lane: _Lane, tools: _Tools, ctx: T
                 "ran_ms": ran_ms,
             },
         )
-        if call.id not in tools.cancelled:
+        if call_id not in tools.cancelled:
             await _let_action_show(lane, tools, ctx)
-            result, parts = await _with_screen(name, result, ctx, before, sent_ms)
-            if call.id in tools.cancelled:
+            result, jpeg = await _with_screen(name, result, ctx, before, sent_ms)
+            if call_id in tools.cancelled:
                 lane.running = None
                 continue
             if tools.continuation_call is call:
                 result["next_step"] = _next_step(call)
             scheduling = _scheduling(name, result, ctx)
-            await session.send_tool_response(
-                function_responses=types.FunctionResponse(
-                    id=call.id, name=name, response=result, parts=parts, scheduling=scheduling
-                )
-            )
+            response = {"id": call_id, "name": name, "response": result, **({"scheduling": scheduling} if scheduling else {})}
+            await session.send_tool_response(json.dumps(response, default=str), jpeg)
             tools.replied_at = time.monotonic()
             if tools.continuation_call is call:
                 tools.continuation_ready = (
-                    scheduling == types.FunctionResponseScheduling.WHEN_IDLE and result.get("error") != "blocked"
+                    scheduling == "WHEN_IDLE" and result.get("error") != "blocked"
                 )
         lane.running = None
-
-
-async def _say(session: AsyncSession, note: str) -> None:
-    await session.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=note)]), turn_complete=True)
 
 
 async def _event_loop() -> None:
@@ -443,20 +439,21 @@ async def _event_loop() -> None:
 
 
 async def _session(
-    client: genai.Client,
+    session: Live,
     settings: Settings,
     ctx: ToolContext,
     resume: _Resume,
     tools: _Tools,
     interrupted: bool,
 ) -> None:
-    async with client.aio.live.connect(model=settings.model, config=_config(resume.handle, ctx)) as session:
+    await session.connect(settings.model, json.dumps(_config(resume.handle, ctx)))
+    try:
         ctx.report("listening")
         logger.info("connected", extra={"model": settings.model, "resumed": resume.handle is not None})
         # The resume handle is never issued mid-function-call, so abandoned call ids are unknown to the
         # resumed session; a FunctionResponse for them would be rejected. Tell the model in a note instead.
         if interrupted:
-            await _say(session, _INTERRUPTED_NOTE)
+            await session.say(_INTERRUPTED_NOTE)
         async with asyncio.TaskGroup() as tg:
             tg.create_task(_mic_loop(session))
             tg.create_task(_frame_loop(session, ctx))
@@ -466,18 +463,19 @@ async def _session(
             for lane in tools.lanes:
                 tg.create_task(_tool_worker(session, lane, tools, ctx))
             tg.create_task(_event_loop())
+    finally:
+        await session.disconnect()
 
 
 async def _run_sessions(settings: Settings, ctx: ToolContext) -> None:
-    # Live is served only on v1beta/v1alpha; the SDK's default v1 answers every Live connect with HTTP 404.
-    # The public SDK has distinct sync and async client lifetimes.
-    # https://googleapis.github.io/python-genai/#client-context-managers
-    with genai.Client(api_key=settings.api_key, http_options=types.HttpOptions(api_version="v1beta")) as client:
-        async with client.aio:
-            await _live_session_loop(client, settings, ctx)
+    session = Live(settings.api_key)
+    try:
+        await _live_session_loop(session, settings, ctx)
+    finally:
+        await session.close()
 
 
-async def _live_session_loop(client: genai.Client, settings: Settings, ctx: ToolContext) -> None:
+async def _live_session_loop(session: Live, settings: Settings, ctx: ToolContext) -> None:
     resume = _Resume()
     attempts: list[float] = []
     interrupted = False
@@ -485,11 +483,13 @@ async def _live_session_loop(client: genai.Client, settings: Settings, ctx: Tool
         cancelled = False
         tools = _Tools()
         try:
-            await _session(client, settings, ctx, resume, tools, interrupted)
+            await _session(session, settings, ctx, resume, tools, interrupted)
         except* _Cancel:
             cancelled = True
-        except* (_Reconnect, errors.APIError, ConnectionClosed, OSError) as group:
-            logger.warning("session ended, reconnecting", extra={"error_type": type(group.exceptions[0]).__name__})
+        except* (_Reconnect, SdkError) as group:
+            first = group.exceptions[0]
+            error_type = first.origin if isinstance(first, SdkError) else type(first).__name__
+            logger.warning("session ended, reconnecting", extra={"error_type": error_type})
         interrupted = tools.busy
         _abort_pending()
         if cancelled:

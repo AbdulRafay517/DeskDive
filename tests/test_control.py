@@ -142,12 +142,12 @@ def test_live_mic_loop_closes_generator_when_send_is_cancelled(monkeypatch: pyte
             finally:
                 closed.set()
 
-        async def send(**kwargs):
+        async def send(pcm):
             sending.set()
             await asyncio.Future()
 
         monkeypatch.setattr(session, "mic_chunks", chunks)
-        task = asyncio.create_task(session._mic_loop(SimpleNamespace(send_realtime_input=send)))
+        task = asyncio.create_task(session._mic_loop(SimpleNamespace(send_audio=send)))
         await asyncio.wait_for(sending.wait(), timeout=2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -157,27 +157,15 @@ def test_live_mic_loop_closes_generator_when_send_is_cancelled(monkeypatch: pyte
     asyncio.run(scenario())
 
 
-def test_live_client_scopes_close_on_session_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_connection_is_closed_on_session_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
     events = []
 
-    class Client:
-        def __enter__(self):
-            events.append("sync enter")
-            return self
+    class FakeLive:
+        def __init__(self, api_key):
+            events.append(api_key)
 
-        def __exit__(self, *exc):
-            events.append("sync exit")
-
-        async def __aenter__(self):
-            events.append("async enter")
-            return self
-
-        async def __aexit__(self, *exc):
-            events.append("async exit")
-
-        @property
-        def aio(self):
-            return self
+        async def close(self):
+            events.append("closed")
 
     async def scenario():
         running = asyncio.Event()
@@ -186,7 +174,7 @@ def test_live_client_scopes_close_on_session_cancellation(monkeypatch: pytest.Mo
             running.set()
             await asyncio.Future()
 
-        monkeypatch.setattr(session.genai, "Client", lambda **kwargs: Client())
+        monkeypatch.setattr(session, "Live", FakeLive)
         monkeypatch.setattr(session, "_live_session_loop", live)
         task = asyncio.create_task(session._run_sessions(_settings(), None))
         await asyncio.wait_for(running.wait(), timeout=2)
@@ -195,7 +183,7 @@ def test_live_client_scopes_close_on_session_cancellation(monkeypatch: pytest.Mo
             await task
 
     asyncio.run(scenario())
-    assert events == ["sync enter", "async enter", "async exit", "sync exit"]
+    assert events == ["test-key", "closed"]
 
 
 def test_overlapping_activity_restores_current_label_and_respects_takeover(monkeypatch):
