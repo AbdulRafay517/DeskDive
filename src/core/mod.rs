@@ -9,6 +9,7 @@ pub mod control;
 pub mod desk;
 pub mod dispatch;
 pub mod ear;
+pub mod live;
 pub mod log;
 pub mod overlay_host;
 pub mod prompt;

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::convert::Infallible;
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,11 +19,12 @@ use super::control::{supervise, LocalFuture, SessionControl, SessionError, Sessi
 use super::desk::Desk;
 use super::dispatch::{Browser, ToolContext};
 use super::ear::{hear_audio, hear_with_openai, Listener, OpenMic};
+use super::live;
 use super::log;
 use super::overlay_host::OverlayHost;
 use super::prompt::build_instruction;
 use super::registry;
-use super::sdk::{SdkError, TranscriptionApi, Wrapper};
+use super::sdk::{LiveApi, SdkError, TranscriptionApi, Wrapper};
 use super::settings::Settings;
 use crate::capture::Frame;
 use crate::tools::apps::which;
@@ -95,8 +97,13 @@ async fn run(settings: &Settings, ctx: ToolContext) -> SessionResult {
 async fn run_backend(settings: &Settings, ctx: ToolContext, closers: &Closers) -> SessionResult {
     log_model(settings);
     let ctx = prepare(settings, ctx).await?;
-    if settings.backend != "standard" {
-        return Err(SessionError::failed("NotAvailable", "the live backend is not available in this worker yet"));
+    let open_mic = || -> LocalFuture<'static, _> { Box::pin(Mic::open()) };
+    if settings.backend == "live" {
+        let key = settings.api_key.clone();
+        let api = Rc::new(ctx.control.run_blocking(move || Wrapper::live(&key)).await??);
+        let closing = api.clone();
+        closers.add(move || Box::pin(async move { close(LiveApi::close(&*closing)).await }));
+        return live::run(&*api, &settings.model, &open_mic, &ctx).await;
     }
     let (instructions, declarations) = (instruction(&ctx, true), declarations(&ctx));
     let (model, key) = (settings.clone(), settings.openai_api_key.clone());
@@ -112,16 +119,15 @@ async fn run_backend(settings: &Settings, ctx: ToolContext, closers: &Closers) -
     closers.add(move || Box::pin(async move { closing.close().await }));
     let transcription = transcription.map(Rc::new);
     if let Some(api) = transcription.clone() {
-        closers.add(move || Box::pin(async move { close_transcription(&*api).await }));
+        closers.add(move || Box::pin(async move { close(TranscriptionApi::close(&*api)).await }));
     }
     let transcription = transcription.map(|api| api as Rc<dyn TranscriptionApi>);
-    let open_mic = || -> LocalFuture<'static, _> { Box::pin(Mic::open()) };
     run_standard(settings, brain, transcription, &open_mic, Rc::new(ctx)).await
 }
 
-async fn close_transcription(api: &dyn TranscriptionApi) {
+async fn close(closing: impl Future<Output = Result<(), SdkError>>) {
     // Taking back control must not wait for a server that does not answer.
-    let _ = tokio::time::timeout(Duration::from_secs(1), api.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), closing).await;
 }
 
 fn log_model(settings: &Settings) {
