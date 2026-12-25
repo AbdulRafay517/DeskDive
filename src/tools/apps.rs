@@ -27,7 +27,7 @@ pub struct StartApp {
 }
 
 /// What this machine has beyond Windows itself.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Helpers {
     pub raycast: bool,
     pub everything_cli: Option<PathBuf>, // es.exe

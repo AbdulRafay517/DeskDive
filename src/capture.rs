@@ -86,9 +86,14 @@ impl Frame {
     /// A frame for tests. Its first `cells` grid cells are lit, so it differs by that many from an unlit one.
     #[cfg(test)]
     pub fn fake(jpeg: &[u8], seq: u64, cells: usize, screen: (u32, u32)) -> Self {
+        Self::fake_lit(jpeg, seq, cells, 200, screen)
+    }
+
+    #[cfg(test)]
+    pub fn fake_lit(jpeg: &[u8], seq: u64, cells: usize, brightness: u8, screen: (u32, u32)) -> Self {
         let (width, height) = (1280, 720);
         let mut grid = vec![0; (GRID.0 * GRID.1) as usize];
-        grid[..cells].fill(200);
+        grid[..cells].fill(brightness);
         Self {
             encoded: Arc::new(Encoded { max_edge: MAX_EDGE, quality: QUALITY, jpeg: jpeg.to_vec(), width, height }),
             grid,
