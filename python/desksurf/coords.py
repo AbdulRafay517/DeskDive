@@ -1,4 +1,4 @@
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class FrameLike(Protocol):
@@ -17,6 +17,13 @@ class FrameLike(Protocol):
     def screen_height(self) -> int: ...
     @property
     def jpeg(self) -> bytes: ...
+    @property
+    def seq(self) -> int: ...
+    @property
+    def composed_ms(self) -> float: ...
+    @property
+    def geometry(self) -> int: ...
+    def changed_cells(self, other: Any, /) -> int: ...
 
 
 # Gemini points at images on a 0-1000 grid per axis, whatever the image size (measured: it never answers in pixels).

@@ -6,6 +6,7 @@ import pytest
 from desksurf import control, session
 from desksurf.settings import Settings
 from desksurf.tools import ToolContext, dispatch
+from fakes import fake_frame
 
 
 class Blocked(RuntimeError):
@@ -107,7 +108,7 @@ def test_revocation_rejects_named_click_after_accessibility_lookup(monkeypatch: 
 
         native.find_elements = find_elements
         native.click = lambda *args: calls.append(args)
-        frame = SimpleNamespace(screen_left=0, screen_top=0, screen_width=10, screen_height=10)
+        frame = fake_frame(screen=(10, 10))
         ownership = control.SessionControl(lambda activity: None)
         ctx = ToolContext(native, frame, [], control=ownership)
         task = asyncio.create_task(dispatch("click_named", {"name": "Open"}, ctx))
@@ -158,9 +159,9 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
         loop = asyncio.get_running_loop()
         opened = []
 
-        def launch(app):
-            opened.append(app.name)
-            if app.name == "First":
+        def launch(app_id):
+            opened.append(app_id)
+            if app_id == "a":
                 loop.call_soon_threadsafe(entered.set)
                 release.wait(timeout=2)
 
@@ -174,8 +175,8 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
                 loop.call_soon_threadsafe(second_waiting.set)
             return original_admit()
 
-        monkeypatch.setattr(apps, "launch_app", launch)
-        monkeypatch.setattr(apps, "_WINDOW_WAIT_S", 0)
+        native.launch_app = launch
+        native.wait_for_new_window = lambda before: None
         monkeypatch.setattr(ownership, "admit", observe_admission)
         ctx = ToolContext(native, None, [apps.StartApp("First", "a"), apps.StartApp("Second", "b")], control=ownership)
         first = asyncio.create_task(dispatch("launch_app", {"name": "First"}, ctx))
@@ -187,7 +188,7 @@ def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: 
 
         assert (await first)["ok"]
         assert await second == {"error": "blocked", "reason": "user_control"}
-        assert opened == ["First"]
+        assert opened == ["a"]
 
     asyncio.run(scenario())
 

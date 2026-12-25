@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
 
-from PIL import Image, ImageChops
-
-from desksurf import apps as apps_mod
 from desksurf import overlay, shell
 from desksurf.apps import StartApp, ToolUnavailable, match_app
 from desksurf.browser import Browser
@@ -24,13 +20,14 @@ _POINT_MS = 2000
 _MARK_S = 8.0
 _WAIT_MAX_S = 4.0
 _WAIT_HARD_MAX_S = 10.0
-_RAYCAST_OPEN_S = 0.35  # Raycast's window needs a moment before it takes typing
-_RAYCAST_RUN_S = 0.75  # and another to find results for what was typed
+STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
+PATIENCE_MS = 800  # how much longer to wait while nothing at all has changed: a busy app can take over a second to react
+_RAYCAST_OPEN_MS = 350  # longest wait for Raycast's window, which must be there before it takes typing
+_RAYCAST_RESULTS_MS = 750  # and for the results of what was typed
+_RAYCAST_STILL_MS = 500  # they arrive in parts, and Enter runs whatever is on top
 _WAIT_POLL_S = 0.25
 _CLICK_GAP_S = 0.08  # between the clicks of click_all, so that the app takes each one in
-_THUMB = (64, 36)  # 20x20 px cells on a 1280x720 frame
-_CELL_DELTA = 24
-_CHANGED_CELLS = 6  # a spinner, caret or the cursor stays at or below this; a new button or dialog does not
+CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret or the cursor stays at or below this; a new button or dialog does not
 
 
 @dataclass
@@ -39,7 +36,7 @@ class ToolContext:
     frame: FrameLike | None
     apps: list[StartApp]
     browser: Browser | None = None
-    wait_baseline: bytes | None = None  # screen before a run of wait calls
+    wait_baseline: FrameLike | None = None  # screen before a run of wait calls
     geometry_revision: int = 0
     # Ends a running wait at once: the model sent another action, or the server cancelled this one.
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
@@ -72,14 +69,7 @@ class ToolContext:
         """Replace the latest frame and invalidate stale baselines if capture geometry changed."""
         prev = self.frame
         self.frame = frame
-        if prev is None:
-            return False
-        changed = (
-            getattr(prev, "screen_left", None) != getattr(frame, "screen_left", None)
-            or getattr(prev, "screen_top", None) != getattr(frame, "screen_top", None)
-            or getattr(prev, "screen_width", None) != getattr(frame, "screen_width", None)
-            or getattr(prev, "screen_height", None) != getattr(frame, "screen_height", None)
-        )
+        changed = prev is not None and prev.geometry != frame.geometry
         if changed:
             self.wait_baseline = None
             self.geometry_revision += 1
@@ -128,6 +118,14 @@ TOOL_DECLARATIONS: list[dict] = [
     _decl(
         "focus_window",
         "Bring one open window to the front, restoring it if it is minimized. Returns ok when Windows reports it in front.",
+        {"id": {**_INT, "description": "The window's id from list_windows"}},
+        ["id"],
+    ),
+    _decl(
+        "close_window",
+        "Close one open window, whichever window is in front, as its own close button does. The app's other windows stay open. "
+        "Returns closed with the window's title, or still_open with it when the window has not closed: the app may be asking "
+        "to save.",
         {"id": {**_INT, "description": "The window's id from list_windows"}},
         ["id"],
     ),
@@ -310,11 +308,10 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
     app = match.app
 
     def launch() -> str | None:
-        before = apps_mod.window_in_front()[0]
         admission = nullcontext() if ctx.control is None else ctx.control.admit()
         with admission:
-            apps_mod.launch_app(app)
-        return apps_mod.wait_for_new_window(before)  # outside the admission, so other work is not held up
+            before = ctx.native.launch_app(app.app_id)
+        return ctx.native.wait_for_new_window(before)  # outside the admission, so other work is not held up
 
     window = await ctx.to_thread(launch)
     if window is None:
@@ -323,23 +320,36 @@ async def _launch_app(args: Args, ctx: ToolContext) -> Result:
 
 
 async def _list_windows(args: Args, ctx: ToolContext) -> Result:
-    windows = await ctx.to_thread(apps_mod.list_windows)
+    windows = await ctx.to_thread(ctx.native.list_windows)
     return {
         "ok": True,
         "windows": [
-            {"id": w.handle, "app": w.app, "title": w.title, "minimized": w.minimized, "in_front": w.in_front} for w in windows
+            {"id": handle, "app": app, "title": title, "minimized": minimized, "in_front": in_front}
+            for handle, app, title, minimized, in_front in windows
         ],
     }
 
 
+async def _window_title(handle: int, ctx: ToolContext) -> str | None:
+    return next((title for found, _, title, *_ in await ctx.to_thread(ctx.native.list_windows) if found == handle), None)
+
+
 async def _focus_window(args: Args, ctx: ToolContext) -> Result:
     handle = int(_num(args, "id"))
-    window = next((w for w in await ctx.to_thread(apps_mod.list_windows) if w.handle == handle), None)
-    if window is None:
+    title = await _window_title(handle, ctx)
+    if title is None:
         return {"error": "window_not_found"}
     if not await ctx.to_thread(ctx.native.focus_window, handle):
-        return {"error": "not_in_front", "title": window.title}
-    return {"ok": True, "window_in_front": window.title}
+        return {"error": "not_in_front", "title": title}
+    return {"ok": True, "window_in_front": title}
+
+
+async def _close_window(args: Args, ctx: ToolContext) -> Result:
+    handle = int(_num(args, "id"))
+    title = await _window_title(handle, ctx)
+    if title is None:
+        return {"error": "window_not_found"}
+    return {"ok": True, "closed" if await ctx.to_thread(ctx.native.close_window, handle) else "still_open": title}
 
 
 async def _hover(args: Args, ctx: ToolContext) -> Result:
@@ -413,9 +423,7 @@ async def _press_keys(args: Args, ctx: ToolContext) -> Result:
 
 
 async def _type_text(args: Args, ctx: ToolContext) -> Result:
-    if args.get("replace"):
-        await ctx.to_thread(ctx.native.press_keys, "ctrl+a")
-    await ctx.to_thread(ctx.native.paste_text, str(args["text"]))
+    await ctx.to_thread(ctx.native.paste_text, str(args["text"]), bool(args.get("replace")))
     return {"ok": True}
 
 
@@ -492,25 +500,9 @@ async def _annotate(args: Args, ctx: ToolContext) -> Result:
     return {"ok": True}
 
 
-def thumb(jpeg: bytes) -> Image.Image:
-    return Image.open(io.BytesIO(jpeg)).convert("L").resize(_THUMB)
-
-
-def changed_cells(before: Image.Image, after: Image.Image) -> int:
-    return sum(1 for d in ImageChops.difference(before, after).tobytes() if d > _CELL_DELTA)
-
-
-def is_change(cells: int) -> bool:
-    return cells > _CHANGED_CELLS
-
-
-def screen_changed(before: bytes, after: bytes) -> bool:
-    return is_change(changed_cells(thumb(before), thumb(after)))
-
-
 async def _wait(args: Args, ctx: ToolContext) -> Result:
     # Compare with the screen before the first of consecutive waits, so a change in the gap between two waits still counts.
-    start = ctx.wait_baseline or _need_frame(ctx).jpeg
+    start = _need_frame(ctx) if ctx.wait_baseline is None else ctx.wait_baseline
     ctx.wait_baseline = start
     ctx.superseded.clear()
     limit = _WAIT_MAX_S
@@ -521,8 +513,8 @@ async def _wait(args: Args, ctx: ToolContext) -> Result:
     while True:
         if ctx.superseded.is_set():
             return {"screen_changed": False, "interrupted": "replaced by a newer action"}
-        current = _need_frame(ctx).jpeg
-        if current is not start and await ctx.to_thread(screen_changed, start, current):
+        current = _need_frame(ctx)
+        if current.seq != start.seq and current.changed_cells(start) > CHANGED_CELLS:
             ctx.wait_baseline = None
             return {"screen_changed": True}
         if loop.time() >= deadline:
@@ -590,6 +582,27 @@ def only_observes(name: str) -> bool:
     return name in _OBSERVES
 
 
+def shows_on_screen(name: str) -> bool:
+    """Whether a tool's effect is expected on the desktop, so that an unchanged screen says something about it."""
+    # The overlay is left out of screen captures. A command answers with its output, and wait reports on its own.
+    return name not in _OBSERVES | _DRAWS | {"wait", "run_powershell", "request_confirmation"}
+
+
+def patience_ms(name: str, result: Result) -> int:
+    return PATIENCE_MS if shows_on_screen(name) and not result.get("error") else 0
+
+
+def label_unchanged(name: str, result: Result, before: FrameLike | None, after: FrameLike) -> Result:
+    """The result, saying so if the action worked as far as its tool knows but no part of the screen has changed."""
+    # A single cell is enough here: a ticked box or a short word is an effect, though too small to be a new screen.
+    # Browser tools answer from the page itself.
+    if before is None or name not in _HANDLERS or not shows_on_screen(name) or result.get("error"):
+        return result
+    if after.changed_cells(before):
+        return result
+    return {**result, "screen": "unchanged"}
+
+
 def runs_in_background(name: str, ctx: ToolContext | None) -> bool:
     browser = ctx.browser if ctx else None
     return name in _BACKGROUND or (browser is not None and name in browser.names)
@@ -611,12 +624,14 @@ async def _run_powershell(args: Args, ctx: ToolContext) -> Result:
 async def _raycast(args: Args, ctx: ToolContext) -> Result:
     if ctx.raycast_hotkey is None:
         raise ToolUnavailable("Raycast is not installed")
+    before = await ctx.to_thread(ctx.native.capture_frame)
+    sent_ms = ctx.native.now_ms()
     await ctx.to_thread(ctx.native.press_keys, ctx.raycast_hotkey)
-    await asyncio.sleep(_RAYCAST_OPEN_S)
-    await ctx.to_thread(ctx.native.press_keys, "ctrl+a")
-    await ctx.to_thread(ctx.native.paste_text, str(args["query"]))
+    opened, _ = await ctx.to_thread(ctx.native.await_screen, sent_ms, before, STILL_MS, _RAYCAST_OPEN_MS)
+    sent_ms = ctx.native.now_ms()
+    await ctx.to_thread(ctx.native.paste_text, str(args["query"]), True)
     if args.get("run"):
-        await asyncio.sleep(_RAYCAST_RUN_S)
+        await ctx.to_thread(ctx.native.await_screen, sent_ms, opened, _RAYCAST_STILL_MS, _RAYCAST_RESULTS_MS)
         await ctx.to_thread(ctx.native.press_keys, "enter")
     return {"ok": True}
 
@@ -625,6 +640,7 @@ _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
     "launch_app": _launch_app,
     "list_windows": _list_windows,
     "focus_window": _focus_window,
+    "close_window": _close_window,
     "hover": _hover,
     "click": _click,
     "click_all": _click_all,
@@ -665,6 +681,8 @@ def tool_status(name: str, args: Args) -> str:
         return "Checking windows"
     if name == "focus_window":
         return "Switching window"
+    if name == "close_window":
+        return "Closing window"
     if name == "hover":
         return "Hovering"
     if name == "raycast":

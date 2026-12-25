@@ -19,12 +19,12 @@ def test_file_search_uses_everything_only_when_installed() -> None:
     assert "Get-ChildItem" in without
 
 
-def test_closing_by_name_is_offered_only_with_powershell() -> None:
-    with_shell = build_instruction(raycast=False, powershell=True)
-    assert "CloseMainWindow" in with_shell
-    without = build_instruction(raycast=False, powershell=False)
-    assert "CloseMainWindow" not in without and "Get-Process" not in without
-    assert "alt+f4" in without
+def test_closing_is_about_one_window_and_never_its_process() -> None:
+    for powershell in (True, False):
+        text = build_instruction(raycast=False, powershell=powershell)
+        assert "a window is not its app" in text and "call close_window" in text
+        assert "Get-Process" not in text
+        assert ("NEVER close a window through its app or process" in text) == powershell
 
 
 def test_window_tools_are_offered_with_and_without_powershell() -> None:
@@ -46,3 +46,8 @@ def test_error_recovery_is_included_for_both_backends() -> None:
         assert "at most three attempts in total" in text
         assert "without a fixed retry limit" in text
         assert "honor the user's stop, takeover" in text
+
+
+def test_an_unchanged_screen_is_explained_to_both_backends() -> None:
+    for standard in (False, True):
+        assert '"screen": "unchanged"' in build_instruction(raycast=False, powershell=True, standard=standard)

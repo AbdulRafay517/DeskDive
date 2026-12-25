@@ -10,11 +10,11 @@ _URL_LOGGERS = ("httpx", "httpx2", "httpcore", "mcp")
 
 # The timing log is a file on the user's disk, so it holds only what is listed here: never words, paths or errors.
 _TIMED = frozenset({"model selected", "speech started", "speech ended", "heard", "early start", "early end", "history resent", "model warmed",
-    "model reply", "tool call", "screen settled", "step",
+    "model reply", "tool call", "screen settled", "stale screen", "step",
 })
 _TIMING_FIELDS = (
     "model", "fast", "words", "first_call_ms", "total_ms", "sent_items", "input_tokens", "cached_tokens", "service_tier",
-    "tool", "ran_ms", "calls", "skipped", "matched", "settle_ms", "capture_ms", "reason",
+    "tool", "ran_ms", "calls", "skipped", "matched", "settle_ms", "changed", "cells", "reason",
 )
 _TIMING_LOG_BYTES = 1_000_000
 # What was said, done and answered. It reaches no handler, not even stderr, unless the user asks for a debug log.

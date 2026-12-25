@@ -1,6 +1,7 @@
 use std::sync::Once;
 
 mod capture;
+mod desktop;
 mod gate;
 mod hooks;
 mod input;
@@ -66,11 +67,13 @@ fn stop(py: Python<'_>) -> PyResult<()> {
 #[pymodule]
 mod _native {
     #[pymodule_export]
-    use super::capture::{backdrop_luma, capture_frame, Frame};
+    use super::capture::{await_screen, backdrop_luma, capture_frame, now_ms, Frame};
+    #[pymodule_export]
+    use super::desktop::{launch_app, list_windows, wait_for_new_window, window_in_front};
     #[pymodule_export]
     use super::hooks::{await_decision, cancel_decision, poll_event, reset_gate, set_agent_control};
     #[pymodule_export]
-    use super::input::{click, focus_window, hover, paste_text, press_keys, scroll};
+    use super::input::{click, close_window, focus_window, hover, paste_text, press_keys, scroll};
     #[pymodule_export]
     use super::overlay::{overlay_clear, overlay_clear_marks, overlay_mark, overlay_status, overlay_text};
     #[pymodule_export]

@@ -76,6 +76,7 @@ internal sealed class DesktopOverlay : Window
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
         OverlayWindow.KeepRestored(AppWindow, presenter);
+        OverlayWindow.RefuseCloseRequests(AppWindow);
 
         DispatcherQueue.EnsureSystemDispatcherQueue();
         SystemBackdrop = new ClearBackdrop();

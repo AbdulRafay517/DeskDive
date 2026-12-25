@@ -1,36 +1,42 @@
 use std::mem::size_of;
-use std::sync::Mutex;
-use std::thread::{self, sleep, JoinHandle};
+use std::sync::{Mutex, MutexGuard};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, IsIconic, ShowWindowAsync, SwitchToThisWindow,
+    GetSystemMetrics, IsIconic, IsWindowVisible, PostMessageW, ShowWindowAsync, SwitchToThisWindow, WM_CLOSE,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
 };
 
+use crate::desktop::foreground;
 use crate::gate::BlockReason;
 use crate::hooks::{gate_check, INPUT_ADMISSION};
 use crate::Blocked;
 
 const WHEEL_DELTA: i32 = 120;
-// How long the target app gets to read the clipboard before the user's text is restored.
-const PASTE_SETTLE: Duration = Duration::from_millis(500);
+// How long the target app gets to read the clipboard before the user's text is restored. Nothing waits for this.
+// ponytail: an app that takes longer still pastes the user's text; only delayed rendering would tell when it has read ours.
+const PASTE_GRACE: Duration = Duration::from_secs(2);
+// The least it gets when the clipboard is needed sooner.
+const PASTE_MIN: Duration = Duration::from_millis(500);
 // ponytail: a user who never goes idle gets user_active after this, so the agent looks again instead of hanging.
 const USER_WAIT: Duration = Duration::from_secs(5);
 // How long a window gets to come to the front.
 const FOCUS_WAIT: Duration = Duration::from_secs(1);
+// The longest a window gets to close before it is reported as still open.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-enum Fail {
+pub(crate) enum Fail {
     Blocked(&'static str),
     Os(String),
 }
@@ -41,7 +47,7 @@ impl From<String> for Fail {
     }
 }
 
-fn to_py(f: Fail) -> PyErr {
+pub(crate) fn to_py(f: Fail) -> PyErr {
     match f {
         Fail::Blocked(reason) => Blocked::new_err(reason),
         Fail::Os(msg) => PyRuntimeError::new_err(msg),
@@ -54,14 +60,14 @@ fn gate() -> Result<(), Fail> {
 
 // User input pauses the agent between actions instead of stopping it. Within an
 // action admit still fails fast, so a held modifier never mixes with the user's keys.
-fn wait_for_user() {
+pub(crate) fn wait_for_user() {
     let deadline = Instant::now() + USER_WAIT;
     while gate_check() == Err(BlockReason::UserActive) && Instant::now() < deadline {
         sleep(Duration::from_millis(50));
     }
 }
 
-fn admit<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, Fail> {
+pub(crate) fn admit<T>(action: impl FnOnce() -> Result<T, String>) -> Result<T, Fail> {
     let _admission = INPUT_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     gate()?;
     Ok(action()?)
@@ -196,6 +202,15 @@ fn press_vks(vks: &[u16]) -> Result<(), Fail> {
     Ok(())
 }
 
+// Select-all and paste as one batch, which Windows keeps free of other input: the user cannot type between the two.
+fn replace_with_paste() -> Result<(), Fail> {
+    const CTRL: u16 = 0x11;
+    let keys = [(CTRL, false), (0x41, false), (0x41, true), (0x56, false), (0x56, true), (CTRL, true)];
+    admit(|| {
+        send(&keys.map(|(vk, up)| key_event(vk, up))).inspect_err(|_| release_keys(&[CTRL, 0x41, 0x56]))
+    })
+}
+
 fn virtual_desk_norm(x: i32, y: i32) -> (i32, i32) {
     // SAFETY: GetSystemMetrics has no preconditions.
     let (l, t, w, h) = unsafe {
@@ -239,14 +254,33 @@ fn click_inner(x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail> {
     Ok(())
 }
 
-// The pending restore of the user's clipboard after a paste.
-static RESTORE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+struct Pasted {
+    text: String,
+    users: Option<String>,
+    at: Instant,
+}
 
-// Waits until the user's clipboard is back.
+// The last paste, while the user's clipboard still has to be restored.
+static PASTED: Mutex<Option<Pasted>> = Mutex::new(None);
+
+fn pasted() -> MutexGuard<'static, Option<Pasted>> {
+    PASTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Puts the user's clipboard back now, once the target app has had the least time to read ours.
 pub fn finish_paste() {
-    let mut pending = RESTORE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(restore) = pending.take() {
-        let _ = restore.join();
+    let mut pending = pasted();
+    if let Some(paste) = pending.take() {
+        sleep(PASTE_MIN.saturating_sub(paste.at.elapsed()));
+        paste.restore();
+    }
+}
+
+impl Pasted {
+    fn restore(self) {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            restore_clipboard(&mut cb, &self.text, self.users);
+        }
     }
 }
 
@@ -279,21 +313,23 @@ fn swap_paste_guarded<E: From<String>>(
     finish_paste();
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     // ponytail: only text is preserved; an image or file list on the clipboard is cleared.
-    let old = cb.get_text().ok();
+    let users = cb.get_text().ok();
     write(&mut cb, text)?;
     if let Err(e) = paste() {
-        restore_clipboard(&mut cb, text, old);
+        restore_clipboard(&mut cb, text, users);
         return Err(e);
     }
-    let text = text.to_owned();
+    let at = Instant::now();
+    *pasted() = Some(Pasted { text: text.to_owned(), users, at });
     // The agent moves on while the target app reads the clipboard.
-    let restore = thread::spawn(move || {
-        // ponytail: fixed settle time; a target slower than 500 ms may paste the old clipboard.
-        // Upgrade path: poll for the paste before restoring.
-        sleep(PASTE_SETTLE);
-        restore_clipboard(&mut cb, &text, old);
+    thread::spawn(move || {
+        sleep(PASTE_GRACE);
+        // Restored under the lock, or a new paste could mistake our text for the user's.
+        let mut pending = pasted();
+        if let Some(paste) = pending.take_if(|paste| paste.at == at) {
+            paste.restore();
+        }
     });
-    *RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(restore);
     Ok(())
 }
 
@@ -330,8 +366,7 @@ pub fn focus_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
         })?;
         let deadline = Instant::now() + FOCUS_WAIT;
         loop {
-            // SAFETY: GetForegroundWindow has no preconditions.
-            if unsafe { GetForegroundWindow() } == hwnd {
+            if foreground() == hwnd {
                 return Ok(true);
             }
             if Instant::now() >= deadline {
@@ -339,6 +374,35 @@ pub fn focus_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
             }
             sleep(Duration::from_millis(20));
         }
+    })
+    .map_err(to_py)
+}
+
+/// Asks one window to close, as its own close button does. Returns whether it is gone; it may be asking to save instead.
+#[pyfunction]
+pub fn close_window(py: Python<'_>, handle: isize) -> PyResult<bool> {
+    py.detach(|| {
+        let hwnd = HWND(handle as *mut _);
+        wait_for_user();
+        admit(|| {
+            // SAFETY: both calls accept any handle value; a stale one is reported as an error.
+            unsafe {
+                // Disabled while a dialog of its own is open: that has to be answered first.
+                if IsWindowEnabled(hwnd).as_bool() {
+                    PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| format!("close window: {e}"))?;
+                }
+            }
+            Ok(())
+        })?;
+        let deadline = Instant::now() + CLOSE_WAIT;
+        // SAFETY: IsWindowVisible accepts any handle value. An app that keeps running may only hide its window.
+        while unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(20));
+        }
+        Ok(true)
     })
     .map_err(to_py)
 }
@@ -367,14 +431,16 @@ pub fn press_keys(py: Python<'_>, combo: &str) -> PyResult<()> {
         .map_err(to_py)
 }
 
+/// Pastes text into the focused control, over all of its existing text when replace is set.
 #[pyfunction]
-pub fn paste_text(py: Python<'_>, text: &str) -> PyResult<()> {
+#[pyo3(signature = (text, replace = false))]
+pub fn paste_text(py: Python<'_>, text: &str, replace: bool) -> PyResult<()> {
     py.detach(|| {
         wait_for_user();
         swap_paste_guarded(
             text,
             |cb, text| admit(|| cb.set_text(text).map_err(|e| e.to_string())),
-            || press_vks(&[0x11, 0x56]),
+            || if replace { replace_with_paste() } else { press_vks(&[0x11, 0x56]) },
         )
     })
     .map_err(to_py)
@@ -402,6 +468,7 @@ mod tests {
     #[test]
     fn swap_paste_restores_clipboard() {
         let mut cb = arboard::Clipboard::new().unwrap();
+        let users = cb.get_text().ok();
         cb.set_text("original").unwrap();
         let mut seen = String::new();
         swap_paste("héllo\n😀", || {
@@ -422,6 +489,16 @@ mod tests {
         cb.set_text("original").unwrap();
         assert!(swap_paste("failed", || Err("blocked".into())).is_err());
         assert_eq!(cb.get_text().unwrap(), "original");
+
+        // Without being asked for, the clipboard comes back on its own.
+        swap_paste("pasted", || Ok(())).unwrap();
+        sleep(PASTE_MIN);
+        assert_eq!(cb.get_text().unwrap(), "pasted");
+        sleep(PASTE_GRACE);
+        assert_eq!(cb.get_text().unwrap(), "original");
+        if let Some(text) = users {
+            cb.set_text(text).unwrap();
+        }
     }
 
     #[test]

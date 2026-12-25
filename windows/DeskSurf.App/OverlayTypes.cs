@@ -62,6 +62,11 @@ internal static class OverlayWindow
             if (window.IsVisible && presenter.State == OverlappedPresenterState.Minimized)
                 presenter.Restore(false);
         };
+
+    // A close request from outside ("close this window", taskkill) would destroy the overlay for good, and with it every
+    // confirmation prompt, while the agent carries on. Quitting closes the window itself, which does not ask here.
+    internal static void RefuseCloseRequests(AppWindow window) =>
+        window.Closing += (_, args) => args.Cancel = true;
 }
 
 internal enum OverlayCaptionKind

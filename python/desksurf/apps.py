@@ -1,4 +1,3 @@
-import ctypes
 import difflib
 import json
 import logging
@@ -6,8 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
-from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -105,105 +102,3 @@ def has_everything_app(apps: list[StartApp]) -> bool:
         return False
     pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
     return (pf / "Everything" / "Everything.exe").is_file() or (pf / "Everything 1.5a" / "Everything64.exe").is_file()
-
-
-_WINDOW_WAIT_S = 5.0  # longest a started app gets to put a window in front; the wait ends as soon as one is
-_WINDOW_POLL_S = 0.05
-
-
-def window_in_front() -> tuple[int, str]:
-    """The handle and title of the foreground window: (0, "") when there is none."""
-    if sys.platform != "win32":
-        return 0, ""
-    user32 = ctypes.windll.user32
-    user32.GetForegroundWindow.restype = ctypes.c_void_p
-    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
-    handle = user32.GetForegroundWindow() or 0
-    title = ctypes.create_unicode_buffer(256)
-    user32.GetWindowTextW(handle, title, len(title))
-    return handle, title.value
-
-
-@dataclass(frozen=True)
-class OpenWindow:
-    handle: int
-    app: str
-    title: str
-    minimized: bool
-    in_front: bool
-
-
-_GWL_EXSTYLE = -20
-_WS_EX_TOOLWINDOW = 0x80
-_DWMWA_CLOAKED = 14
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-
-
-def list_windows() -> list[OpenWindow]:
-    """Every titled window the user can switch to, front to back, including minimized ones."""
-    if sys.platform != "win32":
-        return []
-    # Private library handles: argtypes set on ctypes.windll would leak into every other user of it.
-    user32, kernel32, dwmapi = (ctypes.WinDLL(name) for name in ("user32", "kernel32", "dwmapi"))
-    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumWindows.argtypes = [callback, wintypes.LPARAM]
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    for name in ("IsWindowVisible", "IsIconic"):
-        getattr(user32, name).argtypes = [wintypes.HWND]
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPDWORD]
-    dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, wintypes.LPDWORD]
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-
-    def app_name(handle: int) -> str:
-        pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
-        process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-        if not process:
-            return ""
-        path = ctypes.create_unicode_buffer(1024)
-        size = wintypes.DWORD(len(path))
-        kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size))
-        kernel32.CloseHandle(process)
-        return Path(path.value).stem
-
-    front = user32.GetForegroundWindow()
-    found: list[OpenWindow] = []
-
-    def visit(handle: int, _: int) -> bool:
-        if not user32.IsWindowVisible(handle) or user32.GetWindowLongW(handle, _GWL_EXSTYLE) & _WS_EX_TOOLWINDOW:
-            return True
-        # Suspended Store apps stay "visible" but cloaked.
-        # ponytail: windows on other virtual desktops are cloaked too, so they are left out.
-        cloaked = wintypes.DWORD()
-        dwmapi.DwmGetWindowAttribute(handle, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
-        title = ctypes.create_unicode_buffer(256)
-        user32.GetWindowTextW(handle, title, len(title))
-        if title.value and not cloaked.value:
-            found.append(OpenWindow(handle, app_name(handle), title.value, bool(user32.IsIconic(handle)), handle == front))
-        return True
-
-    user32.EnumWindows(callback(visit), 0)
-    return found
-
-
-def wait_for_new_window(before: int) -> str | None:
-    """Wait briefly for a window other than before to come to the front. Returns its title, or None if none came."""
-    end = time.monotonic() + _WINDOW_WAIT_S
-    while time.monotonic() < end:
-        handle, title = window_in_front()
-        if handle and handle != before and title:
-            return title
-        time.sleep(_WINDOW_POLL_S)
-    return None
-
-
-def launch_app(app: StartApp) -> None:
-    if sys.platform != "win32":
-        raise ToolUnavailable("launch_app needs Windows")
-    os.startfile(f"shell:AppsFolder\\{app.app_id}")
-
