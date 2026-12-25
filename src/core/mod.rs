@@ -2,10 +2,12 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+pub mod audio;
 pub mod brain;
 pub mod control;
 pub mod desk;
 pub mod dispatch;
+pub mod ear;
 pub mod log;
 pub mod overlay_host;
 pub mod prompt;
