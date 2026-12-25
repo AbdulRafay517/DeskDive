@@ -19,7 +19,6 @@ import re
 import time
 
 from desksurf import _native, overlay
-from desksurf.apps import StartApp
 from desksurf.brains import Brain, Call, Heard, Outcome
 from desksurf.coords import FrameLike
 from desksurf.tools import (
@@ -80,14 +79,14 @@ def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.casefold())
 
 
-def _mentions_app(said: str, apps: list[StartApp]) -> bool:
+def _mentions_app(said: str, app_names: list[str]) -> bool:
     """Whether any word said is part of an app's name. Before a request is finished only an app can be opened."""
     # ponytail: any shared word counts ("help" matches "Get Help"); a false match only costs the request it used to.
     words = set(_words(said))
-    return any(not words.isdisjoint(_words(app.name)) for app in apps)
+    return any(not words.isdisjoint(_words(name)) for name in app_names)
 
 
-def _named_in_full(name: str, said: str, apps: list[StartApp], *, finished: bool) -> bool:
+def _named_in_full(name: str, said: str, app_names: list[str], *, finished: bool) -> bool:
     """Whether the user has finished naming the app: "Visual Studio" may still become "Visual Studio Code"."""
     words, last = _words(said), _words(name)[-1:]
     if not last or last[0] not in words:
@@ -96,7 +95,7 @@ def _named_in_full(name: str, said: str, apps: list[StartApp], *, finished: bool
     if not following:
         return finished
     longer = f" {last[0]} {following[0]} "
-    return not any(longer in f" {' '.join(_words(app.name))} " for app in apps)
+    return not any(longer in f" {' '.join(_words(app_name))} " for app_name in app_names)
 
 
 def _is_rate_limit(error: Exception) -> bool:
@@ -141,7 +140,7 @@ class Agent:
         if self._hearing.endswith((".", "?", "!")):
             return count > self._early_words
         enough = count >= (self._early_words + _EARLY_MORE_WORDS if self._early_words else _EARLY_WORDS)
-        return enough and not self._early_acted and _mentions_app(self._hearing, self.ctx.apps)
+        return enough and not self._early_acted and _mentions_app(self._hearing, self.ctx.app_names)
 
     def heard(self, heard: Heard) -> None:
         text = heard.text or ""
@@ -159,7 +158,7 @@ class Agent:
         elif self.busy and _CORRECTION.match(text):
             self._interrupt()
         elif self._acting == "wait":
-            self.ctx.cancel_tool()  # waiting is never worth delaying what the user just said
+            _native.cancel_tool()  # waiting is never worth delaying what the user just said
         self._inbox.append(heard)
         self._wake.set()
 
@@ -167,7 +166,7 @@ class Agent:
         if self._thinking is not None:
             self._thinking.cancel()
         if self._acting is not None:
-            self.ctx.cancel_tool(named_click=True)
+            _native.cancel_tool(named_click=True)
             _native.cancel_decision()
             overlay.clear(_native)
 
@@ -253,7 +252,7 @@ class Agent:
             self._inbox.pop(0)
             self._early_matched = True
             return True
-        if call.name == "launch_app" and _named_in_full(str(call.args.get("name") or ""), said, self.ctx.apps, finished=finished):
+        if call.name == "launch_app" and _named_in_full(str(call.args.get("name") or ""), said, self.ctx.app_names, finished=finished):
             return True
         return False if finished else None
 

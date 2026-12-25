@@ -15,12 +15,6 @@ from websockets.exceptions import ConnectionClosed
 from desksurf import _native, overlay
 from desksurf import browser as browser_mod
 from desksurf.agent import Agent
-from desksurf.apps import (
-    find_everything_cli,
-    find_raycast,
-    has_everything_app,
-    load_start_apps,
-)
 from desksurf.audio import MIC_MIME, mic_chunks
 from desksurf.brains import make_brain
 from desksurf.control import SessionControl
@@ -28,8 +22,6 @@ from desksurf.coords import FrameLike
 from desksurf.ear import hear_audio, hear_with_openai
 from desksurf.prompt import build_instruction
 from desksurf.settings import Settings
-from desksurf.shell import close_shell, is_elevated
-from desksurf.shell import warm as warm_shell
 from desksurf.tools import (
     CHANGED_CELLS,
     STILL_MS,
@@ -228,11 +220,11 @@ def _cancel_calls(ids: set[str], tools: _Tools, ctx: ToolContext) -> None:
         tools.continuation_call = None
     acting = tools.acting.running
     if acting is not None and acting.name == "click_named" and acting.id in ids:
-        ctx.cancel_tool(named_click=True)
+        _native.cancel_tool(named_click=True)
     if any(lane.running is not None and lane.running.id in ids for lane in tools.lanes):
         # The running actions that can still be stopped: a pending confirmation and a wait.
         _native.cancel_decision()
-        ctx.cancel_tool()
+        _native.cancel_tool()
     logger.info("tool calls cancelled", extra={"ids": sorted(ids)})
 
 
@@ -246,7 +238,7 @@ def _enqueue(call: types.FunctionCall, tools: _Tools, ctx: ToolContext) -> None:
         tools.continuation_ready = False
     # A wait still running when the model sends its next action would hold that action back for up to 10 s; the model
     # has moved on, so the wait ends now.
-    ctx.cancel_tool()
+    _native.cancel_tool()
 
 
 def _next_step(call: types.FunctionCall) -> str:
@@ -554,6 +546,14 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
         await brain.close()
 
 
+def _load_start_apps() -> list[str]:
+    try:
+        return _native.load_start_apps()
+    except RuntimeError:
+        logger.exception("failed to load start apps")
+        return []
+
+
 async def run(settings: Settings, *, control: SessionControl | None = None) -> None:
     logger.info("model selected", extra={
         "backend": settings.backend,
@@ -568,34 +568,35 @@ async def run(settings: Settings, *, control: SessionControl | None = None) -> N
     to_thread = asyncio.to_thread if control is None else control.to_thread
     try:
         await to_thread(_native.start)
-        apps = await to_thread(load_start_apps)
+        app_names = await to_thread(_load_start_apps)
         async with AsyncExitStack() as stack:
             browser = await browser_mod.connect(stack, settings.browser_mcp_url)
-            raycast = find_raycast(apps)
-            elevated = is_elevated()
+            elevated = _native.is_elevated()
             powershell = shutil.which("powershell") is not None and not elevated
-            es_path = find_everything_cli()
+            raycast, es_path, everything_app = _native.tool_setup()
             if es_path and shutil.which("es") is None:
                 es_dir = str(Path(es_path).parent)
                 os.environ["PATH"] = es_dir + os.pathsep + os.environ.get("PATH", "")
             everything = es_path is not None
-            checks = {"raycast": raycast is not None, "powershell": powershell, "everything": everything, "browser": browser is not None}
+            checks = {"raycast": raycast, "powershell": powershell, "everything": everything, "browser": browser is not None}
             logger.info("startup checks", extra=checks)
-            if not everything and has_everything_app(apps):
+            if not everything and everything_app:
                 logger.info("Everything app is installed, but es.exe (CLI) was not found; install with: winget install voidtools.Everything.Cli")
             if elevated:
                 logger.warning("PowerShell tool off: DeskSurf is running as administrator")
             elif not powershell:
                 logger.warning("PowerShell tool off: powershell.exe not found")
             else:
-                asyncio.create_task(asyncio.to_thread(warm_shell, control.admit if control else None))
+                asyncio.create_task(asyncio.to_thread(_native.warm_shell))
+            raycast_hotkey = settings.raycast_hotkey if raycast else None
+            _native.configure_tools(powershell, raycast_hotkey)
             ctx = ToolContext(
                 native=_native,
                 frame=None,
-                apps=apps,
+                app_names=app_names,
                 browser=browser,
                 powershell=powershell,
-                raycast_hotkey=settings.raycast_hotkey if raycast else None,
+                raycast_hotkey=raycast_hotkey,
                 everything=everything,
                 control=control,
             )
@@ -605,7 +606,7 @@ async def run(settings: Settings, *, control: SessionControl | None = None) -> N
                 await _run_sessions(settings, ctx)
     finally:
         if control is None:
-            close_shell()
+            _native.close_shell()
             _abort_pending()
             _native.stop()
         else:
@@ -617,7 +618,7 @@ async def run(settings: Settings, *, control: SessionControl | None = None) -> N
             finally:
                 try:
                     try:
-                        await asyncio.to_thread(close_shell)
+                        await asyncio.to_thread(_native.close_shell)
                     finally:
                         _abort_pending()
                 finally:

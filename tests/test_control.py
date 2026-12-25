@@ -1,12 +1,11 @@
 import asyncio
-import threading
 from types import SimpleNamespace
 
 import pytest
 from desksurf import control, session
 from desksurf.settings import Settings
 from desksurf.tools import ToolContext, dispatch
-from fakes import fake_frame
+from fakes import FakeRustTools, fake_frame
 
 
 class Blocked(RuntimeError):
@@ -15,9 +14,10 @@ class Blocked(RuntimeError):
 
 def _native(monkeypatch: pytest.MonkeyPatch):
     switches = []
-    native = SimpleNamespace(Blocked=Blocked, set_agent_control=switches.append)
+    native = SimpleNamespace(
+        Blocked=Blocked, set_agent_control=switches.append, stop_shell=lambda: None,
+    )
     monkeypatch.setattr(control, "_native", native)
-    monkeypatch.setattr(control.shell, "stop_current", lambda: None)
     return native, switches
 
 
@@ -92,34 +92,19 @@ def test_takeover_drains_old_session_before_an_explicit_restart(monkeypatch: pyt
     assert [status.phase for status in statuses] == ["starting", "active", "stopping", "stopped", "starting", "stopping", "stopped"]
 
 
-def test_revocation_rejects_named_click_after_accessibility_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
-    native, _ = _native(monkeypatch)
-    released = threading.Event()
-    calls = []
+def test_no_tool_starts_once_control_is_revoked(monkeypatch: pytest.MonkeyPatch) -> None:
+    _native(monkeypatch)
+    rust = FakeRustTools()
 
     async def scenario():
-        lookup = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def find_elements(*args):
-            loop.call_soon_threadsafe(lookup.set)
-            released.wait(timeout=2)
-            return [("Open", "button", 5, 5)]
-
-        native.find_elements = find_elements
-        native.click = lambda *args: calls.append(args)
-        frame = fake_frame(screen=(10, 10))
         ownership = control.SessionControl(lambda activity: None)
-        ctx = ToolContext(native, frame, [], control=ownership)
-        task = asyncio.create_task(dispatch("click_named", {"name": "Open"}, ctx))
-        await asyncio.wait_for(lookup.wait(), timeout=2)
+        ctx = ToolContext(rust, fake_frame(screen=(10, 10)), [], control=ownership)
         ownership.revoke()
-        released.set()
-        assert await task == {"error": "blocked", "reason": "user_control"}
-        await ownership.drain()
+        assert await dispatch("click_named", {"name": "Open"}, ctx) == {"error": "blocked", "reason": "user_control"}
 
+    monkeypatch.setattr(control._native, "Blocked", rust.Blocked)
     asyncio.run(scenario())
-    assert not calls
+    assert rust.ran == []
 
 
 def test_unexpected_session_exit_returns_redacted_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,53 +127,6 @@ def test_unexpected_session_exit_returns_redacted_error(monkeypatch: pytest.Monk
         await asyncio.wait_for(failed.wait(), timeout=2)
         assert controller.status.mode == "user"
         assert "provider error" not in controller.status.error
-
-    asyncio.run(scenario())
-
-
-def test_revocation_denies_dispatch_waiting_at_app_launch_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
-    from desksurf import apps
-
-    native, _ = _native(monkeypatch)
-
-    async def scenario():
-        ownership = control.SessionControl(lambda activity: None)
-        release = threading.Event()
-        entered = asyncio.Event()
-        second_waiting = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        opened = []
-
-        def launch(app_id):
-            opened.append(app_id)
-            if app_id == "a":
-                loop.call_soon_threadsafe(entered.set)
-                release.wait(timeout=2)
-
-        original_admit = ownership.admit
-        contenders = 0
-
-        def observe_admission():
-            nonlocal contenders
-            contenders += 1
-            if contenders == 2:
-                loop.call_soon_threadsafe(second_waiting.set)
-            return original_admit()
-
-        native.launch_app = launch
-        native.wait_for_new_window = lambda before: None
-        monkeypatch.setattr(ownership, "admit", observe_admission)
-        ctx = ToolContext(native, None, [apps.StartApp("First", "a"), apps.StartApp("Second", "b")], control=ownership)
-        first = asyncio.create_task(dispatch("launch_app", {"name": "First"}, ctx))
-        await asyncio.wait_for(entered.wait(), timeout=2)
-        second = asyncio.create_task(dispatch("launch_app", {"name": "Second"}, ctx))
-        await asyncio.wait_for(second_waiting.wait(), timeout=2)
-        ownership.revoke()
-        release.set()
-
-        assert (await first)["ok"]
-        assert await second == {"error": "blocked", "reason": "user_control"}
-        assert opened == ["a"]
 
     asyncio.run(scenario())
 

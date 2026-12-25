@@ -95,16 +95,16 @@ def test_capture_frame_fast() -> None:
 
 
 @pytest.mark.manual
-def test_find_elements_manual() -> None:
+def test_find_element_manual() -> None:
     proc = subprocess.Popen("notepad")
     try:
         time.sleep(1)
-        hits = _native.find_elements("File")
+        result = _native.run_tool("find_element", {"name": "File"}, _native.capture_frame())
     finally:
         proc.kill()
-    assert any("MenuItem" in kind or "Button" in kind for _, kind, _, _ in hits)
-    for _, _, x, y in hits:
-        assert 0 <= x < 20000 and 0 <= y < 20000
+    hits = result["elements"]
+    assert isinstance(hits, list) and any("MenuItem" in hit["role"] or "Button" in hit["role"] for hit in hits)
+    assert all(0 <= hit["x"] <= 1000 and 0 <= hit["y"] <= 1000 for hit in hits)
 
 
 def _window_class_at(x: int, y: int) -> str:
@@ -338,6 +338,63 @@ def test_bad_arguments_run_nothing() -> None:
     assert _native.run_tool("click", {"y": 5}, frame)["error"] == "bad_arguments"
     assert _native.run_tool("click", {"x": "12", "y": 5.0}, None) == {"error": "no_frame"}
     assert _native.run_tool("nope", {}, frame) == {"error": "unknown_tool"}
+
+
+def test_wait_is_interrupted_by_cancel() -> None:
+    _native.start()
+    frame = _native.capture_frame()
+    started = time.perf_counter()
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(_native.run_tool, "wait", {"seconds": 5}, frame)
+        time.sleep(0.2)
+        _native.cancel_tool()
+        result = waiting.result()
+    # A desktop that happens to move ends the wait before it can be cancelled.
+    assert result in ({"screen_changed": False, "interrupted": "replaced by a newer action"}, {"screen_changed": True})
+    assert time.perf_counter() - started < 1.0
+
+
+def test_raycast_is_unavailable_until_configured() -> None:
+    _native.configure_tools(True, None)
+    assert _native.run_tool("raycast", {"query": "x"}, None) == {"error": "unavailable", "detail": "Raycast is not installed"}
+
+
+def test_launch_app_reports_an_app_it_cannot_find() -> None:
+    names = _native.load_start_apps()
+    assert names and all(names)
+    assert _native.run_tool("launch_app", {"name": "zzzz-nope"}, None) == {"error": "not_found"}
+    raycast, everything_cli, everything_app = _native.tool_setup()
+    assert isinstance(raycast, bool) and isinstance(everything_app, bool)
+    assert everything_cli is None or everything_cli.lower().endswith("es.exe")
+
+
+def test_powershell_runs_and_reports_exit_codes() -> None:
+    _native.start()
+    _native.configure_tools(True, None)
+    assert _native.run_tool("run_powershell", {"command": "Write-Output 'héllo'"}, None) == {
+        "exit_code": 0, "output": "héllo", "errors": "",
+    }
+    bad = _native.run_tool("run_powershell", {"command": "Get-Item C:\\nope-nope"}, None)
+    assert bad["exit_code"] == 1 and bad["errors"]
+    assert _native.run_tool("run_powershell", {"command": "Start-Process x -Verb RunAs"}, None)["error"] == "refused"
+
+
+def test_taking_control_back_stops_a_running_command() -> None:
+    _native.start()
+    _native.set_agent_control(True)
+    _native.warm_shell()
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(_native.run_tool, "run_powershell", {"command": "Start-Sleep 20"}, None)
+            time.sleep(0.5)  # long enough to have been sent; the test holds either way
+            started = time.perf_counter()
+            _native.set_agent_control(False)
+            _native.stop_shell()
+            result = running.result()
+        assert result == {"error": "blocked", "reason": "user_control"}
+        assert time.perf_counter() - started < 2.0
+    finally:
+        _native.set_agent_control(True)
 
 
 def test_click_lands_where_the_model_points(window: tk.Toplevel) -> None:

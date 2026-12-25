@@ -6,7 +6,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::input::Fail;
-use crate::{capture, desktop, hooks, input, overlay, tools, uia};
+use crate::{capture, desktop, hooks, input, overlay, tools};
 
 pyo3::create_exception!(desksurf._native, Blocked, PyRuntimeError);
 
@@ -186,17 +186,6 @@ fn wait_for_new_window(py: Python<'_>, before: isize, timeout_ms: u64) -> Option
 }
 
 #[pyfunction]
-fn launch_app(py: Python<'_>, app_id: &str) -> PyResult<isize> {
-    py.detach(|| desktop::launch_app(app_id)).map_err(to_py)
-}
-
-#[pyfunction]
-#[pyo3(signature = (name, limit = 10))]
-fn find_elements(py: Python<'_>, name: &str, limit: usize) -> PyResult<Vec<uia::Hit>> {
-    py.detach(|| uia::find_elements(name, limit)).map_err(failed)
-}
-
-#[pyfunction]
 #[pyo3(signature = (text, ms, *, kind = None))]
 fn overlay_text(py: Python<'_>, text: &str, ms: u64, kind: Option<&str>) {
     py.detach(|| overlay::show_text(text, ms, None, None, None, kind, None));
@@ -251,20 +240,58 @@ fn handles_tool(name: &str) -> bool {
     tools::handles(name)
 }
 
-/// Ends a running wait or click_all; with named_click, also a click_named that is still looking for its target.
 #[pyfunction]
 #[pyo3(signature = (named_click = false))]
 fn cancel_tool(named_click: bool) {
     tools::cancel(named_click);
 }
 
+#[pyfunction]
+#[pyo3(signature = (powershell, raycast_hotkey))]
+fn configure_tools(powershell: bool, raycast_hotkey: Option<&str>) {
+    tools::configure(powershell, raycast_hotkey);
+}
+
+#[pyfunction]
+fn warm_shell(py: Python<'_>) {
+    py.detach(tools::shell::warm);
+}
+
+#[pyfunction]
+fn stop_shell(py: Python<'_>) {
+    py.detach(tools::shell::stop);
+}
+
+#[pyfunction]
+fn close_shell(py: Python<'_>) {
+    py.detach(tools::shell::close);
+}
+
+#[pyfunction]
+fn is_elevated() -> bool {
+    tools::shell::is_elevated()
+}
+
+#[pyfunction]
+fn load_start_apps(py: Python<'_>) -> PyResult<Vec<String>> {
+    py.detach(tools::load_start_apps).map_err(failed)
+}
+
+/// (Raycast is installed, the path of Everything's command line, the Everything app is installed)
+#[pyfunction]
+fn tool_setup(py: Python<'_>) -> (bool, Option<String>, bool) {
+    let found = py.detach(tools::helpers);
+    (found.raycast, found.everything_cli.map(|path| path.to_string_lossy().into_owned()), found.everything_app)
+}
+
 #[pymodule]
 mod _native {
     #[pymodule_export]
     use super::{
-        await_decision, await_screen, backdrop_luma, cancel_decision, cancel_tool, capture_frame, click, close_window,
-        find_elements, handles_tool, launch_app, list_windows, now_ms, overlay_clear, overlay_clear_marks, overlay_mark,
-        overlay_status, overlay_text, paste_text, poll_event, press_keys, reset_gate, run_tool, set_agent_control, start,
-        stop, wait_for_new_window, window_in_front, Blocked, Frame,
+        await_decision, await_screen, backdrop_luma, cancel_decision, cancel_tool, capture_frame, click, close_shell,
+        close_window, configure_tools, handles_tool, is_elevated, list_windows, load_start_apps, now_ms,
+        overlay_clear, overlay_clear_marks, overlay_mark, overlay_status, overlay_text, paste_text, poll_event,
+        press_keys, reset_gate, run_tool, set_agent_control, start, stop, stop_shell, tool_setup, wait_for_new_window,
+        warm_shell, window_in_front, Blocked, Frame,
     };
 }

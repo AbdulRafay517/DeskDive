@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from desksurf import _native, overlay, shell
+from desksurf import _native, overlay
 
 if TYPE_CHECKING:
     from desksurf.settings import Settings
@@ -80,7 +80,7 @@ class SessionControl:
             return
         self._revoked.set()
         _native.set_agent_control(False)
-        shell.stop_current()
+        _native.stop_shell()
         if self._external_calls:
             logger.info("takeover stopped local dispatch with external work still in flight")
 

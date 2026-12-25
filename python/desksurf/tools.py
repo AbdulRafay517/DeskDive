@@ -3,29 +3,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
 
-from desksurf import overlay, shell
-from desksurf.apps import StartApp, ToolUnavailable, match_app
+from desksurf import overlay
 from desksurf.browser import Browser
 from desksurf.control import SessionControl
-from desksurf.coords import FrameLike, frame_to_screen, screen_to_frame
+from desksurf.coords import FrameLike, frame_to_screen
 
 logger = logging.getLogger(__name__)
 
 _CONFIRM_MS = 15000
 _POINT_MS = 2000
 _MARK_S = 8.0
-_WAIT_MAX_S = 4.0
-_WAIT_HARD_MAX_S = 10.0
 STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
 PATIENCE_MS = 800  # how much longer to wait while nothing at all has changed: a busy app can take over a second to react
-_RAYCAST_OPEN_MS = 350  # longest wait for Raycast's window, which must be there before it takes typing
-_RAYCAST_RESULTS_MS = 750  # and for the results of what was typed
-_RAYCAST_STILL_MS = 500  # they arrive in parts, and Enter runs whatever is on top
-_WAIT_POLL_S = 0.25
 CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret or the cursor stays at or below this; a new button or dialog does not
 
 
@@ -33,16 +25,12 @@ CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret
 class ToolContext:
     native: ModuleType
     frame: FrameLike | None
-    apps: list[StartApp]
+    app_names: list[str]
     browser: Browser | None = None
-    wait_baseline: FrameLike | None = None  # screen before a run of wait calls
     geometry_revision: int = 0
-    # Ends a running wait at once: the model sent another action, or the server cancelled this one.
-    superseded: asyncio.Event = field(default_factory=asyncio.Event)
     powershell: bool = True  # off when DeskSurf itself runs elevated
     raycast_hotkey: str | None = None  # set only when Raycast is installed
     everything: bool = False  # es.exe on PATH
-    named_click_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     control: SessionControl | None = None
 
     activity: SessionControl = field(init=False)
@@ -64,20 +52,12 @@ class ToolContext:
     def report(self, activity: str) -> None:
         self.activity.report(activity)
 
-    # Ends a running wait or click_all; with named_click, also a click_named still looking for its target.
-    def cancel_tool(self, *, named_click: bool = False) -> None:
-        self.superseded.set()
-        if named_click:
-            self.named_click_cancelled.set()
-        self.native.cancel_tool(named_click)
-
     def update_frame(self, frame: FrameLike) -> bool:
-        """Replace the latest frame and invalidate stale baselines if capture geometry changed."""
+        """Replace the latest frame and note whether the capture geometry changed."""
         prev = self.frame
         self.frame = frame
         changed = prev is not None and prev.geometry != frame.geometry
         if changed:
-            self.wait_baseline = None
             self.geometry_revision += 1
         return changed
 
@@ -305,68 +285,6 @@ class _NoFrame(Exception):
     pass
 
 
-async def _launch_app(args: Args, ctx: ToolContext) -> Result:
-    match = match_app(str(args["name"]), ctx.apps)
-    if match.app is None:
-        if match.candidates:
-            return {"error": "ambiguous", "candidates": [a.name for a in match.candidates]}
-        return {"error": "not_found"}
-    app = match.app
-
-    def launch() -> str | None:
-        admission = nullcontext() if ctx.control is None else ctx.control.admit()
-        with admission:
-            before = ctx.native.launch_app(app.app_id)
-        return ctx.native.wait_for_new_window(before)  # outside the admission, so other work is not held up
-
-    window = await ctx.to_thread(launch)
-    if window is None:
-        return {"ok": True, "launched": match.app.name, "window_in_front": None, "next": "No new window is in front yet."}
-    return {"ok": True, "launched": match.app.name, "window_in_front": window}
-
-
-def _on_frame(x: int, y: int, frame: FrameLike) -> bool:
-    return (
-        frame.screen_left <= x < frame.screen_left + frame.screen_width
-        and frame.screen_top <= y < frame.screen_top + frame.screen_height
-    )
-
-
-async def _click_named(args: Args, ctx: ToolContext) -> Result:
-    frame = _need_frame(ctx)
-    name = str(args["name"]).strip()
-    if not name:
-        return {"error": "element_not_found"}
-    role = str(args.get("role", "")).strip().casefold()
-    ctx.named_click_cancelled.clear()
-    found = await ctx.to_thread(ctx.native.find_elements, name, 100)
-    if ctx.named_click_cancelled.is_set():
-        return {"error": "blocked", "reason": "cancelled"}
-    targets = {
-        (x, y)
-        for label, kind, x, y in found
-        if label.strip().casefold() == name.casefold()
-        and (not role or kind.casefold() == role)
-        and _on_frame(x, y, frame)
-    }
-    if len(targets) != 1:
-        return {"error": "element_ambiguous" if targets else "element_not_found"}
-    ((x, y),) = targets
-    await ctx.to_thread(ctx.native.click, x, y, "left", bool(args.get("double", False)))
-    return {"ok": True, "clicked": name}
-
-
-async def _find_element(args: Args, ctx: ToolContext) -> Result:
-    frame = _need_frame(ctx)
-    found = await ctx.to_thread(ctx.native.find_elements, str(args["name"]))
-    elements = []
-    for name, role, sx, sy in found:
-        if _on_frame(sx, sy, frame):
-            fx, fy = screen_to_frame(sx, sy, frame)
-            elements.append({"name": name, "role": role, "x": fx, "y": fy})
-    return {"ok": True, "elements": elements}
-
-
 def _opt_str(args: Args, key: str) -> str | None:
     value = str(args.get(key) or "").strip()
     return value or None
@@ -427,28 +345,6 @@ async def _annotate(args: Args, ctx: ToolContext) -> Result:
         _pass_label=True,
     )
     return {"ok": True}
-
-
-async def _wait(args: Args, ctx: ToolContext) -> Result:
-    # Compare with the screen before the first of consecutive waits, so a change in the gap between two waits still counts.
-    start = _need_frame(ctx) if ctx.wait_baseline is None else ctx.wait_baseline
-    ctx.wait_baseline = start
-    ctx.superseded.clear()
-    limit = _WAIT_MAX_S
-    if "seconds" in args and args["seconds"] is not None:
-        limit = max(0.5, min(float(_num(args, "seconds", _WAIT_MAX_S)), _WAIT_HARD_MAX_S))
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + limit
-    while True:
-        if ctx.superseded.is_set():
-            return {"screen_changed": False, "interrupted": "replaced by a newer action"}
-        current = _need_frame(ctx)
-        if current.seq != start.seq and current.changed_cells(start) > CHANGED_CELLS:
-            ctx.wait_baseline = None
-            return {"screen_changed": True}
-        if loop.time() >= deadline:
-            return {"screen_changed": False, "next": "Nothing changed yet. Call wait again to keep waiting."}
-        await asyncio.sleep(_WAIT_POLL_S)
 
 
 async def _point_at(args: Args, ctx: ToolContext) -> Result:
@@ -539,40 +435,10 @@ def optional_declarations(ctx: ToolContext) -> list[dict]:
     return ([POWERSHELL_DECLARATION] if ctx.powershell else []) + ([RAYCAST_DECLARATION] if ctx.raycast_hotkey else [])
 
 
-async def _run_powershell(args: Args, ctx: ToolContext) -> Result:
-    if not ctx.powershell:
-        raise ToolUnavailable("PowerShell is off because DeskSurf is running as administrator")
-    command = str(args["command"])
-    if ctx.control is None:
-        return await ctx.to_thread(shell.run_powershell, command)
-    return await ctx.to_thread(shell.run_powershell, command, admit=ctx.control.admit)
-
-
-async def _raycast(args: Args, ctx: ToolContext) -> Result:
-    if ctx.raycast_hotkey is None:
-        raise ToolUnavailable("Raycast is not installed")
-    before = await ctx.to_thread(ctx.native.capture_frame)
-    sent_ms = ctx.native.now_ms()
-    await ctx.to_thread(ctx.native.press_keys, ctx.raycast_hotkey)
-    opened, _ = await ctx.to_thread(ctx.native.await_screen, sent_ms, before, STILL_MS, _RAYCAST_OPEN_MS)
-    sent_ms = ctx.native.now_ms()
-    await ctx.to_thread(ctx.native.paste_text, str(args["query"]), True)
-    if args.get("run"):
-        await ctx.to_thread(ctx.native.await_screen, sent_ms, opened, _RAYCAST_STILL_MS, _RAYCAST_RESULTS_MS)
-        await ctx.to_thread(ctx.native.press_keys, "enter")
-    return {"ok": True}
-
-
 _HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
-    "launch_app": _launch_app,
-    "click_named": _click_named,
-    "find_element": _find_element,
     "show_text": _show_text,
     "point_at": _point_at,
     "annotate": _annotate,
-    "wait": _wait,
-    "run_powershell": _run_powershell,
-    "raycast": _raycast,
     "request_confirmation": _request_confirmation,
 }
 
@@ -637,8 +503,6 @@ async def _run_in_rust(name: str, args: Args, ctx: ToolContext) -> Result:
 
 
 async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
-    if name != "wait":
-        ctx.wait_baseline = None
     handler = _HANDLERS.get(name)
     in_rust = handler is None and ctx.native.handles_tool(name)
     browser = ctx.browser
@@ -664,8 +528,6 @@ async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
         return {"error": "no_frame"}
     except ctx.native.Blocked as e:
         return {"error": "blocked", "reason": str(e)}
-    except ToolUnavailable as e:
-        return {"error": "unavailable", "detail": str(e)}
     except Exception as e:
         if is_browser_tool:
             logger.warning("browser tool failed", extra={"tool": name, "error_type": type(e).__name__})

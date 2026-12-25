@@ -1,25 +1,42 @@
 //! Runs the tools a model calls.
 
+pub mod apps;
 mod args;
 mod coords;
+pub mod shell;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::capture::Frame;
+use crate::capture::{self, Frame, CHANGED_CELLS};
 use crate::desktop::{self, Window};
 use crate::input::{self, Fail};
+use crate::uia::{self, Hit};
+use apps::{match_app, AppMatch, Helpers, StartApp};
 use args::Tool;
-use coords::{frame_to_screen, FrameGeom};
+use shell::ShellError;
+use coords::{frame_to_screen, screen_to_frame, FrameGeom};
 
 const CLICK_GAP: Duration = Duration::from_millis(80); // between the clicks of click_all, so that the app takes each one in
 
-const HANDLED: [&str; 10] = [
-    "list_windows", "focus_window", "close_window", "hover", "click", "click_all", "scroll", "press_keys", "type_text", "look",
+const FIND_HITS: usize = 10;
+const NAMED_CLICK_HITS: usize = 100;
+const NEW_WINDOW: Duration = Duration::from_secs(5); // how long an app gets to open its window
+const WAIT_MAX: f64 = 4.0;
+const WAIT_LIMITS: (f64, f64) = (0.5, 10.0);
+const WAIT_POLL: Duration = Duration::from_millis(250);
+pub const STILL_MS: u32 = 200; // the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
+const RAYCAST_OPEN_MS: u32 = 350; // longest wait for Raycast's window, which must be there before it takes typing
+const RAYCAST_RESULTS_MS: u32 = 750; // and for the results of what was typed
+const RAYCAST_STILL_MS: u32 = 500; // they arrive in parts, and Enter runs whatever is on top
+
+const HANDLED: [&str; 16] = [
+    "launch_app", "list_windows", "focus_window", "close_window", "hover", "click", "click_all", "click_named", "scroll", "press_keys",
+    "type_text", "find_element", "wait", "look", "raycast", "run_powershell",
 ];
 
 #[derive(Debug)]
@@ -29,6 +46,7 @@ enum ToolError {
     PointsNotInPairs,
     BadArguments(String),
     Blocked(&'static str),
+    Unavailable(&'static str),
     Failed(String),
 }
 
@@ -37,6 +55,15 @@ impl From<Fail> for ToolError {
         match fail {
             Fail::Blocked(reason) => Self::Blocked(reason),
             Fail::Os(message) => Self::Failed(message),
+        }
+    }
+}
+
+impl From<ShellError> for ToolError {
+    fn from(error: ShellError) -> Self {
+        match error {
+            ShellError::Blocked(reason) => Self::Blocked(reason),
+            ShellError::Broken(message) => Self::Failed(message),
         }
     }
 }
@@ -55,6 +82,7 @@ impl ToolError {
             Self::PointsNotInPairs => json!({"error": "points_not_in_pairs"}),
             Self::BadArguments(detail) => json!({"error": "bad_arguments", "detail": detail}),
             Self::Blocked(reason) => json!({"error": "blocked", "reason": reason}),
+            Self::Unavailable(detail) => json!({"error": "unavailable", "detail": detail}),
             Self::Failed(detail) => json!({"error": "failed", "detail": detail}),
         }
     }
@@ -70,6 +98,15 @@ trait Native: Send + Sync {
     fn list_windows(&self) -> Result<Vec<Window>, String>;
     fn focus_window(&self, id: isize) -> Result<bool, Fail>;
     fn close_window(&self, id: isize) -> Result<bool, Fail>;
+    fn find_elements(&self, name: &str, limit: usize) -> Result<Vec<Hit>, String>;
+    fn capture_frame(&self) -> Result<Frame, String>;
+    // The newest frame once the screen has reacted to what was sent at sent_ms and held still, or at the time limit.
+    fn await_screen(&self, sent_ms: f64, before: &Frame, still_ms: u32, timeout_ms: u32) -> Result<Frame, String>;
+    fn now_ms(&self) -> f64;
+    fn run_powershell(&self, command: &str) -> Result<Value, ShellError>;
+    // Returns the window that was in front just before.
+    fn launch_app(&self, app_id: &str) -> Result<isize, Fail>;
+    fn wait_for_new_window(&self, before: isize) -> Option<String>;
 }
 
 struct Desktop;
@@ -99,12 +136,54 @@ impl Native for Desktop {
     fn close_window(&self, id: isize) -> Result<bool, Fail> {
         input::close_window(id)
     }
+    fn find_elements(&self, name: &str, limit: usize) -> Result<Vec<Hit>, String> {
+        uia::find_elements(name, limit)
+    }
+    fn capture_frame(&self) -> Result<Frame, String> {
+        capture::capture_frame()
+    }
+    fn await_screen(&self, sent_ms: f64, before: &Frame, still_ms: u32, timeout_ms: u32) -> Result<Frame, String> {
+        capture::await_screen(sent_ms, before, still_ms, timeout_ms, 0).map(|(frame, _)| frame)
+    }
+    fn now_ms(&self) -> f64 {
+        capture::now_ms()
+    }
+    fn run_powershell(&self, command: &str) -> Result<Value, ShellError> {
+        shell::SHELL.run(command)
+    }
+    fn launch_app(&self, app_id: &str) -> Result<isize, Fail> {
+        desktop::launch_app(app_id)
+    }
+    fn wait_for_new_window(&self, before: isize) -> Option<String> {
+        desktop::wait_for_new_window(before, NEW_WINDOW)
+    }
+}
+
+struct Config {
+    powershell: bool, // off when DeskSurf itself runs elevated
+    raycast_hotkey: Option<String>, // set only when Raycast is installed
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { powershell: true, raycast_hotkey: None }
+    }
 }
 
 struct Executor<N> {
     native: N,
-    // Ends a running click_all at once: the model sent another action, or the user or the server cancelled this one.
+    // Ends a running wait or click_all at once: the model sent another action, or this one was cancelled.
     superseded: AtomicBool,
+    named_click_cancelled: AtomicBool,
+    // The screen before a run of wait calls, so that a change in the gap between two waits still counts.
+    wait_baseline: Mutex<Option<Frame>>,
+    config: Mutex<Config>,
+    apps: Mutex<Vec<StartApp>>,
+}
+
+// Nothing that holds these locks can leave its data half-written.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 static EXECUTOR: LazyLock<Executor<Desktop>> = LazyLock::new(|| Executor::new(Desktop));
@@ -119,17 +198,52 @@ pub fn handles(name: &str) -> bool {
     HANDLED.contains(&name)
 }
 
-/// Ends a running click_all.
-pub fn cancel(_named_click: bool) {
-    EXECUTOR.superseded.store(true, Ordering::Release);
+/// Ends a running wait or click_all; with named_click, also a click_named that is still looking for its target.
+pub fn cancel(named_click: bool) {
+    EXECUTOR.cancel(named_click);
+}
+
+/// Says which optional tools this machine has.
+pub fn configure(powershell: bool, raycast_hotkey: Option<&str>) {
+    *lock(&EXECUTOR.config) = Config { powershell, raycast_hotkey: raycast_hotkey.map(Into::into) };
+}
+
+/// Reads the apps in the Start menu, for launch_app to find. Returns their names.
+pub fn load_start_apps() -> Result<Vec<String>, String> {
+    let apps = apps::load()?;
+    let names = apps.iter().map(|app| app.name.clone()).collect();
+    *lock(&EXECUTOR.apps) = apps;
+    Ok(names)
+}
+
+/// The optional helpers on this machine. Looks at the apps that were loaded.
+pub fn helpers() -> Helpers {
+    apps::helpers(&lock(&EXECUTOR.apps))
 }
 
 impl<N: Native> Executor<N> {
     fn new(native: N) -> Self {
-        Self { native, superseded: AtomicBool::new(false) }
+        Self {
+            native,
+            superseded: AtomicBool::new(false),
+            named_click_cancelled: AtomicBool::new(false),
+            wait_baseline: Mutex::default(),
+            config: Mutex::default(),
+            apps: Mutex::default(),
+        }
+    }
+
+    fn cancel(&self, named_click: bool) {
+        self.superseded.store(true, Ordering::Release);
+        if named_click {
+            self.named_click_cancelled.store(true, Ordering::Release);
+        }
     }
 
     fn run(&self, name: &str, args: &Value, seen: Option<&Frame>) -> Value {
+        if name != "wait" {
+            *lock(&self.wait_baseline) = None;
+        }
         args::parse(name, args).and_then(|tool| self.execute(tool, seen)).unwrap_or_else(ToolError::into_result)
     }
 
@@ -137,10 +251,16 @@ impl<N: Native> Executor<N> {
         let geom = || seen.map(FrameGeom::from).ok_or(ToolError::NoFrame);
         let on_screen = |(x, y): (f64, f64)| Ok::<_, ToolError>(frame_to_screen(x, y, &geom()?));
         match tool {
+            Tool::LaunchApp { name } => return self.launch_app(&name),
             Tool::ListWindows => return self.list_windows(),
             Tool::FocusWindow { id } => return self.focus_window(id),
             Tool::CloseWindow { id } => return self.close_window(id),
             Tool::ClickAll { points } => return self.click_all(&points, &geom()?),
+            Tool::ClickNamed { name, role, double } => return self.click_named(&name, &role, double, &geom()?),
+            Tool::FindElement { name } => return self.find_element(&name, &geom()?),
+            Tool::Wait { seconds } => return self.wait(wait_limit(seconds), seen),
+            Tool::RunPowershell { command } => return self.run_powershell(&command),
+            Tool::Raycast { query, run } => self.raycast(&query, run)?,
             Tool::Hover { at } => {
                 let (x, y) = on_screen(at)?;
                 self.native.hover(x, y)?;
@@ -159,6 +279,24 @@ impl<N: Native> Executor<N> {
             _ => return Err(ToolError::Unknown),
         }
         Ok(json!({"ok": true}))
+    }
+
+    fn launch_app(&self, query: &str) -> Result<Value, ToolError> {
+        let app = {
+            let apps = lock(&self.apps);
+            match match_app(query, &apps) {
+                AppMatch::One(app) => app.clone(),
+                AppMatch::Candidates(names) if names.is_empty() => return Ok(json!({"error": "not_found"})),
+                AppMatch::Candidates(names) => return Ok(json!({"error": "ambiguous", "candidates": names})),
+            }
+        };
+        let before = self.native.launch_app(&app.app_id)?;
+        let window = self.native.wait_for_new_window(before);
+        let mut result = json!({"ok": true, "launched": app.name, "window_in_front": window});
+        if window.is_none() {
+            result["next"] = "No new window is in front yet.".into();
+        }
+        Ok(result)
     }
 
     fn list_windows(&self) -> Result<Value, ToolError> {
@@ -202,6 +340,101 @@ impl<N: Native> Executor<N> {
         }
         Ok(json!({"ok": true, "clicked": points.len()}))
     }
+
+    fn click_named(&self, name: &str, role: &str, double: bool, geom: &FrameGeom) -> Result<Value, ToolError> {
+        if name.is_empty() {
+            return Ok(json!({"error": "element_not_found"}));
+        }
+        self.named_click_cancelled.store(false, Ordering::Release);
+        let found = self.native.find_elements(name, NAMED_CLICK_HITS)?;
+        if self.named_click_cancelled.load(Ordering::Acquire) {
+            return Err(ToolError::Blocked("cancelled"));
+        }
+        let (x, y) = match pick_target(&found, name, role, geom) {
+            Ok(point) => point,
+            Err(error) => return Ok(json!({"error": error})),
+        };
+        self.native.click(x, y, "left", double)?;
+        Ok(json!({"ok": true, "clicked": name}))
+    }
+
+    fn find_element(&self, name: &str, geom: &FrameGeom) -> Result<Value, ToolError> {
+        let elements: Vec<Value> = self.native.find_elements(name, FIND_HITS)?.into_iter()
+            .filter(|&(_, _, x, y)| geom.contains(x, y))
+            .map(|(name, role, x, y)| {
+                let (x, y) = screen_to_frame(x, y, geom);
+                json!({"name": name, "role": role, "x": x, "y": y})
+            })
+            .collect();
+        Ok(json!({"ok": true, "elements": elements}))
+    }
+
+    fn wait(&self, limit: Duration, seen: Option<&Frame>) -> Result<Value, ToolError> {
+        let deadline = Instant::now() + limit;
+        let start = {
+            let mut baseline = lock(&self.wait_baseline);
+            // A frame of another screen size cannot be compared.
+            if baseline.as_ref().zip(seen).is_some_and(|(old, now)| old.geometry != now.geometry) {
+                *baseline = None;
+            }
+            baseline.get_or_insert(seen.ok_or(ToolError::NoFrame)?.clone()).clone()
+        };
+        self.superseded.store(false, Ordering::Release);
+        loop {
+            if self.superseded.load(Ordering::Acquire) {
+                return Ok(json!({"screen_changed": false, "interrupted": "replaced by a newer action"}));
+            }
+            // A capture that fails is no change: the wait goes on until its limit.
+            let current = self.native.capture_frame().ok();
+            if current.is_some_and(|now| now.seq != start.seq && now.changed_cells(&start) > CHANGED_CELLS) {
+                *lock(&self.wait_baseline) = None;
+                return Ok(json!({"screen_changed": true}));
+            }
+            if Instant::now() >= deadline {
+                return Ok(json!({"screen_changed": false, "next": "Nothing changed yet. Call wait again to keep waiting."}));
+            }
+            sleep(WAIT_POLL);
+        }
+    }
+
+    fn run_powershell(&self, command: &str) -> Result<Value, ToolError> {
+        if !lock(&self.config).powershell {
+            return Err(ToolError::Unavailable("PowerShell is off because DeskSurf is running as administrator"));
+        }
+        Ok(self.native.run_powershell(command)?)
+    }
+
+    fn raycast(&self, query: &str, run: bool) -> Result<(), ToolError> {
+        let hotkey = lock(&self.config).raycast_hotkey.clone();
+        let hotkey = hotkey.ok_or(ToolError::Unavailable("Raycast is not installed"))?;
+        let before = self.native.capture_frame()?;
+        let sent_ms = self.native.now_ms();
+        self.native.press_keys(&hotkey)?;
+        let opened = self.native.await_screen(sent_ms, &before, STILL_MS, RAYCAST_OPEN_MS)?;
+        let sent_ms = self.native.now_ms();
+        self.native.paste_text(query, true)?;
+        if run {
+            self.native.await_screen(sent_ms, &opened, RAYCAST_STILL_MS, RAYCAST_RESULTS_MS)?;
+            self.native.press_keys("enter")?;
+        }
+        Ok(())
+    }
+}
+
+fn wait_limit(seconds: Option<f64>) -> Duration {
+    Duration::from_secs_f64(seconds.map_or(WAIT_MAX, |s| s.clamp(WAIT_LIMITS.0, WAIT_LIMITS.1)))
+}
+
+// The one point on screen that carries exactly this label, whatever its case.
+fn pick_target(found: &[Hit], name: &str, role: &str, geom: &FrameGeom) -> Result<(i32, i32), &'static str> {
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let mut targets = found.iter()
+        .filter(|(label, kind, x, y)| {
+            same(label.trim(), name) && (role.is_empty() || same(kind, role)) && geom.contains(*x, *y)
+        })
+        .map(|&(_, _, x, y)| (x, y));
+    let first = targets.next().ok_or("element_not_found")?;
+    if targets.any(|other| other != first) { Err("element_ambiguous") } else { Ok(first) }
 }
 
 #[cfg(test)]

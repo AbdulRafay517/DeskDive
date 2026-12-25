@@ -52,6 +52,14 @@ pub(crate) fn gate_check() -> Result<(), BlockReason> {
     state().gate.check(now_ms())
 }
 
+// Whether the agent still has control at all. Unlike gate_check, a user who is merely active does not fail it.
+pub(crate) fn control_check() -> Result<(), &'static str> {
+    match gate_check() {
+        Err(reason @ BlockReason::UserControl) => Err(reason.as_str()),
+        _ => Ok(()),
+    }
+}
+
 // Returns true when the key must be swallowed.
 fn on_key(vk: u32, up: bool, injected: bool) -> bool {
     if injected {

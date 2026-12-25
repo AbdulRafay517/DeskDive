@@ -29,7 +29,7 @@ const CELL_DELTA: u8 = 24;
 // Dark or dimmed screens change by less. Up to CHANGED_CELLS such cells are noise.
 const FAINT_DELTA: u8 = 12;
 // A spinner, caret or the cursor stays at or below this many cells; a new button or dialog does not.
-const CHANGED_CELLS: usize = 6;
+pub const CHANGED_CELLS: usize = 6;
 const MAX_EDGE: u32 = STORED_EDGE;
 const QUALITY: u8 = 70;
 // How often await_screen looks at a screen that sends no new frames.

@@ -10,6 +10,10 @@ struct Fake {
     obeys: Vec<isize>, // windows that come to the front, or close, when asked
     blocked: bool,
     on_click: Option<Box<dyn Fn() + Send + Sync>>,
+    hits: Vec<Hit>,
+    on_find: Option<Box<dyn Fn() + Send + Sync>>,
+    window_opened: Option<String>,
+    screens: Mutex<Vec<Frame>>, // what each capture returns in turn; the last one stays
 }
 
 impl Fake {
@@ -53,6 +57,36 @@ impl Native for Fake {
     fn close_window(&self, id: isize) -> Result<bool, Fail> {
         self.log(format!("close {id}"));
         Ok(self.obeys.contains(&id))
+    }
+    fn find_elements(&self, _name: &str, _limit: usize) -> Result<Vec<Hit>, String> {
+        self.on_find.iter().for_each(|f| f());
+        Ok(self.hits.clone())
+    }
+    fn capture_frame(&self) -> Result<Frame, String> {
+        let mut screens = self.screens.lock().unwrap();
+        if screens.len() > 1 { Ok(screens.remove(0)) } else { screens.first().cloned().ok_or("no frame".into()) }
+    }
+    fn await_screen(&self, sent_ms: f64, before: &Frame, still_ms: u32, timeout_ms: u32) -> Result<Frame, String> {
+        self.log(format!("await {sent_ms} {} {still_ms} {timeout_ms}", before.seq));
+        Ok(Frame::fake(b"opened", before.seq + 1, 0, (2560, 1440)))
+    }
+    fn now_ms(&self) -> f64 {
+        5.0
+    }
+    fn launch_app(&self, app_id: &str) -> Result<isize, Fail> {
+        if self.blocked {
+            return Err(Fail::Blocked("user_active"));
+        }
+        self.log(format!("launch {app_id}"));
+        Ok(1)
+    }
+    fn wait_for_new_window(&self, before: isize) -> Option<String> {
+        assert_eq!(before, 1); // the window that was in front just before
+        self.window_opened.clone()
+    }
+    fn run_powershell(&self, command: &str) -> Result<Value, ShellError> {
+        self.log(format!("run_powershell {command}"));
+        Ok(json!({"exit_code": 0, "output": "", "errors": ""}))
     }
 }
 
@@ -189,5 +223,192 @@ fn type_text_replaces_only_when_asked() {
 fn look_touches_nothing() {
     let e = with(Fake::default());
     assert_eq!(e.call("look", json!({})), json!({"ok": true}));
+    assert!(e.calls().is_empty());
+}
+
+fn hit(name: &str, role: &str, x: i32, y: i32) -> Hit {
+    (name.into(), role.into(), x, y)
+}
+
+#[test]
+fn click_named_uses_the_exact_accessibility_target() {
+    let hits = vec![
+        hit("Target settings", "Button", 150, 211), hit("Target", "Text", 182, 253), hit("Target", "Button", 173, 229),
+    ];
+    let e = with(Fake { hits, ..Fake::default() });
+    let result = e.call("click_named", json!({"name": "target", "role": "Button"}));
+    assert_eq!(result, json!({"ok": true, "clicked": "target"}));
+    assert_eq!(e.calls(), ["click 173 229 left false"]);
+}
+
+#[test]
+fn click_named_refuses_uncertain_targets() {
+    let off_screen = vec![hit("Target settings", "Button", 100, 200), hit("Target", "Button", -1, 200)];
+    let two = vec![hit("Target", "Button", 100, 200), hit("Target", "Button", 100, 250)];
+    for (hits, error) in [(off_screen, "element_not_found"), (two, "element_ambiguous")] {
+        let e = with(Fake { hits, ..Fake::default() });
+        assert_eq!(e.call("click_named", json!({"name": "Target"})), json!({"error": error}));
+        assert!(e.calls().is_empty());
+    }
+}
+
+#[test]
+fn named_click_needs_exactly_one_match() {
+    let geom = FrameGeom { left: 0, top: 0, width: 100, height: 100 };
+    let pick = |hits: &[Hit], role: &str| pick_target(hits, "Save", role, &geom);
+    assert_eq!(pick(&[hit("Save", "Button", 5, 6)], ""), Ok((5, 6)));
+    assert_eq!(pick(&[hit("SAVE ", "Button", 5, 6)], "button"), Ok((5, 6)));
+    assert_eq!(pick(&[hit("Save", "Button", 5, 6), hit("Save", "Text", 5, 6)], ""), Ok((5, 6))); // one place, named twice
+    assert_eq!(pick(&[hit("Save", "Button", 5, 6), hit("Save", "Button", 7, 6)], ""), Err("element_ambiguous"));
+    assert_eq!(pick(&[hit("Save", "Button", 100, 6)], ""), Err("element_not_found"));
+    assert_eq!(pick(&[hit("Save as", "Button", 5, 6)], ""), Err("element_not_found"));
+    assert_eq!(with(Fake::default()).call("click_named", json!({"name": " "})), json!({"error": "element_not_found"}));
+}
+
+#[test]
+fn only_a_cancel_meant_for_it_stops_a_named_click_during_lookup() {
+    for (named_click, expected) in [
+        (true, json!({"error": "blocked", "reason": "cancelled"})),
+        (false, json!({"ok": true, "clicked": "Target"})), // the live model has only sent its next action
+    ] {
+        let shared: Arc<Mutex<Option<Arc<Executor<Fake>>>>> = Arc::default();
+        let during = shared.clone();
+        let on_find = Box::new(move || during.lock().unwrap().as_ref().unwrap().cancel(named_click));
+        let e = Arc::new(with(Fake { hits: vec![hit("Target", "Button", 100, 200)], on_find: Some(on_find), ..Fake::default() }));
+        *shared.lock().unwrap() = Some(e.clone());
+        assert_eq!(e.call("click_named", json!({"name": "Target"})), expected);
+    }
+}
+
+#[test]
+fn find_element_maps_to_frame_and_drops_what_is_off_screen() {
+    let hits = vec![hit("Send", "Button", 1280, 720), hit("Send", "Button", -5, 10), hit("Send", "Button", 2560, 10)];
+    let e = with(Fake { hits, ..Fake::default() });
+    assert_eq!(e.call("find_element", json!({"name": "Send"})),
+        json!({"ok": true, "elements": [{"name": "Send", "role": "Button", "x": 500, "y": 500}]}));
+    assert_eq!(e.run("find_element", &json!({"name": "Send"}), None), json!({"error": "no_frame"}));
+}
+
+fn screen(seq: u64, cells: usize) -> Frame {
+    Frame::fake(b"screen", seq, cells, (2560, 1440))
+}
+
+fn showing(screens: Vec<Frame>) -> Executor<Fake> {
+    with(Fake { screens: Mutex::new(screens), ..Fake::default() })
+}
+
+#[test]
+fn wait_returns_once_the_screen_changes() {
+    let e = showing(vec![screen(1, 0), screen(2, 7)]);
+    assert_eq!(e.call("wait", json!({})), json!({"screen_changed": true}));
+    assert!(lock(&e.wait_baseline).is_none());
+}
+
+#[test]
+fn wait_times_out_on_a_screen_that_only_flickers() {
+    let e = showing(vec![screen(2, 6)]); // a spinner or a caret
+    let result = e.call("wait", json!({"seconds": 0.1})); // at least half a second
+    assert_eq!(result["screen_changed"], false);
+    assert!(result["next"].as_str().unwrap().contains("wait again"));
+}
+
+#[test]
+fn wait_sees_change_that_happened_between_waits_unless_something_else_ran() {
+    let e = showing(vec![screen(1, 0)]);
+    let short = json!({"seconds": 0.5});
+    assert_eq!(e.run("wait", &short, Some(&screen(1, 0)))["screen_changed"], false);
+    *e.native.screens.lock().unwrap() = vec![screen(2, 40)];
+    assert_eq!(e.run("wait", &short, Some(&screen(2, 40))), json!({"screen_changed": true}));
+
+    let e = showing(vec![screen(1, 0)]);
+    e.run("wait", &short, Some(&screen(1, 0)));
+    e.call("look", json!({}));
+    *e.native.screens.lock().unwrap() = vec![screen(2, 40)];
+    assert_eq!(e.run("wait", &short, Some(&screen(2, 40)))["screen_changed"], false);
+}
+
+#[test]
+fn wait_ends_when_a_newer_call_replaces_it() {
+    let e = Arc::new(showing(vec![screen(1, 0)]));
+    let started = Instant::now();
+    let waiting = std::thread::spawn({
+        let e = e.clone();
+        move || e.call("wait", json!({"seconds": 5}))
+    });
+    while lock(&e.wait_baseline).is_none() {
+        std::thread::yield_now();
+    }
+    sleep(Duration::from_millis(50)); // past the point where the wait clears older cancels
+    e.cancel(false);
+    assert_eq!(waiting.join().unwrap(), json!({"screen_changed": false, "interrupted": "replaced by a newer action"}));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn wait_limits() {
+    assert_eq!(wait_limit(None), Duration::from_secs(4));
+    assert_eq!(wait_limit(Some(0.1)), Duration::from_millis(500));
+    assert_eq!(wait_limit(Some(99.0)), Duration::from_secs(10));
+}
+
+#[test]
+fn raycast_opens_types_and_runs_as_the_screen_allows() {
+    let e = showing(vec![screen(1, 0)]);
+    assert_eq!(e.call("raycast", json!({"query": "x"})),
+        json!({"error": "unavailable", "detail": "Raycast is not installed"}));
+    lock(&e.config).raycast_hotkey = Some("win+alt+space".into());
+    assert_eq!(e.call("raycast", json!({"query": "calculator", "run": true})), json!({"ok": true}));
+    // The results get longer to hold still than the window: Enter on a half-filled list would run the wrong one.
+    assert_eq!(e.calls(), [
+        "press_keys win+alt+space", "await 5 1 200 350", "paste_text calculator true", "await 5 2 500 750", "press_keys enter",
+    ]);
+
+    let e = showing(vec![screen(1, 0)]);
+    lock(&e.config).raycast_hotkey = Some("win+alt+space".into());
+    e.call("raycast", json!({"query": "calculator"}));
+    assert_eq!(e.calls().last().unwrap(), "paste_text calculator true"); // the results are left open to look at
+}
+
+#[test]
+fn powershell_is_unavailable_when_disabled() {
+    let e = with(Fake::default());
+    assert_eq!(e.call("run_powershell", json!({"command": "Get-Date"}))["exit_code"], 0);
+    lock(&e.config).powershell = false;
+    assert_eq!(e.call("run_powershell", json!({"command": "Get-Date"})),
+        json!({"error": "unavailable", "detail": "PowerShell is off because DeskSurf is running as administrator"}));
+    assert_eq!(e.calls(), ["run_powershell Get-Date"]);
+}
+
+fn with_apps(fake: Fake) -> Executor<Fake> {
+    let e = with(fake);
+    let app = |name: &str, app_id: &str| StartApp { name: name.into(), app_id: app_id.into() };
+    *lock(&e.apps) = vec![app("Visual Studio Code", "vsc"), app("Code Writer", "cw"), app("Notepad", "np")];
+    e
+}
+
+#[test]
+fn launch_reports_the_window_that_came_to_the_front() {
+    let e = with_apps(Fake { window_opened: Some("Untitled - Notepad".into()), ..Fake::default() });
+    assert_eq!(e.call("launch_app", json!({"name": "Notepad", "next_step": "type"})),
+        json!({"ok": true, "launched": "Notepad", "window_in_front": "Untitled - Notepad"}));
+    assert_eq!(e.calls(), ["launch np"]);
+    let e = with_apps(Fake::default());
+    assert_eq!(e.call("launch_app", json!({"name": "Notepad"})),
+        json!({"ok": true, "launched": "Notepad", "window_in_front": null, "next": "No new window is in front yet."}));
+}
+
+#[test]
+fn launch_reports_when_the_user_is_in_control() {
+    let e = with_apps(Fake { blocked: true, ..Fake::default() });
+    assert_eq!(e.call("launch_app", json!({"name": "Notepad"})), json!({"error": "blocked", "reason": "user_active"}));
+}
+
+#[test]
+fn an_app_that_is_unclear_or_unknown_is_not_launched() {
+    let e = with_apps(Fake::default());
+    assert_eq!(e.call("launch_app", json!({"name": "code"})),
+        json!({"error": "ambiguous", "candidates": ["Visual Studio Code", "Code Writer"]}));
+    assert_eq!(e.call("launch_app", json!({"name": "zzzz-nope"})), json!({"error": "not_found"}));
+    assert_eq!(e.call("launch_app", json!({"name": "  "})), json!({"error": "not_found"}));
     assert!(e.calls().is_empty());
 }

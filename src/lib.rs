@@ -1,5 +1,6 @@
 use std::sync::Once;
 
+mod b64;
 mod capture;
 mod desktop;
 mod gate;

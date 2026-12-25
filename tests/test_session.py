@@ -6,13 +6,12 @@ from typing import Any, cast
 
 import mcp
 import pytest
-from desksurf import _native
 from desksurf import session as sess
 from desksurf.browser import Browser
 from desksurf.coords import FrameLike
 from desksurf.settings import Settings
 from desksurf.tools import ToolContext
-from fakes import fake_frame
+from fakes import FakeRustTools, fake_frame
 from google.genai import types
 from google.genai.live import AsyncSession
 
@@ -31,17 +30,9 @@ class FakeSession:
         self.full.append(function_responses)
 
 
-def _tools_native(**fields: Any) -> ModuleType:
-    """The parts of the native module that dispatch uses. Every tool Rust runs succeeds."""
-    return cast(ModuleType, SimpleNamespace(**{
-        "Blocked": RuntimeError, "handles_tool": _native.handles_tool, "cancel_tool": lambda named_click: None,
-        "run_tool": lambda name, args, seen: {"ok": True}, **fields,
-    }))
-
-
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
     frame = None if jpeg is None else fake_frame(jpeg)
-    return ToolContext(_tools_native(), frame, [])
+    return ToolContext(cast(ModuleType, FakeRustTools()), frame, [])
 
 
 @pytest.mark.parametrize(("model", "backend", "expected"), [
@@ -81,7 +72,7 @@ def test_took_over_does_not_stop_the_agent(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_cancellation_aborts_running_decision(monkeypatch: pytest.MonkeyPatch) -> None:
     aborted: list[bool] = []
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(cancel_decision=lambda: aborted.append(True)))
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(cancel_decision=lambda: aborted.append(True), cancel_tool=lambda **_: None))
     tools = _running(types.FunctionCall(id="a", name="request_confirmation"))
     msg = types.LiveServerMessage(tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["a", "b"]))
     sess._handle_message(msg, sess._Turn(), tools, sess._Resume(), _ctx())
@@ -105,8 +96,8 @@ def _fake_capture(monkeypatch: pytest.MonkeyPatch, jpeg: bytes, *, changed: bool
 
 def test_worker_skips_cancelled_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_capture(monkeypatch, b"after")
-    pressed: list[str] = []
-    ctx = ToolContext(_tools_native(run_tool=lambda name, args, seen: pressed.append(args["combo"]) or {"ok": True}), None, [])
+    rust = FakeRustTools()
+    ctx = ToolContext(cast(ModuleType, rust), None, [])
     fake = FakeSession()
 
     async def scenario() -> None:
@@ -120,7 +111,7 @@ def test_worker_skips_cancelled_calls(monkeypatch: pytest.MonkeyPatch) -> None:
         assert not tools.busy
 
     asyncio.run(scenario())
-    assert pressed == ["enter"] and fake.responses == ["b"]
+    assert rust.ran == [("press_keys", {"combo": "enter"})] and fake.responses == ["b"]
 
 
 def _reply(text: str, done: bool = False) -> types.LiveServerContent:
@@ -214,7 +205,7 @@ def test_tool_result_carries_screen_after_the_action(monkeypatch: pytest.MonkeyP
     # Measured: frames streamed while a call is pending reach the model, but the newest can predate the action, so the
     # result carries the screen as it is after the action.
     _fake_capture(monkeypatch, b"after-click")
-    ctx = ToolContext(_tools_native(), None, [])
+    ctx = _ctx()
     fake = FakeSession()
 
     async def scenario() -> None:
@@ -311,13 +302,16 @@ def test_look_sent_with_an_action_shows_the_screen_after_it(monkeypatch: pytest.
 
 def test_user_speech_acknowledged_and_leaves_a_running_wait_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[str] = []
-    monkeypatch.setattr(sess, "_native", SimpleNamespace(overlay_text=lambda t, ms, **kw: shown.append(t)))
+    cancelled: list[bool] = []
+    monkeypatch.setattr(sess, "_native", SimpleNamespace(
+        overlay_text=lambda t, ms, **kw: shown.append(t), cancel_tool=lambda **_: cancelled.append(True),
+    ))
     turn, ctx = sess._Turn(), _ctx()
     for chunk in ("Open ", "YouTube."):
         sess._handle_content(types.LiveServerContent(input_transcription=types.Transcription(text=chunk)), turn, sess._Tools(), ctx)
     sess._handle_content(_reply("Opening YouTube."), turn, sess._Tools(), ctx)
     assert shown == ["Opening YouTube."]  # the user knows what they said; only the reply is shown
-    assert not ctx.superseded.is_set()
+    assert not cancelled
 
 
 def _said(text: str) -> types.LiveServerContent:
@@ -381,7 +375,8 @@ def _waiting_worker(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeSession, ToolC
     _fake_capture(monkeypatch, b"after")
     monkeypatch.setattr(sess._native, "overlay_text", lambda t, ms, **kw: None, raising=False)
     monkeypatch.setattr(sess._native, "cancel_decision", lambda: None, raising=False)
-    ctx = ToolContext(_tools_native(), fake_frame(b"before"), [])
+    ctx = _ctx(b"before")
+    monkeypatch.setattr(sess._native, "cancel_tool", ctx.native.cancel_tool, raising=False)
     return FakeSession(), ctx, sess._Tools(), sess._Turn()
 
 
@@ -456,28 +451,11 @@ def test_cancelling_a_pending_wait_ends_it_unanswered(monkeypatch: pytest.Monkey
     assert fake.responses == []
 
 
-def test_cancelling_a_named_click_during_lookup_prevents_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake, ctx, tools, turn = _waiting_worker(monkeypatch)
-    ctx.frame = fake_frame(b"before", screen=(1280, 800))
-    native = cast(SimpleNamespace, ctx.native)
-    clicks: list[tuple] = []
-    native.click = lambda *args: clicks.append(args)
-
-    async def scenario() -> None:
-        loop = asyncio.get_running_loop()
-
-        def find_elements(name: str, limit: int) -> list[tuple[str, str, int, int]]:
-            loop.call_soon_threadsafe(sess._cancel_calls, {"named"}, tools, ctx)
-            return [("Target", "Button", 100, 200)]
-
-        native.find_elements = find_elements
-        sess._handle_message(_call("click_named", "named", name="Target"), turn, tools, sess._Resume(), ctx)
-        worker = asyncio.create_task(sess._tool_worker(cast(AsyncSession, fake), tools.acting, tools, ctx))
-        await _until(lambda: not tools.busy)
-        worker.cancel()
-
-    asyncio.run(scenario())
-    assert clicks == [] and fake.responses == []
+@pytest.mark.parametrize(("name", "cancelled"), [("click_named", [True, False]), ("wait", [False])])
+def test_cancelling_a_running_call_reaches_rust(monkeypatch: pytest.MonkeyPatch, name: str, cancelled: list[bool]) -> None:
+    _, ctx, _, _ = _waiting_worker(monkeypatch)
+    sess._cancel_calls({"a"}, _running(types.FunctionCall(id="a", name=name)), ctx)
+    assert cast(FakeRustTools, ctx.native).cancelled == cancelled
 
 
 def test_background_result_waits_for_the_model_to_finish_speaking() -> None:
@@ -573,7 +551,7 @@ def test_standard_session_says_listening_only_once_the_microphone_is_on(monkeypa
     monkeypatch.setattr(sess, "_frame_loop", forever)
     monkeypatch.setattr(sess, "_native", SimpleNamespace(poll_event=lambda: None))
     ctx = SimpleNamespace(
-        report=reports.append, apps=[], powershell=False, raycast_hotkey=None, everything=False, browser=None,
+        report=reports.append, app_names=[], powershell=False, raycast_hotkey=None, everything=False, browser=None,
     )
     settings = SimpleNamespace(openai_api_key="k", transcribe_model="t", provider="openai")
     asyncio.run(sess._run_standard(cast(Any, settings), cast(Any, ctx)))

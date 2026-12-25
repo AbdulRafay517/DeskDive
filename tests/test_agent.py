@@ -5,11 +5,10 @@ from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from desksurf import _native
 from desksurf import agent as agent_mod
 from desksurf import brains as brains_mod
-from desksurf import tools as tools_mod
 from desksurf.agent import Agent
-from desksurf.apps import StartApp
 from desksurf.brains import (
     CHAIN_SCREENSHOTS,
     KEEP_SCREENSHOTS,
@@ -43,13 +42,14 @@ class Reply:
 
 def _ctx(jpeg: bytes | None = None) -> ToolContext:
     frame = None if jpeg is None else fake_frame(jpeg)
-    return ToolContext(cast(ModuleType, SimpleNamespace(cancel_tool=lambda named_click: None)), frame, [])
+    return ToolContext(cast(ModuleType, SimpleNamespace(handles_tool=_native.handles_tool, run_tool=lambda name, args, seen: {"ok": True})), frame, [])
 
 
 def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dict[str, Any]:
     # cells: how far every captured frame differs from any other; changed: what await_screen reports.
     calls: dict[str, Any] = {
         "cancel": 0, "clear": 0, "overlay": 0, "captions": [], "overlay_calls": [], "awaited": [], "cells": 0, "changed": True,
+        "cancelled_tools": [],
     }
     seqs = itertools.count(1)
 
@@ -72,6 +72,7 @@ def _fake_native(monkeypatch: pytest.MonkeyPatch, jpeg: bytes = b"after") -> dic
         capture_frame=capture_frame,
         await_screen=await_screen,
         now_ms=lambda: 0.0,
+        cancel_tool=lambda named_click=False: calls["cancelled_tools"].append(named_click),
         cancel_decision=lambda: calls.__setitem__("cancel", calls["cancel"] + 1),
         overlay_clear=lambda: calls.__setitem__("clear", calls["clear"] + 1),
         overlay_text=overlay_text,
@@ -377,12 +378,6 @@ def test_agent_emits_live_status_captions_during_steps_and_waits(monkeypatch: py
     async def scenario() -> None:
         step = 0
         done = asyncio.Event()
-
-        async def fake_handler(args, context):
-            return {"ok": True}
-
-        for name in ("run_powershell", "wait"):
-            monkeypatch.setitem(tools_mod._HANDLERS, name, fake_handler)
 
         async def handle(events, on_text):
             nonlocal step
@@ -1052,7 +1047,7 @@ def test_words_are_passed_on_while_the_user_speaks() -> None:
     assert seen == ["", "Open", "Open Notepad", "Open Notepad and", "final: Open Notepad and type hi.", "", ""]
 
 
-EARLY_APPS = [StartApp("Notepad", "np"), StartApp("Visual Studio", "vs"), StartApp("Visual Studio Code", "vsc")]
+EARLY_APPS = ["Notepad", "Visual Studio", "Visual Studio Code"]
 
 
 def _early(monkeypatch: pytest.MonkeyPatch, first: list[Call], script) -> tuple[list[str], FakeBrain]:
@@ -1067,7 +1062,7 @@ def _early(monkeypatch: pytest.MonkeyPatch, first: list[Call], script) -> tuple[
 
     brain = FakeBrain(handle)
     ctx = _ctx(b"screen")
-    ctx.apps = EARLY_APPS
+    ctx.app_names = EARLY_APPS
     _run_agent(brain, ctx, script)
     return dispatched, brain
 
@@ -1213,7 +1208,8 @@ def test_stop_works_while_an_early_action_is_running(monkeypatch: pytest.MonkeyP
     async def dispatch(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         dispatched.append(name)
         running.set()
-        await ctx.superseded.wait()
+        while not calls["cancelled_tools"]:
+            await asyncio.sleep(0.01)
         return {"ok": True}
 
     dispatched: list[str] = []
@@ -1229,7 +1225,7 @@ def test_stop_works_while_an_early_action_is_running(monkeypatch: pytest.MonkeyP
             await asyncio.sleep(0.01)
 
     _run_agent(StreamingBrain(handle), _ctx(b"screen"), script)
-    assert dispatched == ["wait"]
+    assert dispatched == ["wait"] and calls["cancelled_tools"] == [True]
     assert "Stopped." in calls["captions"]
 
 
