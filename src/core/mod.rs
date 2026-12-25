@@ -6,6 +6,7 @@ pub mod control;
 pub mod desk;
 pub mod log;
 pub mod overlay_host;
+pub mod protocol;
 pub mod pyjson;
 pub mod settings;
 #[cfg(test)]
