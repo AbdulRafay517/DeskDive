@@ -49,6 +49,7 @@ fn main() -> ExitCode {
     };
     let desk: Arc<dyn Desk> = Arc::new(RealDesk);
     let overlay = Arc::new(OverlayHost::new(desk.clone(), host_overlay_enabled()));
+    _native::tools::set_presenter(Some(overlay.clone()));
     let runner = Rc::new(session::Runner::new(desk.clone(), overlay.clone()));
     let code = if std::env::args().skip(1).eq(["--desktop-worker"]) {
         LocalSet::new().block_on(&runtime, serve(desk, overlay, runner))
