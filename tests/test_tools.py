@@ -4,9 +4,14 @@ from typing import cast
 
 from desksurf import _native
 from desksurf.browser import Browser, to_declarations
-from desksurf.coords import FrameLike
 from desksurf.tools import (
+    _BACKGROUND,
+    _DRAWS,
+    _OBSERVES,
+    POWERSHELL_DECLARATION,
+    RAYCAST_DECLARATION,
     TOOL_DECLARATIONS,
+    FrameLike,
     ToolContext,
     dispatch,
     optional_declarations,
@@ -42,6 +47,17 @@ def test_rust_runs_a_tool_on_the_frame_the_model_saw() -> None:
     ctx, calls = make_ctx()
     assert asyncio.run(dispatch("click", {"x": 500, "y": 500}, ctx)) == {"ok": True}
     assert calls == [("run_tool", "click", {"x": 500, "y": 500}, FRAME)]
+
+
+DECLARED = {d["name"] for d in [*TOOL_DECLARATIONS, POWERSHELL_DECLARATION, RAYCAST_DECLARATION]}
+
+
+def test_every_declared_tool_is_executable() -> None:
+    assert {name for name in DECLARED if not _native.handles_tool(name)} == set()
+
+
+def test_registry_sets_name_only_declared_tools() -> None:
+    assert DECLARED >= _OBSERVES | _DRAWS | _BACKGROUND
 
 
 def test_declarations_match_dispatch() -> None:

@@ -8,9 +8,8 @@ import mcp
 import pytest
 from desksurf import session as sess
 from desksurf.browser import Browser
-from desksurf.coords import FrameLike
 from desksurf.settings import Settings
-from desksurf.tools import ToolContext
+from desksurf.tools import FrameLike, ToolContext
 from fakes import FakeRustTools, fake_frame
 from google.genai import types
 from google.genai.live import AsyncSession

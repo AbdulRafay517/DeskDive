@@ -359,8 +359,13 @@ def test_raycast_is_unavailable_until_configured() -> None:
     assert _native.run_tool("raycast", {"query": "x"}, None) == {"error": "unavailable", "detail": "Raycast is not installed"}
 
 
-def test_launch_app_reports_an_app_it_cannot_find() -> None:
-    names = _native.load_start_apps()
+def test_launch_app_reports_an_app_it_cannot_find(tk_app: tk.Tk) -> None:
+    with ThreadPoolExecutor(1) as pool:
+        loading = pool.submit(_native.load_start_apps)
+        while not loading.done():
+            tk_app.update()  # Get-StartApps waits for every window on the desktop, so this one has to answer
+            time.sleep(0.005)
+    names = loading.result()
     assert names and all(names)
     assert _native.run_tool("launch_app", {"name": "zzzz-nope"}, None) == {"error": "not_found"}
     raycast, everything_cli, everything_app = _native.tool_setup()

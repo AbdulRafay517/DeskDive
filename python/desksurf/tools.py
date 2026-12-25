@@ -5,17 +5,42 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
+from typing import Any, Protocol
 
 from desksurf import overlay
 from desksurf.browser import Browser
 from desksurf.control import SessionControl
-from desksurf.coords import FrameLike
 
 logger = logging.getLogger(__name__)
 
 STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
 PATIENCE_MS = 800  # how much longer to wait while nothing at all has changed: a busy app can take over a second to react
 CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret or the cursor stays at or below this; a new button or dialog does not
+
+
+class FrameLike(Protocol):
+    # Read-only, like the native Frame: frames are only ever read.
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def screen_left(self) -> int: ...
+    @property
+    def screen_top(self) -> int: ...
+    @property
+    def screen_width(self) -> int: ...
+    @property
+    def screen_height(self) -> int: ...
+    @property
+    def jpeg(self) -> bytes: ...
+    @property
+    def seq(self) -> int: ...
+    @property
+    def composed_ms(self) -> float: ...
+    @property
+    def geometry(self) -> int: ...
+    def changed_cells(self, other: Any, /) -> int: ...
 
 
 @dataclass

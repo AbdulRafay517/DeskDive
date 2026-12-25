@@ -19,7 +19,6 @@ from desksurf.agent import Agent
 from desksurf.audio import MIC_MIME, mic_chunks
 from desksurf.brains import make_brain
 from desksurf.control import SessionControl
-from desksurf.coords import FrameLike
 from desksurf.ear import hear_audio, hear_with_openai
 from desksurf.prompt import build_instruction
 from desksurf.settings import Settings
@@ -27,6 +26,7 @@ from desksurf.tools import (
     CHANGED_CELLS,
     STILL_MS,
     TOOL_DECLARATIONS,
+    FrameLike,
     ToolContext,
     dispatch,
     label_unchanged,

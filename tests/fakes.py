@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from desksurf import _native
-from desksurf.coords import FrameLike
+from desksurf.tools import FrameLike
 
 
 def fake_frame(

@@ -20,10 +20,10 @@ import time
 
 from desksurf import _native, overlay
 from desksurf.brains import Brain, Call, Heard, Outcome
-from desksurf.coords import FrameLike
 from desksurf.tools import (
     CHANGED_CELLS,
     STILL_MS,
+    FrameLike,
     ToolContext,
     dispatch,
     label_unchanged,

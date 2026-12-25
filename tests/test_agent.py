@@ -20,7 +20,6 @@ from desksurf.brains import (
     openai_tool,
     retry_delay,
 )
-from desksurf.coords import FrameLike
 from desksurf.ear import (
     _receive_transcripts,
     settled_words,
@@ -28,7 +27,7 @@ from desksurf.ear import (
     transcription_session,
 )
 from desksurf.settings import DEFAULT_OPENAI_MODEL, Settings
-from desksurf.tools import ToolContext
+from desksurf.tools import FrameLike, ToolContext
 from fakes import fake_frame
 from google.genai import errors, types
 from websockets.exceptions import ConnectionClosedError
