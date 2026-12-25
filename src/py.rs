@@ -1,9 +1,11 @@
 //! The Python face of the native modules. It goes away with the Python worker.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::input::Fail;
 use crate::{capture, desktop, hooks, input, overlay, tools};
@@ -284,6 +286,48 @@ fn tool_setup(py: Python<'_>) -> (bool, Option<String>, bool) {
     (found.raycast, found.everything_cli.map(|path| path.to_string_lossy().into_owned()), found.everything_app)
 }
 
+/// Overlay calls for the Python side, which knows whether the Windows app draws them.
+struct PythonPresenter(Py<PyAny>);
+
+impl PythonPresenter {
+    fn call<'a>(
+        &self,
+        method: &str,
+        args: impl for<'py> pyo3::call::PyCallArgs<'py>,
+        kwargs: &[(&str, Option<&'a str>)],
+    ) -> Result<(), String> {
+        Python::attach(|py| {
+            let named = PyDict::new(py);
+            kwargs.iter().try_for_each(|(name, value)| named.set_item(name, value))?;
+            self.0.bind(py).getattr(method)?.call(args, Some(&named)).map(|_| ())
+        })
+        .map_err(|e: PyErr| e.to_string())
+    }
+}
+
+impl tools::Presenter for PythonPresenter {
+    fn text(&self, text: &str, ms: u64, kind: &str) -> Result<(), String> {
+        self.call("text", (text, ms), &[("kind", Some(kind))])
+    }
+    fn mark(&self, mark: &tools::Mark) -> Result<(), String> {
+        let kwargs =
+            [("color", mark.color.as_deref()), ("label", mark.label.as_deref()), ("anchor", mark.anchor.as_deref())];
+        self.call("mark", (mark.shape.as_str(), mark.points.clone(), mark.ms), &kwargs)
+    }
+    fn clear_marks(&self) -> Result<(), String> {
+        self.call("clear_marks", (), &[])
+    }
+    fn clear(&self) -> Result<(), String> {
+        self.call("clear", (), &[])
+    }
+}
+
+/// Where the overlay tools draw. None means the native overlay.
+#[pyfunction]
+fn set_presenter(presenter: Option<Py<PyAny>>) {
+    tools::set_presenter(presenter.map(|object| Arc::new(PythonPresenter(object)) as Arc<dyn tools::Presenter>));
+}
+
 #[pymodule]
 mod _native {
     #[pymodule_export]
@@ -291,7 +335,7 @@ mod _native {
         await_decision, await_screen, backdrop_luma, cancel_decision, cancel_tool, capture_frame, click, close_shell,
         close_window, configure_tools, handles_tool, is_elevated, list_windows, load_start_apps, now_ms,
         overlay_clear, overlay_clear_marks, overlay_mark, overlay_status, overlay_text, paste_text, poll_event,
-        press_keys, reset_gate, run_tool, set_agent_control, start, stop, stop_shell, tool_setup, wait_for_new_window,
+        press_keys, reset_gate, run_tool, set_agent_control, set_presenter, start, stop, stop_shell, tool_setup, wait_for_new_window,
         warm_shell, window_in_front, Blocked, Frame,
     };
 }

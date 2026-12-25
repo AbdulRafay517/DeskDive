@@ -28,6 +28,17 @@ pub(super) enum Tool {
     RequestConfirmation { action: String },
 }
 
+impl Tool {
+    // Whether the tool acts on the desktop, rather than reading it, drawing over it or waiting for it.
+    pub(super) fn is_action(&self) -> bool {
+        !matches!(
+            self,
+            Self::Look | Self::FindElement { .. } | Self::ListWindows | Self::Wait { .. }
+                | Self::ShowText { .. } | Self::PointAt { .. } | Self::Annotate { .. }
+        )
+    }
+}
+
 const TEXT_S: f64 = 4.0;
 const MARK_S: f64 = 8.0;
 

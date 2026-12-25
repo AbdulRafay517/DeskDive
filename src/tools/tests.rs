@@ -2,10 +2,38 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 
+/// Records what was shown.
+#[derive(Default)]
+struct Drawn(Mutex<Vec<String>>);
+
+impl Drawn {
+    fn log(&self, call: String) -> Result<(), String> {
+        self.0.lock().unwrap().push(call);
+        Ok(())
+    }
+}
+
+impl Presenter for Drawn {
+    fn text(&self, text: &str, ms: u64, kind: &str) -> Result<(), String> {
+        self.log(format!("text {text} {ms} {kind}"))
+    }
+    fn mark(&self, m: &Mark) -> Result<(), String> {
+        self.log(format!("mark {} {:?} {} {:?} {:?} {:?}", m.shape, m.points, m.ms, m.color, m.label, m.anchor))
+    }
+    fn clear_marks(&self) -> Result<(), String> {
+        self.log("clear_marks".into())
+    }
+    fn clear(&self) -> Result<(), String> {
+        self.log("clear".into())
+    }
+}
+
 /// Records every call. Fields hold what the desktop answers.
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<String>>,
+    drawn: Arc<Drawn>,
+    approves: bool,
     windows: Vec<Window>,
     obeys: Vec<isize>, // windows that come to the front, or close, when asked
     blocked: bool,
@@ -84,6 +112,12 @@ impl Native for Fake {
         assert_eq!(before, 1); // the window that was in front just before
         self.window_opened.clone()
     }
+    fn presenter(&self) -> Arc<dyn Presenter> {
+        self.drawn.clone()
+    }
+    fn await_decision(&self, _timeout_ms: u64) -> Result<bool, Fail> {
+        Ok(self.approves)
+    }
     fn run_powershell(&self, command: &str) -> Result<Value, ShellError> {
         self.log(format!("run_powershell {command}"));
         Ok(json!({"exit_code": 0, "output": "", "errors": ""}))
@@ -97,6 +131,9 @@ fn frame() -> Frame {
 impl Executor<Fake> {
     fn call(&self, name: &str, args: Value) -> Value {
         self.run(name, &args, Some(&frame()))
+    }
+    fn drawn(&self) -> Vec<String> {
+        self.native.drawn.0.lock().unwrap().clone()
     }
     fn calls(&self) -> Vec<String> {
         self.native.calls.lock().unwrap().clone()
@@ -411,4 +448,57 @@ fn an_app_that_is_unclear_or_unknown_is_not_launched() {
     assert_eq!(e.call("launch_app", json!({"name": "zzzz-nope"})), json!({"error": "not_found"}));
     assert_eq!(e.call("launch_app", json!({"name": "  "})), json!({"error": "not_found"}));
     assert!(e.calls().is_empty());
+}
+
+#[test]
+fn confirmation_shows_waits_and_clears() {
+    for approves in [false, true] {
+        let e = with(Fake { approves, ..Fake::default() });
+        assert_eq!(e.call("request_confirmation", json!({"action": "send"})), json!({"approved": approves}));
+        assert_eq!(e.drawn(), ["clear_marks", "text Allow: send?  Enter = yes, Esc = no 15000 confirm", "clear"]);
+    }
+}
+
+#[test]
+fn show_text_takes_a_position_and_a_color() {
+    let e = with(Fake::default());
+    let args = json!({"text": "Click here", "seconds": 3, "x": 500, "y": 250, "color": "red"});
+    assert_eq!(e.call("show_text", args), json!({"ok": true}));
+    e.call("show_text", json!({"text": "Top notice", "position": "top-right"}));
+    assert_eq!(e.drawn(), [
+        r#"mark text [(1280, 360)] 3000 Some("red") Some("Click here") None"#,
+        r#"mark text [] 4000 None Some("Top notice") Some("top-right")"#,
+    ]);
+}
+
+#[test]
+fn annotate_maps_every_point_to_screen() {
+    let e = with(Fake::default());
+    let args = json!({"shape": "Steps", "x": 0, "y": 0, "x2": 500, "y2": 500, "points": [1000, 1000, 7], "label": "do these"});
+    assert_eq!(e.call("annotate", args), json!({"ok": true}));
+    e.call("point_at", json!({"x": 500, "y": 500}));
+    assert_eq!(e.drawn(), [
+        r#"mark steps [(0, 0), (1280, 720), (2559, 1439)] 8000 None Some("do these") None"#,
+        "mark circle [(1280, 720)] 2000 None None None",
+    ]);
+}
+
+#[test]
+fn an_unknown_shape_lists_the_shapes() {
+    let e = with(Fake::default());
+    let result = e.call("annotate", json!({"shape": "star", "x": 1, "y": 1}));
+    assert_eq!(result["error"], "unknown_shape");
+    assert!(result["shapes"].as_array().unwrap().contains(&json!("freehand")) && e.drawn().is_empty());
+    assert!(SHAPES.is_sorted());
+}
+
+#[test]
+fn actions_wipe_marks_but_drawing_and_looking_do_not() {
+    let e = showing(vec![screen(2, 40)]);
+    e.call("annotate", json!({"shape": "circle", "x": 500, "y": 500}));
+    e.call("look", json!({}));
+    e.call("wait", json!({}));
+    assert_eq!(e.drawn().len(), 1);
+    e.call("click", json!({"x": 500, "y": 500}));
+    assert_eq!(e.drawn()[1..], ["clear_marks"]);
 }

@@ -5,6 +5,7 @@ import shutil
 import time
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from google import genai
@@ -546,6 +547,14 @@ async def _run_standard(settings: Settings, ctx: ToolContext) -> None:
         await brain.close()
 
 
+class _Presenter:
+    # Where the overlay tools draw: overlay.py knows whether the Windows app or the native overlay shows it.
+    text = staticmethod(partial(overlay.text, _native))
+    mark = staticmethod(partial(overlay.mark, _native))
+    clear_marks = staticmethod(partial(overlay.clear_marks, _native))
+    clear = staticmethod(partial(overlay.clear, _native))
+
+
 def _load_start_apps() -> list[str]:
     try:
         return _native.load_start_apps()
@@ -590,6 +599,7 @@ async def run(settings: Settings, *, control: SessionControl | None = None) -> N
                 asyncio.create_task(asyncio.to_thread(_native.warm_shell))
             raycast_hotkey = settings.raycast_hotkey if raycast else None
             _native.configure_tools(powershell, raycast_hotkey)
+            _native.set_presenter(_Presenter())
             ctx = ToolContext(
                 native=_native,
                 frame=None,

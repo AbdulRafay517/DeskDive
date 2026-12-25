@@ -6,7 +6,7 @@ mod coords;
 pub mod shell;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 
 use crate::capture::{self, Frame, CHANGED_CELLS};
 use crate::desktop::{self, Window};
+use crate::hooks::{control_check, wait_decision};
 use crate::input::{self, Fail};
+use crate::overlay;
 use crate::uia::{self, Hit};
 use apps::{match_app, AppMatch, Helpers, StartApp};
 use args::Tool;
@@ -23,6 +25,11 @@ use coords::{frame_to_screen, screen_to_frame, FrameGeom};
 
 const CLICK_GAP: Duration = Duration::from_millis(80); // between the clicks of click_all, so that the app takes each one in
 
+const CONFIRM_MS: u64 = 15_000;
+const POINT_MS: u64 = 2000;
+const SHAPES: [&str; 12] = [
+    "arrow", "box", "bracket", "circle", "cross", "freehand", "highlight", "pointer", "spotlight", "steps", "tick", "underline",
+];
 const FIND_HITS: usize = 10;
 const NAMED_CLICK_HITS: usize = 100;
 const NEW_WINDOW: Duration = Duration::from_secs(5); // how long an app gets to open its window
@@ -34,9 +41,10 @@ const RAYCAST_OPEN_MS: u32 = 350; // longest wait for Raycast's window, which mu
 const RAYCAST_RESULTS_MS: u32 = 750; // and for the results of what was typed
 const RAYCAST_STILL_MS: u32 = 500; // they arrive in parts, and Enter runs whatever is on top
 
-const HANDLED: [&str; 16] = [
+const HANDLED: [&str; 20] = [
     "launch_app", "list_windows", "focus_window", "close_window", "hover", "click", "click_all", "click_named", "scroll", "press_keys",
     "type_text", "find_element", "wait", "look", "raycast", "run_powershell",
+    "show_text", "point_at", "annotate", "request_confirmation",
 ];
 
 #[derive(Debug)]
@@ -88,6 +96,53 @@ impl ToolError {
     }
 }
 
+/// A mark to draw over the screen, in screen pixels.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mark {
+    pub shape: String,
+    pub points: Vec<(i32, i32)>,
+    pub ms: u64,
+    pub color: Option<String>,
+    pub label: Option<String>,
+    pub anchor: Option<String>,
+}
+
+/// Shows words and marks on top of the desktop.
+pub trait Presenter: Send + Sync {
+    fn text(&self, text: &str, ms: u64, kind: &str) -> Result<(), String>;
+    fn mark(&self, mark: &Mark) -> Result<(), String>;
+    fn clear_marks(&self) -> Result<(), String>;
+    fn clear(&self) -> Result<(), String>;
+}
+
+struct NativeOverlay;
+
+impl Presenter for NativeOverlay {
+    fn text(&self, text: &str, ms: u64, kind: &str) -> Result<(), String> {
+        overlay::show_text(text, ms, None, None, None, Some(kind), None);
+        Ok(())
+    }
+    fn mark(&self, mark: &Mark) -> Result<(), String> {
+        let Mark { shape, points, ms, color, label, anchor } = mark;
+        overlay::mark(shape, points.clone(), *ms, color.as_deref(), label.as_deref(), anchor.as_deref())
+    }
+    fn clear_marks(&self) -> Result<(), String> {
+        overlay::clear_marks();
+        Ok(())
+    }
+    fn clear(&self) -> Result<(), String> {
+        overlay::clear();
+        Ok(())
+    }
+}
+
+static PRESENTER: LazyLock<Mutex<Arc<dyn Presenter>>> = LazyLock::new(|| Mutex::new(Arc::new(NativeOverlay)));
+
+/// Sends the drawings of the tools somewhere else than the native overlay. None goes back to it.
+pub fn set_presenter(presenter: Option<Arc<dyn Presenter>>) {
+    *lock(&PRESENTER) = presenter.unwrap_or_else(|| Arc::new(NativeOverlay));
+}
+
 /// What the tools do to the desktop. Tests put a recording fake in its place.
 trait Native: Send + Sync {
     fn click(&self, x: i32, y: i32, button: &str, double: bool) -> Result<(), Fail>;
@@ -107,6 +162,9 @@ trait Native: Send + Sync {
     // Returns the window that was in front just before.
     fn launch_app(&self, app_id: &str) -> Result<isize, Fail>;
     fn wait_for_new_window(&self, before: isize) -> Option<String>;
+    fn presenter(&self) -> Arc<dyn Presenter>;
+    // The user's answer to a question on screen; no answer in time is a no.
+    fn await_decision(&self, timeout_ms: u64) -> Result<bool, Fail>;
 }
 
 struct Desktop;
@@ -156,6 +214,14 @@ impl Native for Desktop {
     }
     fn wait_for_new_window(&self, before: isize) -> Option<String> {
         desktop::wait_for_new_window(before, NEW_WINDOW)
+    }
+    fn presenter(&self) -> Arc<dyn Presenter> {
+        lock(&PRESENTER).clone()
+    }
+    fn await_decision(&self, timeout_ms: u64) -> Result<bool, Fail> {
+        let approved = wait_decision(timeout_ms);
+        control_check().map_err(Fail::Blocked)?; // taking control back also ends the question
+        Ok(approved)
     }
 }
 
@@ -248,6 +314,9 @@ impl<N: Native> Executor<N> {
     }
 
     fn execute(&self, tool: Tool, seen: Option<&Frame>) -> Result<Value, ToolError> {
+        if tool.is_action() {
+            self.native.presenter().clear_marks()?; // they described the screen as it was before the action
+        }
         let geom = || seen.map(FrameGeom::from).ok_or(ToolError::NoFrame);
         let on_screen = |(x, y): (f64, f64)| Ok::<_, ToolError>(frame_to_screen(x, y, &geom()?));
         match tool {
@@ -276,7 +345,36 @@ impl<N: Native> Executor<N> {
             Tool::PressKeys { combo } => self.native.press_keys(&combo)?,
             Tool::TypeText { text, replace } => self.native.paste_text(&text, replace)?,
             Tool::Look => {} // the screenshot is attached to every tool result
-            _ => return Err(ToolError::Unknown),
+            Tool::ShowText { text, seconds, at, position, color } => {
+                let points = at.zip(seen).map(|((x, y), frame)| frame_to_screen(x, y, &frame.into()));
+                self.native.presenter().mark(&Mark {
+                    shape: "text".into(),
+                    points: points.into_iter().collect(),
+                    ms: millis(seconds),
+                    color,
+                    label: Some(text),
+                    anchor: position,
+                })?;
+            }
+            Tool::PointAt { at } => {
+                let points = vec![on_screen(at)?];
+                self.native.presenter().mark(&Mark { shape: "circle".into(), points, ms: POINT_MS, ..Mark::default() })?;
+            }
+            Tool::Annotate { shape, points, label, color, seconds } => {
+                let geom = geom()?;
+                if !SHAPES.contains(&shape.as_str()) {
+                    return Ok(json!({"error": "unknown_shape", "shapes": SHAPES}));
+                }
+                let points = points.into_iter().map(|(x, y)| frame_to_screen(x, y, &geom)).collect();
+                self.native.presenter().mark(&Mark { shape, points, ms: millis(seconds), color, label, anchor: None })?;
+            }
+            Tool::RequestConfirmation { action } => {
+                let presenter = self.native.presenter();
+                presenter.text(&format!("Allow: {action}?  Enter = yes, Esc = no"), CONFIRM_MS, "confirm")?;
+                let approved = self.native.await_decision(CONFIRM_MS)?;
+                presenter.clear()?;
+                return Ok(json!({"approved": approved}));
+            }
         }
         Ok(json!({"ok": true}))
     }
@@ -419,6 +517,10 @@ impl<N: Native> Executor<N> {
         }
         Ok(())
     }
+}
+
+fn millis(seconds: f64) -> u64 {
+    (seconds * 1000.0) as u64
 }
 
 fn wait_limit(seconds: Option<f64>) -> Duration {

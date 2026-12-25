@@ -2,20 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
 
 from desksurf import overlay
 from desksurf.browser import Browser
 from desksurf.control import SessionControl
-from desksurf.coords import FrameLike, frame_to_screen
+from desksurf.coords import FrameLike
 
 logger = logging.getLogger(__name__)
 
-_CONFIRM_MS = 15000
-_POINT_MS = 2000
-_MARK_S = 8.0
 STILL_MS = 200  # the screen must hold still this long after it reacts: a dialog opens or closes after the first flicker
 PATIENCE_MS = 800  # how much longer to wait while nothing at all has changed: a busy app can take over a second to react
 CHANGED_CELLS = 6  # of the 64x36 cells frames are compared on: a spinner, caret or the cursor stays at or below this; a new button or dialog does not
@@ -271,96 +268,6 @@ Args = dict[str, object]
 Result = dict[str, object]
 
 
-def _num(args: Args, key: str, default: float | None = None) -> float:
-    return float(str(args.get(key, default)))
-
-
-def _need_frame(ctx: ToolContext) -> FrameLike:
-    if ctx.frame is None:
-        raise _NoFrame
-    return ctx.frame
-
-
-class _NoFrame(Exception):
-    pass
-
-
-def _opt_str(args: Args, key: str) -> str | None:
-    value = str(args.get(key) or "").strip()
-    return value or None
-
-
-async def _show_text(args: Args, ctx: ToolContext) -> Result:
-    ms = int(_num(args, "seconds", 4) * 1000)
-    points: list[tuple[int, int]] = []
-    if args.get("x") is not None and args.get("y") is not None and ctx.frame is not None:
-        points.append(frame_to_screen(_num(args, "x"), _num(args, "y"), ctx.frame))
-    await ctx.to_thread(
-        overlay.mark,
-        ctx.native,
-        "text",
-        points,
-        ms,
-        color=_opt_str(args, "color"),
-        label=str(args["text"]),
-        anchor=_opt_str(args, "position"),
-        _pass_color=True,
-        _pass_label=True,
-        _pass_anchor=True,
-    )
-    return {"ok": True}
-
-
-_SHAPES = frozenset(
-    {"circle", "arrow", "underline", "box", "highlight", "spotlight", "steps", "pointer", "tick", "cross", "bracket", "freehand"}
-)
-
-
-def _frame_points(args: Args) -> list[tuple[float, float]]:
-    flat = [_num(args, "x"), _num(args, "y")]
-    if args.get("x2") is not None and args.get("y2") is not None:
-        flat += [_num(args, "x2"), _num(args, "y2")]
-    extra = args.get("points")
-    if isinstance(extra, list):
-        flat += [float(v) for v in extra]
-    return list(zip(flat[0::2], flat[1::2]))  # an unpaired trailing number is dropped
-
-
-async def _annotate(args: Args, ctx: ToolContext) -> Result:
-    frame = _need_frame(ctx)
-    shape = str(args["shape"]).strip().lower()
-    if shape not in _SHAPES:
-        return {"error": "unknown_shape", "shapes": sorted(_SHAPES)}
-    points = [frame_to_screen(fx, fy, frame) for fx, fy in _frame_points(args)]
-    ms = int(_num(args, "seconds", _MARK_S) * 1000)
-    await ctx.to_thread(
-        overlay.mark,
-        ctx.native,
-        shape,
-        points,
-        ms,
-        color=_opt_str(args, "color"),
-        label=_opt_str(args, "label"),
-        _pass_color=True,
-        _pass_label=True,
-    )
-    return {"ok": True}
-
-
-async def _point_at(args: Args, ctx: ToolContext) -> Result:
-    point = frame_to_screen(_num(args, "x"), _num(args, "y"), _need_frame(ctx))
-    await ctx.to_thread(overlay.mark, ctx.native, "circle", [point], _POINT_MS)
-    return {"ok": True}
-
-
-async def _request_confirmation(args: Args, ctx: ToolContext) -> Result:
-    text = f"Allow: {args['action']}?  Enter = yes, Esc = no"
-    await ctx.to_thread(overlay.text, ctx.native, text, _CONFIRM_MS, kind="confirm")
-    approved = await ctx.to_thread(ctx.native.await_decision, _CONFIRM_MS)
-    await ctx.to_thread(overlay.clear, ctx.native)
-    return {"approved": bool(approved)}
-
-
 POWERSHELL_DECLARATION = _decl(
     "run_powershell",
     "Run a PowerShell command or script hidden in the background, without admin rights. It acts on what the command names, "
@@ -435,13 +342,6 @@ def optional_declarations(ctx: ToolContext) -> list[dict]:
     return ([POWERSHELL_DECLARATION] if ctx.powershell else []) + ([RAYCAST_DECLARATION] if ctx.raycast_hotkey else [])
 
 
-_HANDLERS: dict[str, Callable[[Args, ToolContext], Awaitable[Result]]] = {
-    "show_text": _show_text,
-    "point_at": _point_at,
-    "annotate": _annotate,
-    "request_confirmation": _request_confirmation,
-}
-
 
 def _trim(value: object, limit: int = 32) -> str:
     text = " ".join(str(value or "").split())
@@ -503,33 +403,25 @@ async def _run_in_rust(name: str, args: Args, ctx: ToolContext) -> Result:
 
 
 async def dispatch(name: str, args: Args, ctx: ToolContext) -> Result:
-    handler = _HANDLERS.get(name)
-    in_rust = handler is None and ctx.native.handles_tool(name)
-    browser = ctx.browser
-    is_browser_tool = handler is None and not in_rust and browser is not None and name in browser.names
-    if handler is None and not in_rust and not is_browser_tool:
+    in_rust = ctx.native.handles_tool(name)
+    browser = None if in_rust or ctx.browser is None or name not in ctx.browser.names else ctx.browser
+    if browser is None and not in_rust:
         return {"error": "unknown_tool"}
     try:
         if ctx.control is not None:
             ctx.control.check()
         activity = "confirmation" if name == "request_confirmation" else "acting"
         with ctx.activity.operation(
-            activity, detail=tool_status(name, args), external=is_browser_tool or name in {"run_powershell", "launch_app"}
+            activity, detail=tool_status(name, args), external=browser is not None or name in {"run_powershell", "launch_app"}
         ):
-            if not only_observes(name) and name not in _DRAWS and name != "wait":
-                overlay.clear_marks(ctx.native)
-            if in_rust:
+            if browser is None:
                 return await _run_in_rust(name, args, ctx)
-            if handler is None and browser is not None:
-                return await browser.call(name, args)
-            assert handler is not None
-            return await handler(args, ctx)
-    except _NoFrame:
-        return {"error": "no_frame"}
+            overlay.clear_marks(ctx.native)
+            return await browser.call(name, args)
     except ctx.native.Blocked as e:
         return {"error": "blocked", "reason": str(e)}
     except Exception as e:
-        if is_browser_tool:
+        if browser is not None:
             logger.warning("browser tool failed", extra={"tool": name, "error_type": type(e).__name__})
             return {"error": "failed", "detail": "Browser bridge request failed."}
         logger.exception("tool failed", extra={"tool": name})

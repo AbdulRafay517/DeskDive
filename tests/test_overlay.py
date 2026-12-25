@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
-from desksurf import overlay
+from desksurf import _native, overlay
 
 
 @pytest.fixture(autouse=True)
@@ -104,3 +104,19 @@ def test_host_overlay_clips_oversized_text_and_points(monkeypatch: pytest.Monkey
     assert len(sent_points) == 512
     assert sent_points[0] == [0, 0]
     assert sent_points[-1] == [999, 1998]
+
+
+def test_overlay_tools_draw_through_the_registered_presenter() -> None:
+    calls: list[tuple] = []
+    presenter = SimpleNamespace(
+        text=lambda *a, **kw: calls.append(("text", a, kw)),
+        mark=lambda *a, **kw: calls.append(("mark", a, kw)),
+        clear_marks=lambda: calls.append(("clear_marks",)),
+        clear=lambda: calls.append(("clear",)),
+    )
+    _native.set_presenter(presenter)
+    try:
+        assert _native.run_tool("show_text", {"text": "Hi", "color": "red"}, None) == {"ok": True}
+    finally:
+        _native.set_presenter(None)
+    assert calls == [("mark", ("text", [], 4000), {"color": "red", "label": "Hi", "anchor": None})]

@@ -111,9 +111,6 @@ def mark(
     color: str | None = None,
     label: str | None = None,
     anchor: str | None = None,
-    _pass_color: bool = False,
-    _pass_label: bool = False,
-    _pass_anchor: bool = False,
 ) -> None:
     sink = _current_sink()
     if sink is not None:
@@ -137,11 +134,11 @@ def mark(
         return
 
     kwargs: dict[str, object] = {}
-    if color is not None or _pass_color:
+    if color is not None:
         kwargs["color"] = color
-    if label is not None or _pass_label:
+    if label is not None:
         kwargs["label"] = label
-    if anchor is not None or _pass_anchor:
+    if anchor is not None:
         kwargs["anchor"] = anchor
     native.overlay_mark(shape, points, ms, **kwargs)
 
