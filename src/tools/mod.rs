@@ -5,7 +5,7 @@ mod args;
 mod coords;
 pub mod shell;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -236,11 +236,30 @@ impl Default for Config {
     }
 }
 
+/// One call of a tool. It is taken before the call goes to its own thread, so that no cancel after that is missed.
+#[derive(Clone, Default)]
+pub struct Ticket {
+    superseded: u64,
+    named_click_cancelled: u64,
+    abandoned: Arc<AtomicBool>,
+}
+
+impl Ticket {
+    /// Nobody waits for the call any more: what it has not done yet must not happen.
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
+    }
+}
+
 struct Executor<N> {
     native: N,
-    // Ends a running wait or click_all at once: the model sent another action, or this one was cancelled.
-    superseded: AtomicBool,
-    named_click_cancelled: AtomicBool,
+    // How often wait and click_all, and how often click_named, have been cancelled: see Ticket.
+    superseded: AtomicU64,
+    named_click_cancelled: AtomicU64,
     // The screen before a run of wait calls, so that a change in the gap between two waits still counts.
     wait_baseline: Mutex<Option<Frame>>,
     config: Mutex<Config>,
@@ -254,9 +273,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 static EXECUTOR: LazyLock<Executor<Desktop>> = LazyLock::new(|| Executor::new(Desktop));
 
+/// Announces the next call of a tool.
+pub fn begin(name: &str) -> Ticket {
+    EXECUTOR.begin(name)
+}
+
 /// Runs one tool. Coordinates refer to `seen`, the frame the model saw.
-pub fn run(name: &str, args: &Value, seen: Option<&Frame>) -> Value {
-    EXECUTOR.run(name, args, seen)
+pub fn run(name: &str, args: &Value, seen: Option<&Frame>, ticket: &Ticket) -> Value {
+    EXECUTOR.run(name, args, seen, ticket)
 }
 
 /// Whether `run` knows this tool.
@@ -291,8 +315,8 @@ impl<N: Native> Executor<N> {
     fn new(native: N) -> Self {
         Self {
             native,
-            superseded: AtomicBool::new(false),
-            named_click_cancelled: AtomicBool::new(false),
+            superseded: AtomicU64::new(0),
+            named_click_cancelled: AtomicU64::new(0),
             wait_baseline: Mutex::default(),
             config: Mutex::default(),
             apps: Mutex::default(),
@@ -300,20 +324,32 @@ impl<N: Native> Executor<N> {
     }
 
     fn cancel(&self, named_click: bool) {
-        self.superseded.store(true, Ordering::Release);
+        self.superseded.fetch_add(1, Ordering::AcqRel);
         if named_click {
-            self.named_click_cancelled.store(true, Ordering::Release);
+            self.named_click_cancelled.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    fn run(&self, name: &str, args: &Value, seen: Option<&Frame>) -> Value {
+    fn begin(&self, name: &str) -> Ticket {
         if name != "wait" {
             *lock(&self.wait_baseline) = None;
         }
-        args::parse(name, args).and_then(|tool| self.execute(tool, seen)).unwrap_or_else(ToolError::into_result)
+        Ticket {
+            superseded: self.superseded.load(Ordering::Acquire),
+            named_click_cancelled: self.named_click_cancelled.load(Ordering::Acquire),
+            abandoned: Arc::default(),
+        }
     }
 
-    fn execute(&self, tool: Tool, seen: Option<&Frame>) -> Result<Value, ToolError> {
+    fn is_superseded(&self, ticket: &Ticket) -> bool {
+        ticket.is_abandoned() || self.superseded.load(Ordering::Acquire) != ticket.superseded
+    }
+
+    fn run(&self, name: &str, args: &Value, seen: Option<&Frame>, ticket: &Ticket) -> Value {
+        args::parse(name, args).and_then(|tool| self.execute(tool, seen, ticket)).unwrap_or_else(ToolError::into_result)
+    }
+
+    fn execute(&self, tool: Tool, seen: Option<&Frame>, ticket: &Ticket) -> Result<Value, ToolError> {
         if tool.is_action() {
             self.native.presenter().clear_marks()?; // they described the screen as it was before the action
         }
@@ -324,12 +360,12 @@ impl<N: Native> Executor<N> {
             Tool::ListWindows => return self.list_windows(),
             Tool::FocusWindow { id } => return self.focus_window(id),
             Tool::CloseWindow { id } => return self.close_window(id),
-            Tool::ClickAll { points } => return self.click_all(&points, &geom()?),
-            Tool::ClickNamed { name, role, double } => return self.click_named(&name, &role, double, &geom()?),
+            Tool::ClickAll { points } => return self.click_all(&points, &geom()?, ticket),
+            Tool::ClickNamed { name, role, double } => return self.click_named(&name, &role, double, &geom()?, ticket),
             Tool::FindElement { name } => return self.find_element(&name, &geom()?),
-            Tool::Wait { seconds } => return self.wait(wait_limit(seconds), seen),
+            Tool::Wait { seconds } => return self.wait(wait_limit(seconds), seen, ticket),
             Tool::RunPowershell { command } => return self.run_powershell(&command),
-            Tool::Raycast { query, run } => self.raycast(&query, run)?,
+            Tool::Raycast { query, run } => self.raycast(&query, run, ticket)?,
             Tool::Hover { at } => {
                 let (x, y) = on_screen(at)?;
                 self.native.hover(x, y)?;
@@ -424,12 +460,11 @@ impl<N: Native> Executor<N> {
         Ok(json!({"ok": true, outcome: title}))
     }
 
-    fn click_all(&self, points: &[(f64, f64)], geom: &FrameGeom) -> Result<Value, ToolError> {
-        self.superseded.store(false, Ordering::Release);
+    fn click_all(&self, points: &[(f64, f64)], geom: &FrameGeom, ticket: &Ticket) -> Result<Value, ToolError> {
         for (i, &(x, y)) in points.iter().enumerate() {
             if i > 0 {
                 sleep(CLICK_GAP);
-                if self.superseded.load(Ordering::Acquire) {
+                if self.is_superseded(ticket) {
                     return Ok(json!({"error": "interrupted", "clicked": i}));
                 }
             }
@@ -439,13 +474,19 @@ impl<N: Native> Executor<N> {
         Ok(json!({"ok": true, "clicked": points.len()}))
     }
 
-    fn click_named(&self, name: &str, role: &str, double: bool, geom: &FrameGeom) -> Result<Value, ToolError> {
+    fn click_named(
+        &self,
+        name: &str,
+        role: &str,
+        double: bool,
+        geom: &FrameGeom,
+        ticket: &Ticket,
+    ) -> Result<Value, ToolError> {
         if name.is_empty() {
             return Ok(json!({"error": "element_not_found"}));
         }
-        self.named_click_cancelled.store(false, Ordering::Release);
         let found = self.native.find_elements(name, NAMED_CLICK_HITS)?;
-        if self.named_click_cancelled.load(Ordering::Acquire) {
+        if ticket.is_abandoned() || self.named_click_cancelled.load(Ordering::Acquire) != ticket.named_click_cancelled {
             return Err(ToolError::Blocked("cancelled"));
         }
         let (x, y) = match pick_target(&found, name, role, geom) {
@@ -467,7 +508,7 @@ impl<N: Native> Executor<N> {
         Ok(json!({"ok": true, "elements": elements}))
     }
 
-    fn wait(&self, limit: Duration, seen: Option<&Frame>) -> Result<Value, ToolError> {
+    fn wait(&self, limit: Duration, seen: Option<&Frame>, ticket: &Ticket) -> Result<Value, ToolError> {
         let deadline = Instant::now() + limit;
         let start = {
             let mut baseline = lock(&self.wait_baseline);
@@ -477,9 +518,8 @@ impl<N: Native> Executor<N> {
             }
             baseline.get_or_insert(seen.ok_or(ToolError::NoFrame)?.clone()).clone()
         };
-        self.superseded.store(false, Ordering::Release);
         loop {
-            if self.superseded.load(Ordering::Acquire) {
+            if self.is_superseded(ticket) {
                 return Ok(json!({"screen_changed": false, "interrupted": "replaced by a newer action"}));
             }
             // A capture that fails is no change: the wait goes on until its limit.
@@ -502,17 +542,20 @@ impl<N: Native> Executor<N> {
         Ok(self.native.run_powershell(command)?)
     }
 
-    fn raycast(&self, query: &str, run: bool) -> Result<(), ToolError> {
+    fn raycast(&self, query: &str, run: bool, ticket: &Ticket) -> Result<(), ToolError> {
+        let wanted = || if ticket.is_abandoned() { Err(ToolError::Blocked("cancelled")) } else { Ok(()) };
         let hotkey = lock(&self.config).raycast_hotkey.clone();
         let hotkey = hotkey.ok_or(ToolError::Unavailable("Raycast is not installed"))?;
         let before = self.native.capture_frame()?;
         let sent_ms = self.native.now_ms();
         self.native.press_keys(&hotkey)?;
         let opened = self.native.await_screen(sent_ms, &before, STILL_MS, RAYCAST_OPEN_MS)?;
+        wanted()?;
         let sent_ms = self.native.now_ms();
         self.native.paste_text(query, true)?;
         if run {
             self.native.await_screen(sent_ms, &opened, RAYCAST_STILL_MS, RAYCAST_RESULTS_MS)?;
+            wanted()?;
             self.native.press_keys("enter")?;
         }
         Ok(())

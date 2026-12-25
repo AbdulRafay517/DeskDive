@@ -12,6 +12,7 @@ use super::log;
 use super::overlay_host::OverlayHost;
 use super::registry::{runs_in_background, tool_status};
 use crate::capture::Frame;
+use crate::tools::Ticket;
 
 const LOG: &str = "desksurf.tools";
 
@@ -93,8 +94,20 @@ impl ToolContext {
     }
 }
 
+/// Tells the thread of a call that nobody waits for it any more, however that comes about.
+struct Abandon(Ticket);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
 /// Runs one tool and returns what to tell the model. Never fails: an error is a result like any other.
+/// Dropping it ends the call before its next step.
 pub async fn dispatch(name: &str, args: Value, ctx: &ToolContext) -> Value {
+    let ticket = ctx.desk.begin_tool(name);
+    let _abandon = Abandon(ticket.clone());
     let in_rust = crate::tools::handles(name);
     let browser = ctx.browser_with(name).filter(|_| !in_rust);
     if browser.is_none() && !in_rust {
@@ -115,7 +128,7 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ToolContext) -> Value {
         });
     }
     let (tool, seen) = (name.to_owned(), ctx.frame());
-    let result = ctx.on_desk(move |desk| desk.run_tool(&tool, &args, seen.as_ref())).await.unwrap_or_else(blocked);
+    let result = ctx.on_desk(move |desk| desk.run_tool(&tool, &args, seen.as_ref(), &ticket)).await.unwrap_or_else(blocked);
     if result["error"] == "failed" {
         log::error(LOG, "tool failed", json!({"tool": name, "exc": result["detail"]}));
     }
@@ -161,6 +174,10 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
     use super::testing::*;
     use super::*;
     use crate::core::control::testing::silent_control;
@@ -179,6 +196,16 @@ mod tests {
         let ctx = context(&desk);
         assert_eq!(dispatch("click", json!({"x": 500, "y": 500}), &ctx).await, json!({"ok": true}));
         assert_eq!(*lock(&desk.tools_run), [("click".into(), json!({"x": 500, "y": 500}))]);
+    }
+
+    /// Taking control back drops the session: it must not take as long as the wait that was running.
+    #[tokio::test]
+    async fn a_call_nobody_waits_for_any_more_ends() {
+        let desk = Arc::new(FakeDesk::default());
+        let ctx = context(&desk);
+        let given_up = timeout(Duration::from_millis(50), dispatch("wait", json!({"seconds": 10}), &ctx)).await;
+        assert!(given_up.is_err() && lock(&desk.begun)[0].1.is_abandoned());
+        timeout(Duration::from_secs(1), ctx.control.drain()).await.expect("the wait goes on");
     }
 
     #[tokio::test]
@@ -223,6 +250,7 @@ mod tests {
         assert_eq!(dispatch("read_page", json!({"a": 1}), &ctx).await, json!({"ok": true, "result": "1 link"}));
         assert_eq!(*browser.calls.borrow(), [("read_page".into(), json!({"a": 1}))]);
         assert_eq!(desk.calls(), ["overlay_clear_marks"]);
+        assert_eq!(lock(&desk.begun)[0].0, "read_page"); // so that a later wait does not compare with the screen before it
         assert!(ctx.runs_in_background("read_page") && !ctx.runs_in_background("click"));
         assert_eq!(dispatch("no_such_tool", json!({}), &ctx).await, json!({"error": "unknown_tool"}));
     }

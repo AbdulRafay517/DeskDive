@@ -130,7 +130,10 @@ fn frame() -> Frame {
 
 impl Executor<Fake> {
     fn call(&self, name: &str, args: Value) -> Value {
-        self.run(name, &args, Some(&frame()))
+        self.go(name, &args, Some(&frame()))
+    }
+    fn go(&self, name: &str, args: &Value, seen: Option<&Frame>) -> Value {
+        self.run(name, args, seen, &self.begin(name))
     }
     fn drawn(&self) -> Vec<String> {
         self.native.drawn.0.lock().unwrap().clone()
@@ -206,14 +209,14 @@ fn click_all_stops_as_soon_as_the_user_interrupts() {
     let clicked = Arc::new(AtomicBool::new(false));
     let seen = clicked.clone();
     let e = Arc::new(with(Fake { on_click: Some(Box::new(move || seen.store(true, Ordering::Release))), ..Fake::default() }));
-    e.superseded.store(true, Ordering::Release); // left over from an earlier interruption: must not stop this one
+    e.cancel(true); // an earlier interruption must not stop this one
     let interrupter = std::thread::spawn({
         let e = e.clone();
         move || {
             while !clicked.load(Ordering::Acquire) {
                 std::thread::yield_now();
             }
-            e.superseded.store(true, Ordering::Release);
+            e.cancel(false);
         }
     });
     let result = e.call("click_all", json!({"points": [0, 0, 500, 500]}));
@@ -243,7 +246,7 @@ fn bad_arguments_run_nothing() {
     assert_eq!(e.call("click", json!({"x": "left", "y": 5})),
         json!({"error": "bad_arguments", "detail": "x: expected a number"}));
     assert_eq!(e.call("click", json!({"y": 5}))["error"], "bad_arguments");
-    assert_eq!(e.run("click", &json!({"x": "12", "y": 5.0}), None), json!({"error": "no_frame"}));
+    assert_eq!(e.go("click", &json!({"x": "12", "y": 5.0}), None), json!({"error": "no_frame"}));
     assert_eq!(e.call("nope", json!({})), json!({"error": "unknown_tool"}));
     assert!(e.calls().is_empty());
 }
@@ -323,7 +326,7 @@ fn find_element_maps_to_frame_and_drops_what_is_off_screen() {
     let e = with(Fake { hits, ..Fake::default() });
     assert_eq!(e.call("find_element", json!({"name": "Send"})),
         json!({"ok": true, "elements": [{"name": "Send", "role": "Button", "x": 500, "y": 500}]}));
-    assert_eq!(e.run("find_element", &json!({"name": "Send"}), None), json!({"error": "no_frame"}));
+    assert_eq!(e.go("find_element", &json!({"name": "Send"}), None), json!({"error": "no_frame"}));
 }
 
 fn screen(seq: u64, cells: usize) -> Frame {
@@ -353,15 +356,15 @@ fn wait_times_out_on_a_screen_that_only_flickers() {
 fn wait_sees_change_that_happened_between_waits_unless_something_else_ran() {
     let e = showing(vec![screen(1, 0)]);
     let short = json!({"seconds": 0.5});
-    assert_eq!(e.run("wait", &short, Some(&screen(1, 0)))["screen_changed"], false);
+    assert_eq!(e.go("wait", &short, Some(&screen(1, 0)))["screen_changed"], false);
     *e.native.screens.lock().unwrap() = vec![screen(2, 40)];
-    assert_eq!(e.run("wait", &short, Some(&screen(2, 40))), json!({"screen_changed": true}));
+    assert_eq!(e.go("wait", &short, Some(&screen(2, 40))), json!({"screen_changed": true}));
 
     let e = showing(vec![screen(1, 0)]);
-    e.run("wait", &short, Some(&screen(1, 0)));
+    e.go("wait", &short, Some(&screen(1, 0)));
     e.call("look", json!({}));
     *e.native.screens.lock().unwrap() = vec![screen(2, 40)];
-    assert_eq!(e.run("wait", &short, Some(&screen(2, 40)))["screen_changed"], false);
+    assert_eq!(e.go("wait", &short, Some(&screen(2, 40)))["screen_changed"], false);
 }
 
 #[test]
@@ -375,10 +378,41 @@ fn wait_ends_when_a_newer_call_replaces_it() {
     while lock(&e.wait_baseline).is_none() {
         std::thread::yield_now();
     }
-    sleep(Duration::from_millis(50)); // past the point where the wait clears older cancels
     e.cancel(false);
     assert_eq!(waiting.join().unwrap(), json!({"screen_changed": false, "interrupted": "replaced by a newer action"}));
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_cancel_that_comes_before_the_call_has_its_thread_is_not_missed() {
+    let e = showing(vec![screen(1, 0)]);
+    let (wait, clicks) = (e.begin("wait"), e.begin("click_all"));
+    let named = e.begin("click_named");
+    e.cancel(true);
+    let started = Instant::now();
+    assert!(e.run("wait", &json!({"seconds": 5}), Some(&frame()), &wait)["interrupted"].is_string());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let points = json!({"points": [1, 1, 2, 2]});
+    assert_eq!(e.run("click_all", &points, Some(&frame()), &clicks), json!({"error": "interrupted", "clicked": 1}));
+    assert_eq!(e.run("click_named", &json!({"name": "x"}), Some(&frame()), &named),
+        json!({"error": "blocked", "reason": "cancelled"}));
+}
+
+#[test]
+fn an_abandoned_call_takes_no_further_step() {
+    let e = showing(vec![screen(1, 0)]);
+    lock(&e.config).raycast_hotkey = Some("win+alt+space".into());
+    let run = |name: &str, args: Value| {
+        let ticket = e.begin(name);
+        ticket.abandon();
+        e.run(name, &args, Some(&frame()), &ticket)
+    };
+    assert_eq!(run("raycast", json!({"query": "calculator", "run": true}))["error"], "blocked");
+    assert_eq!(run("click_all", json!({"points": [1, 1, 2, 2]}))["clicked"], 1);
+    assert_eq!(run("click_named", json!({"name": "x"}))["error"], "blocked");
+    assert!(run("wait", json!({"seconds": 5}))["interrupted"].is_string());
+    let pasted = e.calls().iter().any(|call| call.starts_with("paste_text"));
+    assert!(!pasted && e.calls().iter().filter(|call| call.starts_with("click")).count() == 1);
 }
 
 #[test]

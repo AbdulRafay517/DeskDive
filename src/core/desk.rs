@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::capture::{self, Frame};
-use crate::tools::{self, apps::Helpers, Mark};
+use crate::tools::{self, apps::Helpers, Mark, Ticket};
 use crate::{hooks, overlay};
 
 pub trait Desk: Send + Sync {
@@ -27,7 +27,9 @@ pub trait Desk: Send + Sync {
     fn now_ms(&self) -> f64;
     fn backdrop_luma(&self) -> Option<Vec<u8>>;
 
-    fn run_tool(&self, name: &str, args: &Value, seen: Option<&Frame>) -> Value;
+    /// Announces the next call of a tool, before it goes to its own thread.
+    fn begin_tool(&self, name: &str) -> Ticket;
+    fn run_tool(&self, name: &str, args: &Value, seen: Option<&Frame>, ticket: &Ticket) -> Value;
     fn cancel_tool(&self, named_click: bool);
     fn configure_tools(&self, powershell: bool, raycast_hotkey: Option<&str>);
     fn load_start_apps(&self) -> Result<Vec<String>, String>;
@@ -88,8 +90,11 @@ impl Desk for RealDesk {
         capture::backdrop_luma(LUMA_GRID.0, LUMA_GRID.1)
     }
 
-    fn run_tool(&self, name: &str, args: &Value, seen: Option<&Frame>) -> Value {
-        tools::run(name, args, seen)
+    fn begin_tool(&self, name: &str) -> Ticket {
+        tools::begin(name)
+    }
+    fn run_tool(&self, name: &str, args: &Value, seen: Option<&Frame>, ticket: &Ticket) -> Value {
+        tools::run(name, args, seen, ticket)
     }
     fn cancel_tool(&self, named_click: bool) {
         tools::cancel(named_click);
@@ -171,6 +176,7 @@ pub mod fake {
         pub on_tool: ToolHandler,
         wait_cancelled: AtomicBool,
         pub cancelled_tools: Mutex<Vec<bool>>,
+        pub begun: Mutex<Vec<(String, Ticket)>>,
         seq: AtomicU64,
     }
 
@@ -196,6 +202,7 @@ pub mod fake {
                 on_tool: Mutex::default(),
                 wait_cancelled: AtomicBool::new(false),
                 cancelled_tools: Mutex::default(),
+                begun: Mutex::default(),
                 seq: AtomicU64::new(0),
             }
         }
@@ -279,7 +286,13 @@ pub mod fake {
         }
 
         // A wait lasts until it is cancelled; every other tool succeeds at once, unless on_tool says otherwise.
-        fn run_tool(&self, name: &str, args: &Value, _seen: Option<&Frame>) -> Value {
+        fn begin_tool(&self, name: &str) -> Ticket {
+            self.wait_cancelled.store(false, SeqCst);
+            let ticket = Ticket::default();
+            lock(&self.begun).push((name.into(), ticket.clone()));
+            ticket
+        }
+        fn run_tool(&self, name: &str, args: &Value, _seen: Option<&Frame>, ticket: &Ticket) -> Value {
             lock(&self.tools_run).push((name.into(), args.clone()));
             if let Some(answer) = lock(&self.on_tool).as_ref() {
                 return answer(name, args);
@@ -287,9 +300,8 @@ pub mod fake {
             if name != "wait" {
                 return json!({"ok": true});
             }
-            self.wait_cancelled.store(false, SeqCst);
             for _ in 0..600 {
-                if self.wait_cancelled.load(SeqCst) {
+                if ticket.is_abandoned() || self.wait_cancelled.load(SeqCst) {
                     return json!({"screen_changed": false, "interrupted": "replaced by a newer action"});
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));

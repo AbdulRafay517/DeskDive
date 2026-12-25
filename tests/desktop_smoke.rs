@@ -109,7 +109,7 @@ fn desk() -> RealDesk {
 
 fn run(name: &str, args: Value) -> Value {
     let frame = RealDesk.capture_frame().unwrap();
-    RealDesk.run_tool(name, &args, Some(&frame))
+    RealDesk.run_tool(name, &args, Some(&frame), &RealDesk.begin_tool(name))
 }
 
 fn window_id(title: &str) -> Option<i64> {
@@ -233,7 +233,8 @@ fn replacing_text_leaves_only_the_new_text_also_in_a_slow_app() {
         windows.order(&format!("open|{name}|400,300,300,80"));
         windows.order(&format!("field|{name}|old text"));
         // Never paste anywhere else: the keys go to whatever is in front.
-        assert_eq!(run("focus_window", json!({"id": window_id(name)}))["ok"], true);
+        let focused = run("focus_window", json!({"id": window_id(name)}));
+        assert_eq!(focused["ok"], true, "{focused}");
         windows.order(&format!("freeze|{name}|{frozen_ms}"));
         assert_eq!(run("type_text", json!({"text": "new text", "replace": true})), json!({"ok": true}));
         windows.expect("text new text");
