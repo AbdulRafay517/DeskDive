@@ -1,0 +1,425 @@
+{
+ "tools": [
+  {
+   "name": "launch_app",
+   "description": "Start an installed app by its Start menu name. For an app that is already running this can open another window of it; to show a window that is already open, use list_windows and focus_window instead. Returns launched with the matched name and window_in_front, the title of the window Windows reports in front once the app has opened one: that shows the app is open and in front, with no further check. window_in_front is null when no new window came to the front in time. Returns error not_found, or error ambiguous with candidates to ask the user about. A window appearing afterwards does not show the app was running before.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "name": {
+      "type": "STRING",
+      "description": "App name as the Start menu shows it; part of the name works when only one app matches"
+     },
+     "next_step": {
+      "type": "STRING",
+      "description": "For an unfinished request, the next user-requested step after checking this result"
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "list_windows",
+   "description": "List every open window, front to back, including minimized ones and several windows of one app. Returns each window's id, app, title, minimized and in_front.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {},
+    "required": []
+   }
+  },
+  {
+   "name": "focus_window",
+   "description": "Bring one open window to the front, restoring it if it is minimized. Returns ok when Windows reports it in front.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "id": {
+      "type": "INTEGER",
+      "description": "The window's id from list_windows"
+     }
+    },
+    "required": [
+     "id"
+    ]
+   }
+  },
+  {
+   "name": "close_window",
+   "description": "Close one open window, whichever window is in front, as its own close button does. The app's other windows stay open. Returns closed with the window's title, or still_open with it when the window has not closed: the app may be asking to save.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "id": {
+      "type": "INTEGER",
+      "description": "The window's id from list_windows"
+     }
+    },
+    "required": [
+     "id"
+    ]
+   }
+  },
+  {
+   "name": "hover",
+   "description": "Move the mouse to a point and leave it there without clicking, to show a tooltip, preview or hover menu.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "x": {
+      "type": "INTEGER",
+      "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"
+     },
+     "y": {
+      "type": "INTEGER",
+      "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ]
+   }
+  },
+  {
+   "name": "click",
+   "description": "Click the screen at a point. It lands on whatever is under that point at that moment, so take the point from the latest screenshot. Last resort: use a command, a keyboard shortcut or an element tool when one can reach the target.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "x": {
+      "type": "INTEGER",
+      "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"
+     },
+     "y": {
+      "type": "INTEGER",
+      "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"
+     },
+     "button": {
+      "type": "STRING",
+      "description": "left (default), right or middle"
+     },
+     "double": {
+      "type": "BOOLEAN",
+      "description": "true for a double click; default false"
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ]
+   }
+  },
+  {
+   "name": "click_all",
+   "description": "Click several points one after another, in order. Use it instead of one click per turn when every target is visible in the latest screenshot and no click moves, covers or changes the later targets, such as several buttons, keys or checkboxes of one window. The same point can appear more than once. The screenshot comes after the last click.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "points": {
+      "type": "ARRAY",
+      "items": {
+       "type": "INTEGER"
+      },
+      "description": "The points as a flat list x1, y1, x2, y2, ... (0-1000), read from the latest screenshot"
+     }
+    },
+    "required": [
+     "points"
+    ]
+   }
+  },
+  {
+   "name": "click_named",
+   "description": "Click a Windows accessibility control in the foreground window by its exact visible label. Prefer this to estimating coordinates. Returns an error without clicking if there is no exact on-screen match or several different targets. Use find_element to check their names and roles.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "name": {
+      "type": "STRING",
+      "description": "Exact accessibility name, case-insensitive"
+     },
+     "role": {
+      "type": "STRING",
+      "description": "Optional accessibility role from find_element, such as Button or ListItem"
+     },
+     "double": {
+      "type": "BOOLEAN",
+      "description": "true for a double click; default false"
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "scroll",
+   "description": "Turn the mouse wheel over a point; whatever is under that point scrolls.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "x": {
+      "type": "INTEGER",
+      "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"
+     },
+     "y": {
+      "type": "INTEGER",
+      "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"
+     },
+     "notches": {
+      "type": "INTEGER",
+      "description": "Wheel notches: positive scrolls up, negative scrolls down"
+     }
+    },
+    "required": [
+     "x",
+     "y",
+     "notches"
+    ]
+   }
+  },
+  {
+   "name": "press_keys",
+   "description": "Press one key or key combination. It goes to whichever window has focus at that moment, so see the intended window in front in the latest screenshot first; a combination such as alt+f4 acts on that window, whatever it is.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "combo": {
+      "type": "STRING",
+      "description": "Modifiers ctrl, shift, alt, win joined with + to at most one other key: a-z, 0-9, f1-f12, enter, tab, esc, backspace, delete, space, up, down, left, right, home, end, pageup, pagedown. Examples: ctrl+c, alt+tab, enter"
+     }
+    },
+    "required": [
+     "combo"
+    ]
+   }
+  },
+  {
+   "name": "type_text",
+   "description": "Enter text, all at once, into the control that has keyboard focus at that moment. Put the focus in the intended field first and see it there in the latest screenshot.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "text": {
+      "type": "STRING",
+      "description": "The exact text to enter"
+     },
+     "replace": {
+      "type": "BOOLEAN",
+      "description": "true selects the field's existing text first so the new text replaces it; default false"
+     }
+    },
+    "required": [
+     "text"
+    ]
+   }
+  },
+  {
+   "name": "find_element",
+   "description": "Find controls by name in the window that is in front, through Windows accessibility. Returns each match's name, role and center x, y (0-1000), ready for click. An empty list means that window exposes no such control.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "name": {
+      "type": "STRING",
+      "description": "The control's visible name or label, or part of it; case does not matter"
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "show_text",
+   "description": "Write a short note on the screen in handwriting for the user to read. Optionally place it near a specific screen coordinate (x, y in 0-1000) or screen zone; otherwise it places itself out of the way. It stays until your next action or until seconds pass.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "text": {
+      "type": "STRING",
+      "description": "Note text"
+     },
+     "seconds": {
+      "type": "NUMBER",
+      "description": "Display time, default 4"
+     },
+     "x": {
+      "type": "INTEGER",
+      "description": "Optional x (0-1000) to anchor the caption near a UI target"
+     },
+     "y": {
+      "type": "INTEGER",
+      "description": "Optional y (0-1000) to anchor the caption near a UI target"
+     },
+     "position": {
+      "type": "STRING",
+      "description": "Optional screen zone: auto (default), top, bottom, center, top-left, top-right, bottom-left, bottom-right, near-cursor"
+     },
+     "color": {
+      "type": "STRING",
+      "description": "Optional ink color name (black, white, red, orange, yellow, green, blue, purple, pink) or #RRGGBB"
+     }
+    },
+    "required": [
+     "text"
+    ]
+   }
+  },
+  {
+   "name": "wait",
+   "description": "Wait briefly while an app or page loads (default 4 s, max 10 s). Returns screen_changed true as soon as the screen changes, false on timeout, or interrupted when another action arrives. Only call wait when something is visibly loading.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "seconds": {
+      "type": "NUMBER",
+      "description": "Optional max seconds to wait (0.5 to 10, default 4)"
+     }
+    },
+    "required": []
+   }
+  },
+  {
+   "name": "look",
+   "description": "Get a fresh screenshot of the screen as it is now, without doing anything to it. Use it to check a result, or when the user asks what is on the screen or whether something worked.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {},
+    "required": []
+   }
+  },
+  {
+   "name": "point_at",
+   "description": "Draw a circle on the screen for 2 s to show the user where something is. It does not click.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "x": {
+      "type": "INTEGER",
+      "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"
+     },
+     "y": {
+      "type": "INTEGER",
+      "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ]
+   }
+  },
+  {
+   "name": "annotate",
+   "description": "Draw on the screen to show or teach the user something; it does not click. The mark stays until your next action or until seconds pass. Shapes: circle rings a target; arrow points at a target; underline marks text from x, y to x2, y2; box frames the region between corners x, y and x2, y2; highlight is a see-through marker over that region; spotlight dims everything except that region; steps puts numbered badges 1, 2, 3 at each point in order; pointer glides a pretend cursor to a target and taps it; tick and cross mark a target done or wrong; bracket groups the items from x, y down to x2, y2; freehand draws a pen line through points.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "shape": {
+      "type": "STRING",
+      "description": "circle, arrow, underline, box, highlight, spotlight, steps, pointer, tick, cross, bracket or freehand"
+     },
+     "x": {
+      "type": "INTEGER",
+      "description": "0 (left edge) to 1000 (right edge), read from the latest screenshot"
+     },
+     "y": {
+      "type": "INTEGER",
+      "description": "0 (top edge) to 1000 (bottom edge), read from the latest screenshot"
+     },
+     "x2": {
+      "type": "INTEGER",
+      "description": "Optional second point x (0-1000): the end or second corner"
+     },
+     "y2": {
+      "type": "INTEGER",
+      "description": "Optional second point y (0-1000): the end or second corner"
+     },
+     "points": {
+      "type": "ARRAY",
+      "items": {
+       "type": "INTEGER"
+      },
+      "description": "For steps and freehand: more points as a flat list x1, y1, x2, y2, ... (0-1000), after x, y"
+     },
+     "label": {
+      "type": "STRING",
+      "description": "Optional short text written beside the mark"
+     },
+     "color": {
+      "type": "STRING",
+      "description": "Optional ink color name (black, white, red, orange, yellow, green, blue, purple, pink) or #RRGGBB"
+     },
+     "seconds": {
+      "type": "NUMBER",
+      "description": "Display time if no action comes first, default 8"
+     }
+    },
+    "required": [
+     "shape",
+     "x",
+     "y"
+    ]
+   }
+  },
+  {
+   "name": "request_confirmation",
+   "description": "Ask the user on screen to approve an action that sends, posts, buys or deletes; they answer with Enter or Esc within 15 s. Returns approved true or false; no answer is false. Approval only permits the action: you still have to perform it.",
+   "parameters": {
+    "type": "OBJECT",
+    "properties": {
+     "action": {
+      "type": "STRING",
+      "description": "The action in plain words, shown to the user after 'Allow:'"
+     }
+    },
+    "required": [
+     "action"
+    ]
+   }
+  }
+ ],
+ "powershell": {
+  "name": "run_powershell",
+  "description": "Run a PowerShell command or script hidden in the background, without admin rights. It acts on what the command names, whichever window is in front. Returns exit_code, output and errors (each cut at 4000 characters), or error refused for a command that asks for admin rights or stops explorer.exe, or error timeout after 30 s.",
+  "parameters": {
+   "type": "OBJECT",
+   "properties": {
+    "command": {
+     "type": "STRING",
+     "description": "PowerShell command or script; it runs non-interactively and cannot answer prompts"
+    },
+    "next_step": {
+     "type": "STRING",
+     "description": "For an unfinished request, the next user-requested step after checking this result"
+    }
+   },
+   "required": [
+    "command"
+   ]
+  }
+ },
+ "raycast": {
+  "name": "raycast",
+  "description": "Open Raycast, the Spotlight-style launcher, and enter a query, replacing any query already there. The returned screenshot shows the results.",
+  "parameters": {
+   "type": "OBJECT",
+   "properties": {
+    "query": {
+     "type": "STRING",
+     "description": "What to search for or which command to run"
+    },
+    "run": {
+     "type": "BOOLEAN",
+     "description": "true presses Enter to run the top result; false (default) leaves the results open to look at"
+    }
+   },
+   "required": [
+    "query"
+   ]
+  }
+ }
+}
