@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use serde_json::{json, Map, Value};
-use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use super::pyjson::{dumps, dumps_unicode};
 use super::lock;
+use crate::desktop::local_time;
 
 // The timing log is a file on the user's disk, so it holds only what is listed here: never words, paths or errors.
 const TIMED: [&str; 13] = [
@@ -65,8 +65,7 @@ struct Log {
 }
 
 fn timestamp() -> String {
-    // SAFETY: GetLocalTime has no preconditions.
-    let t = unsafe { GetLocalTime() };
+    let t = local_time();
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02},{:03}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds

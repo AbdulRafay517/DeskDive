@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HWND, LPARAM,
+    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HWND, LPARAM, SYSTEMTIME,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Console::{SetStdHandle, STD_OUTPUT_HANDLE};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -125,6 +126,11 @@ fn take_handle(handle: BorrowedHandle<'_>) -> io::Result<File> {
     // SAFETY: the handle is open while it is borrowed.
     unsafe { SetHandleInformation(HANDLE(handle.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }?;
     Ok(own.into())
+}
+
+pub(crate) fn local_time() -> SYSTEMTIME {
+    // SAFETY: GetLocalTime has no preconditions.
+    unsafe { GetLocalTime() }
 }
 
 // The C runtime, which Python shares with this program, keeps its own table of open files.
