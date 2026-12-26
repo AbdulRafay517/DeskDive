@@ -1,0 +1,393 @@
+[
+ [
+  {},
+  {},
+  false,
+  {
+   "api_key": "",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": null,
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "openai"
+  }
+ ],
+ [
+  {},
+  {},
+  true,
+  {
+   "field": "OPENAI_API_KEY",
+   "message": "OPENAI_API_KEY is not set. Set it to your OpenAI API key and run again."
+  }
+ ],
+ [
+  {},
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "openai"
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "gemini-4-live"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "g-key",
+   "model": "gemini-4-live",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "live",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "gemini"
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "gemini-4-live"
+  },
+  {},
+  true,
+  {
+   "field": "GEMINI_API_KEY",
+   "message": "GEMINI_API_KEY is not set. Set it to your Gemini API key and run again."
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "gemini-4-live",
+   "GEMINI_API_KEY": null
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "field": "GEMINI_API_KEY",
+   "message": "GEMINI_API_KEY is not set. Set it to your Gemini API key and run again."
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "gemini-4-live",
+   "DESKSURF_BACKEND": "standard"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "g-key",
+   "model": "gemini-4-live",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "gemini"
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "gemini-4-hydrogen"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "g-key",
+   "model": "gemini-4-hydrogen",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "gemini"
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "models/gemini-4-hydrogen"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "g-key",
+   "model": "models/gemini-4-hydrogen",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "gemini"
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "gemini-4-hydrogen",
+   "DESKSURF_BACKEND": "live"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "field": "DESKSURF_BACKEND",
+   "message": "The selected model requires DESKSURF_BACKEND=standard."
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": "gpt-custom",
+   "DESKSURF_BACKEND": "live"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "field": "DESKSURF_BACKEND",
+   "message": "The selected model requires DESKSURF_BACKEND=standard."
+  }
+ ],
+ [
+  {
+   "DESKSURF_MODEL": " gpt-custom ",
+   "DESKSURF_BACKEND": " STANDARD "
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-custom",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "openai"
+  }
+ ],
+ [
+  {
+   "DESKSURF_BACKEND": "nope"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "field": "DESKSURF_BACKEND",
+   "message": "DESKSURF_BACKEND must be live or standard."
+  }
+ ],
+ [
+  {
+   "DESKSURF_REASONING": "High"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "high",
+   "fast": false,
+   "provider": "openai"
+  }
+ ],
+ [
+  {
+   "DESKSURF_REASONING": "extreme"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "field": "DESKSURF_REASONING",
+   "message": "DESKSURF_REASONING must be one of high, low, max, medium, minimal, none, xhigh."
+  }
+ ],
+ [
+  {
+   "DESKSURF_SPEED": "Fast"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": true,
+   "provider": "openai"
+  }
+ ],
+ [
+  {
+   "DESKSURF_SPEED": "standard"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "openai"
+  }
+ ],
+ [
+  {
+   "DESKSURF_SPEED": "warp"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "field": "DESKSURF_SPEED",
+   "message": "DESKSURF_SPEED must be standard or fast."
+  }
+ ],
+ [
+  {
+   "DESKSURF_BROWSER_MCP_URL": "http://127.0.0.1:1/mcp",
+   "DESKSURF_RAYCAST_HOTKEY": "win+space"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": "http://127.0.0.1:1/mcp",
+   "raycast_hotkey": "win+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "openai"
+  }
+ ],
+ [
+  {
+   "DESKSURF_TRANSCRIBE_MODEL": "other"
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key",
+   "DESKSURF_BROWSER_MCP_URL": "http://env/mcp"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": "http://env/mcp",
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "other",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "openai"
+  }
+ ],
+ [
+  {
+   "DESKSURF_BROWSER_MCP_URL": null
+  },
+  {
+   "GEMINI_API_KEY": "g-key",
+   "OPENAI_API_KEY": "o-key",
+   "DESKSURF_BROWSER_MCP_URL": "http://env/mcp"
+  },
+  true,
+  {
+   "api_key": "o-key",
+   "model": "gpt-6.1-terra",
+   "browser_mcp_url": null,
+   "raycast_hotkey": "win+alt+space",
+   "backend": "standard",
+   "openai_api_key": "o-key",
+   "transcribe_model": "gpt-live-transcribe",
+   "reasoning": "none",
+   "fast": false,
+   "provider": "openai"
+  }
+ ]
+]

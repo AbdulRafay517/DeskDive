@@ -1,0 +1,20 @@
+{
+ "name": "raycast",
+ "description": "Open Raycast, the Spotlight-style launcher, and enter a query, replacing any query already there. The returned screenshot shows the results.",
+ "parameters": {
+  "type": "OBJECT",
+  "properties": {
+   "query": {
+    "type": "STRING",
+    "description": "What to search for or which command to run"
+   },
+   "run": {
+    "type": "BOOLEAN",
+    "description": "true presses Enter to run the top result; false (default) leaves the results open to look at"
+   }
+  },
+  "required": [
+   "query"
+  ]
+ }
+}

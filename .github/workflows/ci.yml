@@ -10,23 +10,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  python-and-native:
+  worker:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Rust tests and lints
-        run: |
-          cargo test --locked
-          cargo clippy --locked
-      - name: Build and install the package
-        run: python -m pip install . pytest ruff
+      - name: Install the SDK wrappers
+        run: python -m pip install ./python[dev]
+      - name: Rust tests
+        working-directory: worker
+        # The tests of the worker start Python inside the test process, which finds its library through this.
+        env:
+          PYTHONHOME: ${{ env.pythonLocation }}
+        run: cargo test --locked
+      - name: Rust lints
+        working-directory: worker
+        run: cargo clippy --locked
       - name: Ruff
-        run: ruff check python tests
+        run: ruff check python
       - name: Pytest
-        run: python -m pytest
+        run: python -m pytest python
 
   windows-app:
     runs-on: windows-latest

@@ -48,7 +48,6 @@ jobs:
       - name: Install build tools
         shell: pwsh
         run: |
-          python -m pip install "maturin>=1.7,<2"
           dotnet tool install -g vpk --version $env:VPK_VERSION
           Invoke-WebRequest "https://www.python.org/ftp/python/$env:PYTHON_VERSION/python-$env:PYTHON_VERSION-embed-amd64.zip" -OutFile embed.zip
 
