@@ -20,7 +20,7 @@ use crate::session::agent::{caption_ms, Agent};
 use crate::session::control::SessionError;
 use crate::support::{b64, log};
 use crate::tools::overlay_host::OverlayHost;
-use crate::voice::audio::MicError;
+use crate::voice::audio::{MicError, SpeechEvent, SpeechEvents, WebRtcVad};
 use crate::voice::ear::{EarError, OpenMic};
 
 const LOG: &str = "desksurf.ear";
@@ -198,8 +198,18 @@ impl Connection<'_> {
     async fn send_speech(&self, open_mic: OpenMic<'_>, ready: &dyn Fn()) -> Result<Infallible, Ended> {
         let mut mic = open_mic().await?;
         ready();
+        // For the timing log only: GPT-Live decides for itself when the user has finished, and does not say when.
+        let mut speech = SpeechEvents::new(WebRtcVad::default());
         loop {
-            let audio = b64::encode(&mic.next().await?);
+            let pcm = mic.next().await?;
+            for event in speech.feed(&pcm) {
+                match event {
+                    SpeechEvent::Start(_) => log::info(LOG, "speech started", json!({})),
+                    SpeechEvent::End => log::info(LOG, "speech ended", json!({})),
+                    SpeechEvent::Audio(_) => {}
+                }
+            }
+            let audio = b64::encode(&pcm);
             self.api.send(json!({"type": "session.input_audio.append", "audio": audio}).to_string()).await?;
         }
     }
@@ -358,6 +368,10 @@ mod tests {
     }
 
     async fn play(sessions: Vec<Vec<Value>>) -> Played {
+        play_with(sessions, &[1, 0]).await
+    }
+
+    async fn play_with(sessions: Vec<Vec<Value>>, audio: &[u8]) -> Played {
         let api = FakeLive { sessions: RefCell::new(sessions.into_iter().map(Into::into).collect()), ..FakeLive::default() };
         let desk = Arc::new(FakeDesk::default());
         let ctx = Rc::new(context(&desk));
@@ -366,7 +380,7 @@ mod tests {
         let agent = Agent::new(brain.clone(), ctx.clone()).telling(tell);
         let open_mic = || -> LocalFuture<'static, Result<Mic, MicError>> {
             let (sender, chunks) = mpsc::unbounded_channel();
-            sender.send(vec![1, 0]).unwrap();
+            sender.send(audio.to_vec()).unwrap();
             std::mem::forget(sender); // stays on
             Box::pin(async { Ok(Mic::fake(chunks)) })
         };
@@ -409,6 +423,18 @@ mod tests {
             json!({"type": "session.thinking.append", "delegation_id": "d1", "content": "Done."}),
         ]);
         assert!(played.ended.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_log_has_when_the_user_spoke() {
+        // A 150 Hz buzz, which sounds like a voice to the detector, and then a pause.
+        let buzz = (0..8000).map(|n| if n % 107 < 12 { 12000_i16 } else { -1500 });
+        let audio: Vec<u8> = buzz.chain(std::iter::repeat_n(0, 8000)).flat_map(i16::to_le_bytes).collect();
+        log::recorded::take();
+        let played = play_with(vec![vec![started(), Value::Null]], &audio).await;
+        assert_eq!(played.audio, 1); // everything is sent, pauses too
+        let logged: Vec<String> = log::recorded::take().into_iter().map(|(msg, _)| msg).collect();
+        assert_eq!(logged.iter().filter(|msg| msg.starts_with("speech")).collect::<Vec<_>>(), ["speech started", "speech ended"]);
     }
 
     #[tokio::test]
