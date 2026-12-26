@@ -6,7 +6,7 @@ from typing import Any, cast
 import httpx2 as httpx
 import pytest
 from desksurf_sdk.errors import SdkError
-from desksurf_sdk.openai_api import Responses, Transcription
+from desksurf_sdk.openai_api import GptLive, Responses, Transcription
 from openai import RateLimitError
 from openai.types.responses import ResponseTextDeltaEvent
 from websockets.exceptions import ConnectionClosedError
@@ -54,7 +54,7 @@ def _with[T: Responses | Transcription](api: T, *connections: FakeConnection) ->
         return waiting.pop(0)
 
     resource = SimpleNamespace(connect=lambda **_: SimpleNamespace(enter=enter))
-    api._client = cast(Any, SimpleNamespace(responses=resource, realtime=resource))
+    api._client = cast(Any, SimpleNamespace(responses=resource, realtime=resource, live=resource))
     return api
 
 
@@ -90,6 +90,19 @@ def test_send_passes_the_request_on_as_it_is() -> None:
 
     asyncio.run(scenario())
     assert connection.sent == [{"type": "response.create", "input": []}]
+
+
+def test_gpt_live_has_its_own_endpoint() -> None:
+    connection = FakeConnection()
+
+    async def scenario() -> None:
+        api = _with(GptLive("key"), connection)
+        del api._client.responses
+        await api.connect()
+        await api.send('{"type": "session.start"}')
+
+    asyncio.run(scenario())
+    assert connection.sent == [{"type": "session.start"}]
 
 
 def test_a_dropped_connection_is_a_connection_error() -> None:

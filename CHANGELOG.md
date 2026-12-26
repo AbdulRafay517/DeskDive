@@ -6,7 +6,15 @@ All notable changes to DeskSurf are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- GPT-Live models (`gpt-live-1`, `gpt-live-1.1`, `gpt-live-1.2`). GPT-Live listens and talks; GPT-6.1 Terra does the work on the desktop. Its replies are shown as captions, like everywhere in DeskSurf. OpenAI bills GPT-Live by the minute for as long as a session is on.
+
 ### Changed
+
+- The model list in Settings has only models DeskSurf can use, for both providers. It compares your provider's list with LiteLLM's public catalog of what each model can do, both read when Settings opens. You can still type any other name.
+- OpenAI models that always reason, such as GPT-6.1 Sol and GPT-6.3 Astra, get low reasoning when they refuse to work without it, instead of failing.
+- A quota error names the limit that was reached, where the provider says which. The debug log also has warnings and errors.
 
 - The background worker is now one Rust program, `desksurf-core.exe`. Python only wraps the OpenAI and Gemini SDKs. What DeskSurf does, says and logs stays the same, except as listed here.
 - A tool call with a missing or wrong argument is answered with `bad_arguments`, naming the argument, and nothing is clicked or typed.

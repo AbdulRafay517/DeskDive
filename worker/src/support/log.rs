@@ -101,6 +101,10 @@ impl Log {
         if let Some((log, entry)) = self.timing.as_mut().zip(timing_entry(msg, fields)) {
             let _ = log.write(&dumps(&entry));
         }
+        // The app does not keep stderr, so this is the only record of what went wrong.
+        if let Some(log) = self.debug.as_mut().filter(|_| level != "INFO") {
+            let _ = log.write(&dumps_unicode(&entry(level, logger, msg, fields)));
+        }
     }
 
     fn transcript(&mut self, msg: &str, fields: &Value) {
@@ -236,6 +240,19 @@ mod tests {
         assert_eq!((&written[0]["msg"], &written[0]["logger"]), (&json!("reply"), &json!("desksurf.transcript")));
         assert_eq!(written[0]["output"], json!([{"assistant": ["Opening Notepad."]}]));
         assert_eq!(lines(&timing).len(), 1);
+    }
+
+    #[test]
+    fn the_debug_log_has_what_went_wrong() {
+        let folder = TempDir::new();
+        let debug = folder.path().join("debug.log");
+        let mut log = Log::default();
+        log.open(None, Some(&debug));
+        log.event("INFO", "t", "tool call", &json!({}));
+        log.event("WARNING", "t", "model request failed", &json!({"exc": "429"}));
+        let written = lines(&debug);
+        assert_eq!(written.len(), 1);
+        assert_eq!((&written[0]["level"], &written[0]["exc"]), (&json!("WARNING"), &json!("429")));
     }
 
     #[test]

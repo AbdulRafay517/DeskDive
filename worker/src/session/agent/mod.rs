@@ -135,6 +135,7 @@ pub struct Agent {
     early_words: Cell<usize>, // how many words the last early start had
     early_acted: Cell<bool>, // an early start did something, so the next one waits for a full sentence
     heard_early: Cell<bool>, // the model has seen the first words of the coming request
+    replies: Option<mpsc::UnboundedSender<String>>, // gets everything the user is told
 }
 
 impl Agent {
@@ -158,7 +159,24 @@ impl Agent {
             early_words: Cell::new(0),
             early_acted: Cell::new(false),
             heard_early: Cell::new(false),
+            replies: None,
         }
+    }
+
+    /// Also hands over everything the agent tells the user.
+    pub fn telling(self, replies: mpsc::UnboundedSender<String>) -> Self {
+        Self { replies: Some(replies), ..self }
+    }
+
+    fn tell(&self, text: &str) {
+        if let Some(replies) = &self.replies {
+            let _ = replies.send(text.into()); // nobody listens any more once the session ends
+        }
+    }
+
+    /// Something the model should know along with what the user says next.
+    pub fn note(&self, text: &str) {
+        self.notes.borrow_mut().push(text.into());
     }
 
     pub fn busy(&self) -> bool {
@@ -167,6 +185,7 @@ impl Agent {
 
     fn notice(&self, text: &str) {
         self.ctx.overlay.text(text, NOTICE_MS, "notice");
+        self.tell(text);
     }
 
     /// The words so far, while the user is still speaking.
@@ -366,9 +385,11 @@ impl Agent {
             handed_over.set(true);
             let _ = calls.send(call); // the queue is read until it closes
         };
+        let reply = RefCell::new(String::new());
         let on_text = |text: &str| {
             let text = text.trim();
             if !text.is_empty() {
+                *reply.borrow_mut() = text.into();
                 self.ctx.overlay.text(text, caption_ms(text), "reply");
             }
         };
@@ -385,13 +406,17 @@ impl Agent {
             log::info(LOG, "step cut short by the user", json!({}));
             return false;
         };
+        let reply = reply.take();
+        if !reply.is_empty() {
+            self.tell(&reply);
+        }
         if let Err(error) = result {
             log::warning(LOG, "model request failed", json!({"exc": error.message}));
             if !handed_over.get() { // else the task goes on from the results of the calls that did arrive
-                self.notice(if is_rate_limit(&error) {
-                    "Model quota exhausted. Check your plan's rate limits."
-                } else {
-                    "Model request failed. Speak again to continue."
+                self.notice(&match &error.quota {
+                    Some(quota) if is_rate_limit(&error) => format!("Model quota exhausted: {quota}."),
+                    _ if is_rate_limit(&error) => "Model quota exhausted. Check your plan's rate limits.".into(),
+                    _ => "Model request failed. Speak again to continue.".to_owned(),
                 });
             }
         }

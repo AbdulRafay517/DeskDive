@@ -381,11 +381,12 @@ async fn the_task_goes_on_when_the_request_fails_after_a_call() {
 
 #[tokio::test]
 async fn a_failed_request_is_announced() {
-    for (status_code, notice) in [
-        (Some(429), "Model quota exhausted. Check your plan's rate limits."),
-        (None, "Model request failed. Speak again to continue."),
+    for (status_code, quota, notice) in [
+        (Some(429), Some("PerDay, limit 20"), "Model quota exhausted: PerDay, limit 20."),
+        (Some(429), None, "Model quota exhausted. Check your plan's rate limits."),
+        (None, None, "Model request failed. Speak again to continue."),
     ] {
-        let f = fixture(vec![vec![Step::Fail(ModelError { status_code, ..ModelError::default() })]]);
+        let f = fixture(vec![vec![Step::Fail(ModelError { status_code, quota: quota.map(Into::into), ..ModelError::default() })]]);
         f.say_and_finish("go").await;
         assert_eq!(*lock(&f.desk.captions), [(notice.into(), 4000, "notice".into())]);
     }

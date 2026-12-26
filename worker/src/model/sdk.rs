@@ -242,6 +242,11 @@ impl Wrapper {
         Self::new("desksurf_sdk.openai_api", "Responses", (api_key,))
     }
 
+    /// GPT-Live, whose events travel like those of the Responses API: as JSON over one WebSocket.
+    pub fn gpt_live(api_key: &str) -> Result<Self, SdkError> {
+        Self::new("desksurf_sdk.openai_api", "GptLive", (api_key,))
+    }
+
     pub fn transcription(api_key: &str) -> Result<Self, SdkError> {
         Self::new("desksurf_sdk.openai_api", "Transcription", (api_key,))
     }

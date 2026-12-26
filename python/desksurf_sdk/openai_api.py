@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from openai import AsyncOpenAI, OpenAIError
+from openai.resources.live.live import AsyncLiveConnection
 from openai.resources.realtime.realtime import AsyncRealtimeConnection
 from openai.resources.responses.responses import AsyncResponsesConnection
 from websockets.exceptions import ConnectionClosed
@@ -33,8 +34,11 @@ def _opened[T](connection: T | None) -> T:
 class Responses:
     def __init__(self, api_key: str) -> None:
         self._client = AsyncOpenAI(api_key=api_key)
-        self._connection: AsyncResponsesConnection | None = None
+        self._connection: AsyncResponsesConnection | AsyncLiveConnection | None = None
         self._changing = asyncio.Lock()  # a caller may give up on connect() and ask for something else meanwhile
+
+    async def _open(self, options: Any) -> AsyncResponsesConnection | AsyncLiveConnection:
+        return await self._client.responses.connect(websocket_connection_options=options).enter()
 
     async def connect(self) -> None:
         # Pings notice a connection that died while the PC slept, instead of waiting on it.
@@ -43,7 +47,7 @@ class Responses:
             if self._connection is not None:
                 return
             with _sdk_errors():
-                self._connection = await self._client.responses.connect(websocket_connection_options=options).enter()
+                self._connection = await self._open(options)
 
     async def send(self, request: str) -> None:
         with _sdk_errors():
@@ -65,6 +69,11 @@ class Responses:
     async def close(self) -> None:
         await self.disconnect()
         await self._client.close()
+
+
+class GptLive(Responses):
+    async def _open(self, options: Any) -> AsyncLiveConnection:
+        return await self._client.live.connect(websocket_connection_options=options).enter()
 
 
 class Transcription:

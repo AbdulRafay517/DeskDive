@@ -59,11 +59,12 @@ pub struct ModelError {
     pub message: String,
     pub code: Option<String>,
     pub status_code: Option<i64>,
+    pub quota: Option<String>, // which limit was reached, where the provider says so
 }
 
 impl From<SdkError> for ModelError {
     fn from(error: SdkError) -> Self {
-        Self { message: error.to_string(), code: error.code, status_code: error.status }
+        Self { message: error.to_string(), quota: gemini::quota(&error), code: error.code, status_code: error.status }
     }
 }
 

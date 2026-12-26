@@ -51,6 +51,12 @@ fn is_openai_model(model: &str) -> bool {
     model.starts_with("gpt-")
 }
 
+/// Whether this is a GPT-Live model, which talks with the user and leaves the work to the agent's own model.
+/// "gpt-live-transcribe" is not one.
+pub fn is_gpt_live(model: &str) -> bool {
+    model.strip_prefix("gpt-live-").is_some_and(|version| version.starts_with(|first: char| first.is_ascii_digit()))
+}
+
 /// Whether this is the Gemini model of the standard backend, with or without its "models/" prefix.
 pub fn is_hydrogen(model: &str) -> bool {
     model.strip_prefix("models/").unwrap_or(model) == DEFAULT_STANDARD_MODEL
@@ -59,6 +65,12 @@ pub fn is_hydrogen(model: &str) -> bool {
 impl Settings {
     pub fn provider(&self) -> &'static str {
         if is_openai_model(&self.model) { "openai" } else { "gemini" }
+    }
+
+    /// The settings of the model that does the work: GPT-Live itself only listens and talks.
+    pub fn for_agent(&self) -> Self {
+        let model = if is_gpt_live(&self.model) { DEFAULT_OPENAI_MODEL } else { &self.model };
+        Self { model: model.into(), ..self.clone() }
     }
 
     /// Reads the settings from values, and from the environment those that values does not mention.
@@ -125,6 +137,16 @@ mod tests {
     fn read(values: Value, env: Value, require: bool) -> Result<Settings, SettingsError> {
         let values = values.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().map(Into::into))).collect();
         Settings::from_values(&values, &|name| env[name].as_str().map(Into::into), require)
+    }
+
+    #[test]
+    fn a_gpt_live_model_leaves_the_work_to_the_default_model() {
+        let settings = |model: &str| read(json!({"DESKSURF_MODEL": model, "OPENAI_API_KEY": "k"}), json!({}), true).unwrap();
+        let live = settings("gpt-live-1.2");
+        assert_eq!((live.backend.as_str(), live.model.as_str()), ("standard", "gpt-live-1.2"));
+        assert_eq!(live.for_agent().model, DEFAULT_OPENAI_MODEL);
+        assert_eq!(settings("gpt-6-luna").for_agent().model, "gpt-6-luna");
+        assert!(is_gpt_live("gpt-live-1") && !is_gpt_live("gpt-live-transcribe"));
     }
 
     #[test]

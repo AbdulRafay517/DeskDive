@@ -387,7 +387,7 @@ public sealed class SetupWindow : Window
         IReadOnlyList<ModelOption> models;
         try
         {
-            models = await ModelCatalog.LoadAsync(IsOpenAi ? "openai" : "gemini", key, CancellationToken.None);
+            models = (await ModelCatalog.LoadAsync(IsOpenAi ? "openai" : "gemini", key, CancellationToken.None)).Models;
         }
         catch (UnauthorizedAccessException)
         {

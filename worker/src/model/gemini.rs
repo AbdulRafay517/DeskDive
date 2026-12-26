@@ -39,6 +39,19 @@ pub(super) fn generate_config(model: &str, instructions: &str, declarations: &[V
     config
 }
 
+/// The limits a quota error names, for example "GenerateRequestsPerDayPerProjectPerModel-FreeTier, limit 20".
+pub(super) fn quota(error: &SdkError) -> Option<String> {
+    let details = error.details["error"]["details"].as_array()?;
+    let limits: Vec<String> = details.iter()
+        .flat_map(|detail| detail["violations"].as_array().into_iter().flatten())
+        .filter_map(|violation| {
+            let id = violation["quotaId"].as_str()?;
+            Some(violation["quotaValue"].as_str().map_or_else(|| id.into(), |value| format!("{id}, limit {value}")))
+        })
+        .collect();
+    (!limits.is_empty()).then(|| limits.join("; "))
+}
+
 /// Seconds to wait before retrying a per-minute quota error, or None if waiting will not help.
 fn retry_delay(error: &SdkError) -> Option<f64> {
     if error.status != Some(429) {
@@ -326,7 +339,21 @@ mod tests {
         json!({"function_call": {"id": "c1", "name": "look", "args": {}}, "thought_signature": "AP8Q"})
     }
 
-    fn quota(id: &str, delay: &str) -> SdkError {
+    #[test]
+    fn a_quota_error_names_its_limit() {
+        let id = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+        let mut error = limited(id, "30s");
+        assert_eq!(super::quota(&error).unwrap(), id);
+        for detail in error.details["error"]["details"].as_array_mut().unwrap() {
+            if let Some(violation) = detail.pointer_mut("/violations/0") {
+                violation["quotaValue"] = "20".into();
+            }
+        }
+        assert_eq!(ModelError::from(error).quota.unwrap(), format!("{id}, limit 20"));
+        assert_eq!(super::quota(&SdkError { details: Box::default(), ..limited(id, "1s") }), None);
+    }
+
+    fn limited(id: &str, delay: &str) -> SdkError {
         let details = json!({"error": {"code": 429, "details": [
             {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": id}]},
             {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay},
@@ -339,13 +366,13 @@ mod tests {
 
     #[test]
     fn only_a_per_minute_quota_is_worth_waiting_for() {
-        assert_eq!(retry_delay(&quota(PER_MINUTE, "12s")), Some(13.0));
-        assert_eq!(retry_delay(&quota(PER_MINUTE, "65s")), Some(66.0));
-        assert_eq!(retry_delay(&quota(PER_MINUTE, "66s")), None);
-        assert_eq!(retry_delay(&quota(PER_MINUTE, "soon")), None);
-        assert_eq!(retry_delay(&quota(PER_DAY, "12s")), None);
-        assert_eq!(retry_delay(&SdkError { status: Some(503), ..quota(PER_MINUTE, "12s") }), None);
-        assert_eq!(retry_delay(&SdkError { details: Box::default(), ..quota(PER_MINUTE, "12s") }), None);
+        assert_eq!(retry_delay(&limited(PER_MINUTE, "12s")), Some(13.0));
+        assert_eq!(retry_delay(&limited(PER_MINUTE, "65s")), Some(66.0));
+        assert_eq!(retry_delay(&limited(PER_MINUTE, "66s")), None);
+        assert_eq!(retry_delay(&limited(PER_MINUTE, "soon")), None);
+        assert_eq!(retry_delay(&limited(PER_DAY, "12s")), None);
+        assert_eq!(retry_delay(&SdkError { status: Some(503), ..limited(PER_MINUTE, "12s") }), None);
+        assert_eq!(retry_delay(&SdkError { details: Box::default(), ..limited(PER_MINUTE, "12s") }), None);
     }
 
     #[tokio::test]
@@ -373,7 +400,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_per_minute_quota_is_waited_out_three_times() {
         local(async {
-            let limited = || vec![Step::Fails(quota(PER_MINUTE, "12s"))];
+            let limited = || vec![Step::Fails(limited(PER_MINUTE, "12s"))];
             let (api, first, desk) = brain(vec![limited(), vec![chunk(json!([{"text": "ok"}]), Some("STOP"))]]);
             let started = Instant::now();
             first.think(&|_| {}, &|_| {}).await.unwrap();
@@ -390,7 +417,7 @@ mod tests {
     #[tokio::test]
     async fn a_quota_error_after_a_call_is_not_retried() {
         local(async {
-            let (api, brain, _) = brain(vec![vec![chunk(json!([look()]), None), Step::Fails(quota(PER_MINUTE, "12s"))]]);
+            let (api, brain, _) = brain(vec![vec![chunk(json!([look()]), None), Step::Fails(limited(PER_MINUTE, "12s"))]]);
             assert!(brain.think(&|_| {}, &|_| {}).await.is_err());
             assert_eq!((api.sent.borrow().len(), brain.history.borrow().len()), (1, 1));
         }).await;

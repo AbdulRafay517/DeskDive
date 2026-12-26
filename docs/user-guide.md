@@ -78,11 +78,11 @@ Right-click the tray icon and choose **Settings**. Changes apply to the next ses
 | Setting | What it does |
 | --- | --- |
 | Provider | **Automatic** uses GPT-6.1 Terra with your OpenAI key. Choose OpenAI or Gemini to pick a model. |
-| Model | The model DeskSurf uses. The list comes from your provider. You can type a model name. |
+| Model | The model DeskSurf uses. The list has the models of your provider that DeskSurf can use. You can also type a name. With a GPT-Live model, GPT-Live listens and talks while GPT-6.1 Terra does the work; OpenAI bills it by the minute for as long as a session is on. |
 | Connection | Gemini only. **Live** streams voice and screen. **Standard** works with every model. |
 | Reasoning | How long the model thinks before acting. Higher levels are slower and cost more. |
 | Speed | OpenAI only. Fast mode replies sooner and costs more per token. The default is standard. |
-| Transcription model | The OpenAI model that turns your speech into text. Leave it on Automatic. |
+| Transcription model | The OpenAI model that turns your speech into text. Leave it on Automatic. Not used with GPT-Live. |
 | Start agent shortcut | Global shortcut to start agent control from anywhere. Defaults to `Ctrl+Alt+Space`. Can be recorded, typed, reset, or set to `none` to disable. Checks for conflicts with Windows, other apps, and the Raycast hotkey. |
 | Raycast hotkey | The shortcut DeskSurf presses to open Raycast. The default is `Win+Alt+Space`. |
 | Gemini API key, OpenAI API key | Saved encrypted for your Windows account. Use the **⋯** menu to remove a key or use an environment variable instead. |

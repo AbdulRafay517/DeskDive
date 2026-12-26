@@ -156,12 +156,12 @@ fn openai_error(event: &Value) -> ModelError {
     let message = |error: &Value| text_of(&error["message"]).unwrap_or_default();
     if kind(event) == "error" {
         let error = event.get("error").filter(|error| error.is_object()).unwrap_or(event);
-        return ModelError { message: message(error), code: text_of(&error["code"]), status_code: event["status"].as_i64() };
+        return ModelError { message: message(error), code: text_of(&error["code"]), status_code: event["status"].as_i64(), quota: None };
     }
     let response = &event["response"];
     if let Some(error) = response.get("error").filter(|error| error.is_object()) {
         let limited = error["code"] == "rate_limit_exceeded";
-        return ModelError { message: message(error), code: text_of(&error["code"]), status_code: limited.then_some(429) };
+        return ModelError { message: message(error), code: text_of(&error["code"]), status_code: limited.then_some(429), quota: None };
     }
     let status = response["status"].as_str().unwrap_or("None");
     ModelError { message: format!("response {status}: {}", response["incomplete_details"]), ..ModelError::default() }
@@ -258,6 +258,7 @@ pub struct OpenAiBrain {
     api: Rc<dyn ResponsesApi>,
     request: Value, // what every request has in common
     history: RefCell<History>,
+    reasons: Cell<bool>, // the model refused to work without reasoning
     replying: Mutex<()>, // one reply at a time on the connection
     closing: RefCell<Vec<JoinHandle<()>>>,
 }
@@ -303,7 +304,22 @@ impl OpenAiBrain {
         if settings.fast {
             request["service_tier"] = "priority".into();
         }
-        Self { api, request, history: RefCell::default(), replying: Mutex::new(()), closing: RefCell::default() }
+        Self { api, request, history: RefCell::default(), reasons: Cell::new(false), replying: Mutex::new(()), closing: RefCell::default() }
+    }
+
+    /// What every request starts from.
+    fn common(&self) -> Value {
+        let mut request = self.request.clone();
+        if self.reasons.get() {
+            request["reasoning"]["effort"] = "low".into();
+        }
+        request
+    }
+
+    /// Whether the model refused the request because it always reasons. From then on it is asked for as little as it can.
+    fn must_reason(&self, failure: &Failure) -> bool {
+        let refused = failure.code() == Some("unsupported_value") && self.request["reasoning"]["effort"] == "none";
+        refused && !self.reasons.replace(true)
     }
 
     fn next_request(&self) -> Value {
@@ -317,7 +333,7 @@ impl OpenAiBrain {
             history.previous = None;
             history.sent = 0;
         }
-        let mut request = self.request.clone();
+        let mut request = self.common();
         if let Some(previous) = &history.previous {
             request["previous_response_id"] = previous.as_str().into();
         }
@@ -385,7 +401,7 @@ impl OpenAiBrain {
         }
         // A throwaway request. The provider then holds the instructions and tools ready, which the first request of a
         // session otherwise waits a second or two for. It joins neither history nor chain.
-        let mut request = self.request.clone();
+        let mut request = self.common();
         request["input"] = json!([{"role": "user", "content": [{"type": "input_text", "text": "Reply with OK."}]}]);
         request["tool_choice"] = "none".into();
         self.api.send(request.to_string()).await?;
@@ -402,6 +418,7 @@ impl Brain for OpenAiBrain {
                 Ok(true) => log::info(LOG, "model warmed", json!({"total_ms": millis_since(started)})),
                 Ok(false) => {}
                 Err(failure) => {
+                    self.must_reason(&failure);
                     // The first request connects again and reports what is wrong.
                     self.disconnect();
                     log::warning(LOG, "could not warm the model up", json!({"error_type": failure.error_type()}));
@@ -450,6 +467,10 @@ impl Brain for OpenAiBrain {
             loop {
                 let Err(failure) = self.stream(&output, on_text, on_call).await else { return Ok(()) };
                 let handed_over = !through_last_call(&output.borrow()).is_empty();
+                if !handed_over && self.must_reason(&failure) {
+                    output.borrow_mut().clear();
+                    continue;
+                }
                 let wait = waits.next().filter(|_| !handed_over && failure.worth_retrying());
                 let Some(wait) = wait else { return Err(failure.into()) };
                 let fields = json!({"error_type": failure.error_type(), "code": failure.code()});
@@ -782,6 +803,25 @@ mod tests {
             let (_, second) = brain(vec![busy(), busy(), busy()]);
             hear(&second, "hi", None);
             assert_eq!(think(&second).await.1.unwrap_err().code.as_deref(), Some("server_is_overloaded"));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn a_model_that_always_reasons_is_asked_again_with_low_reasoning() {
+        let refused = || Step::Event(json!({"type": "error", "status": 400, "error": {"code": "unsupported_value", "message": "none"}}));
+        local(async {
+            let (api, brain) = brain(vec![vec![refused()], vec![completed("r1"), completed("r2")]]);
+            for _ in 0..2 {
+                brain.hear(&[Heard::text("go")], &[], None);
+                assert_eq!(brain.think(&|_| {}, &|_| {}).await, Ok(()));
+            }
+            let efforts: Vec<Value> = api.sent.borrow().iter().map(|request| request["reasoning"]["effort"].clone()).collect();
+            assert_eq!(efforts, ["none", "low", "low"]);
+        }).await;
+        local(async {
+            let (_, brain) = brain(vec![vec![refused()], vec![refused()]]);
+            brain.hear(&[Heard::text("go")], &[], None);
+            assert!(brain.think(&|_| {}, &|_| {}).await.is_err());
         }).await;
     }
 

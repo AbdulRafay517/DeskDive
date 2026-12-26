@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod control;
 pub mod dispatch;
+pub mod gpt_live;
 pub mod live;
 
 use std::cell::RefCell;
@@ -13,18 +14,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::{spawn_blocking, spawn_local};
 use tokio::time::sleep;
 
 use crate::desktop::capture::Frame;
 use crate::model::{load_sdk, make_brain, Brain};
 use crate::model::prompt::build_instruction;
-use crate::model::sdk::{self, LiveApi, SdkError, TranscriptionApi, Wrapper};
+use crate::model::sdk::{self, LiveApi, ResponsesApi, SdkError, TranscriptionApi, Wrapper};
 use crate::session::agent::Agent;
 use crate::session::control::{supervise, SessionControl, SessionError, SessionResult, SessionRunner};
 use crate::session::dispatch::ToolContext;
-use crate::settings::Settings;
+use crate::settings::{is_gpt_live, Settings};
 use crate::support::{log, LocalFuture};
 use crate::tools::apps::which;
 use crate::tools::browser::{self, Browser};
@@ -55,6 +56,14 @@ impl From<EarError> for SessionError {
 
 /// The user pressed Esc twice.
 pub struct EscapedTwice;
+
+/// What turns the user's speech into words for the standard agent.
+enum Hearing {
+    OpenAi(Rc<dyn TranscriptionApi>),
+    GptLive(Rc<dyn ResponsesApi>),
+    /// The model hears recordings of the speech itself.
+    Model,
+}
 
 type Closer = Box<dyn FnOnce() -> LocalFuture<'static, ()>>;
 
@@ -127,23 +136,27 @@ async fn run_backend(settings: &Settings, ctx: ToolContext, closers: &Closers) -
         return live::run(&*api, &settings.model, &open_mic, &ctx).await;
     }
     let (instructions, declarations) = (instruction(&ctx, true), declarations(&ctx));
-    let (model, key) = (settings.clone(), settings.openai_api_key.clone());
+    let (model, key, live) = (settings.for_agent(), settings.openai_api_key.clone(), is_gpt_live(&settings.model));
     let (told, tools) = (instructions.clone(), declarations.clone());
     let loaded = ctx.control.run_blocking(move || {
         let brain = load_sdk(&model, &told, &tools)?;
-        let transcription = key.map(|key| Wrapper::transcription(&key)).transpose()?;
-        Ok::<_, SdkError>((brain, transcription))
+        let ears = key.map(|key| if live { Wrapper::gpt_live(&key) } else { Wrapper::transcription(&key) }).transpose()?;
+        Ok::<_, SdkError>((brain, ears))
     });
-    let (sdk, transcription) = loaded.await??;
-    let brain = make_brain(settings, sdk, &instructions, &declarations, ctx.overlay.clone());
+    let (sdk, ears) = loaded.await??;
+    let brain = make_brain(&settings.for_agent(), sdk, &instructions, &declarations, ctx.overlay.clone());
     let closing = brain.clone();
     closers.add(move || Box::pin(async move { closing.close().await }));
-    let transcription = transcription.map(Rc::new);
-    if let Some(api) = transcription.clone() {
-        closers.add(move || Box::pin(async move { close(TranscriptionApi::close(&*api)).await }));
+    let ears = ears.map(Rc::new);
+    if let Some(api) = ears.clone() {
+        closers.add(move || Box::pin(async move { close(TranscriptionApi::close(&*api)).await })); // the same for GPT-Live
     }
-    let transcription = transcription.map(|api| api as Rc<dyn TranscriptionApi>);
-    run_standard(settings, brain, transcription, &open_mic, Rc::new(ctx)).await
+    let hearing = match ears {
+        Some(api) if live => Hearing::GptLive(api),
+        Some(api) => Hearing::OpenAi(api),
+        None => Hearing::Model,
+    };
+    run_standard(settings, brain, hearing, &open_mic, Rc::new(ctx)).await
 }
 
 async fn close(closing: impl Future<Output = Result<(), SdkError>>) {
@@ -164,7 +177,7 @@ fn log_model(settings: &Settings) {
         fields["reasoning"] = settings.reasoning.as_str().into();
         fields["fast"] = settings.fast.into();
         let transcription = settings.openai_api_key.as_ref().map_or("native", |_| &settings.transcribe_model);
-        fields["transcription"] = transcription.into();
+        fields["transcription"] = if is_gpt_live(&settings.model) { "native" } else { transcription }.into();
     }
     log::info(LOG, "model selected", fields);
 }
@@ -247,11 +260,13 @@ pub async fn escaped_twice(desk: &dyn Desk) -> EscapedTwice {
 async fn run_standard(
     settings: &Settings,
     brain: Rc<dyn Brain>,
-    transcription: Option<Rc<dyn TranscriptionApi>>,
+    ears: Hearing,
     open_mic: OpenMic<'_>,
     ctx: Rc<ToolContext>,
 ) -> SessionResult {
+    let (tell, mut replies) = mpsc::unbounded_channel();
     let agent = Agent::new(brain.clone(), ctx.clone());
+    let agent = if matches!(ears, Hearing::GptLive(_)) { agent.telling(tell) } else { agent };
     let mic_on = Notify::new();
     let hearing = |words: &str| agent.hearing(words);
     let listener = Listener {
@@ -261,9 +276,12 @@ async fn run_standard(
         ready: &|| mic_on.notify_one(),
     };
     let listen = async {
-        match &transcription {
-            Some(api) => hear_with_openai(&**api, &settings.transcribe_model, open_mic, &listener).await,
-            None => hear_audio(open_mic, &listener).await,
+        match &ears {
+            Hearing::OpenAi(api) => hear_with_openai(&**api, &settings.transcribe_model, open_mic, &listener).await.into(),
+            Hearing::GptLive(api) => {
+                gpt_live::hear(&**api, &settings.model, open_mic, &agent, &ctx.overlay, &mut replies, listener.ready).await
+            }
+            Hearing::Model => hear_audio(open_mic, &listener).await.into(),
         }
     };
     let act = async {
@@ -278,7 +296,7 @@ async fn run_standard(
         biased;
         EscapedTwice = escaped_twice(&*ctx.desk) => Ok(()),
         stopped = frame_loop(&ctx, async |_: &Frame| Ok::<_, SessionError>(())) => match stopped { Err(error) => Err(error) },
-        error = listen => Err(error.into()),
+        error = listen => Err(error),
         never = warm => match never {},
         blocked = act => Err(blocked.into()),
     }
@@ -450,7 +468,7 @@ mod tests {
                 })
             };
             let settings = settings("gemini-4-hydrogen");
-            let session = run_standard(&settings, Rc::new(QuietBrain::default()), None, &open_mic, ctx);
+            let session = run_standard(&settings, Rc::new(QuietBrain::default()), Hearing::Model, &open_mic, ctx);
             tokio::pin!(session);
             assert!(timeout(Duration::from_millis(40), &mut session).await.is_err());
             assert!(reports.borrow().is_empty());
@@ -470,7 +488,7 @@ mod tests {
                 Box::pin(async { Err(MicError::Unavailable("none".into())) })
             };
             let settings = settings("gemini-4-hydrogen");
-            let session = run_standard(&settings, Rc::new(QuietBrain::default()), None, &open_mic, Rc::new(context(&desk)));
+            let session = run_standard(&settings, Rc::new(QuietBrain::default()), Hearing::Model, &open_mic, Rc::new(context(&desk)));
             assert!(matches!(session.await, Err(SessionError::Failed { .. })));
         }).await;
     }

@@ -491,7 +491,7 @@ public sealed class MainWindow : Window
         _refresh.IsEnabled = false;
         try
         {
-            IReadOnlyList<ModelOption> models = await ModelCatalog.LoadAsync(provider, key.Trim(), cancel.Token);
+            (IReadOnlyList<ModelOption> models, bool isChecked) = await ModelCatalog.LoadAsync(provider, key.Trim(), cancel.Token);
             if (cancel.IsCancellationRequested)
                 return;
             foreach (ModelOption option in models)
@@ -506,7 +506,9 @@ public sealed class MainWindow : Window
                 _model.Text = current;
             _modelStatus.Text = models.Count == 0
                 ? $"No compatible models were found for this {providerName} key. You can type a model name."
-                : $"{models.Count} models available with your {providerName} key.";
+                : isChecked
+                    ? $"{models.Count} models that DeskSurf can use with your {providerName} key."
+                    : $"{models.Count} models with your {providerName} key. Couldn't check which ones DeskSurf can use.";
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {
