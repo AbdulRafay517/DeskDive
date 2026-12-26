@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desksurf"
-version = "1.2.1"
+version = "1.3.0"
 description = "The OpenAI and Gemini SDK calls of DeskSurf, for its Rust worker"
 license = "MIT"
 requires-python = ">=3.12"
