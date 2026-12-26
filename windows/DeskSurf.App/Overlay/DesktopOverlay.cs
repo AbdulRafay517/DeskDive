@@ -110,7 +110,7 @@ internal sealed class DesktopOverlay : Window
 
         _wakeTimer = DispatcherQueue.CreateTimer();
         _wakeTimer.IsRepeating = false;
-        _wakeTimer.Tick += (_, _) => Tick();
+        _wakeTimer.Tick += (_, _) => EnsureLoop();
 
         Closed += (_, _) =>
         {
@@ -1155,7 +1155,8 @@ internal sealed class DesktopOverlay : Window
             double t = Math.Max(0, now - _born);
             double rem = Math.Max(0, Until - now);
             double alpha = animations ? OverlayGeometry.EaseOutCubic(rem / FadeSeconds) : 1.0;
-            bool busy = animations && alpha < 0.999;
+            // Tick sets no timer once the fade has begun, so frames have to run until the mark is gone.
+            bool busy = now >= FadeStart;
 
             foreach (SpotlightVisual sp in _spotlights)
                 busy |= sp.Step(t, alpha, animations);
@@ -1384,7 +1385,7 @@ internal sealed class DesktopOverlay : Window
                 _dotCore.Opacity = 0.75 + 0.25 * pulse;
             }
 
-            if (animations && (age < EnterSeconds || rem <= ExitSeconds || moving))
+            if (now >= FadeStart || (animations && (age < EnterSeconds || moving)))
                 return 0.016;
             if (animations && (Kind == OverlayCaptionKind.Confirm || _anchor.Kind is OverlayAnchorKind.Auto or OverlayAnchorKind.NearCursor))
                 return Math.Min(0.1, Math.Max(0.016, rem - ExitSeconds));

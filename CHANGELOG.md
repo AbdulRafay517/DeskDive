@@ -23,6 +23,7 @@ All notable changes to DeskSurf are documented here. The format follows
 ### Fixed
 
 - A session ends with an error when the microphone is unplugged or stops working, instead of going on without hearing anything.
+- Text and drawings no longer stay on the screen after they should have faded, for example when you take control back.
 
 ## [1.2.1] - 2026-12-25
 
